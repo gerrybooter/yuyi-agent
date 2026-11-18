@@ -146,7 +146,7 @@ def test_optional_embedding_recalls_cross_wording_and_hides_embedding_key(tmp_pa
         assert 'emb-secret-token' not in json.dumps(res2)
 
 
-def test_v2_banter_pipeline_routes_strips_thought_and_rewrites_cliches(tmp_path):
+def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_path):
     requests = []
 
     def handler(request):
@@ -156,51 +156,56 @@ def test_v2_banter_pipeline_routes_strips_thought_and_rewrites_cliches(tmp_path)
             return httpx.Response(200, json={'choices': [{'message': {'content': '{"memories":[]}'}}], 'usage': {'prompt_tokens': 20, 'completion_tokens': 5}})
         sys_msg = body['messages'][0]['content']
         if '口语去 AI 腔改写器' in sys_msg:
-            return httpx.Response(200, json={'choices': [{'message': {'content': '企鹅搬家去了冰箱二楼，冷冻层。'}}]})
+            return httpx.Response(200, json={'choices': [{'message': {'content': '企鹅搬家去了冰箱冷冻层。'}}]})
         user_msg = body['messages'][-1]['content']
         assert all(m['role'] != 'system' for m in body['messages'][1:]), 'strict OpenAI/DeepSeek compatibility: system role only at index 0'
         if '谁更强' in user_msg:
-            content = '<think_character>1. 读空气：观点对比。2. 动作：直给不和稀泥。</think_character>\n<reply>这俩凑一块比挺硬凑的，非投一个我站老黄，至少不天天发推放炮。</reply>'
-        elif '冷笑话' in user_msg:
-            content = '<think_character>对方想听个笑话。</think_character>\n<reply>很高兴为您服务！1. 首先讲一个笑话；2. 其次希望您喜欢。(笑) 还有什么我可以帮您的吗？</reply>'
+            content = '这俩凑一块比挺硬凑的，非投一个我站老黄，至少不天天发推放炮。'
+        elif '排查' in user_msg:
+            content = (
+                '端口占了基本就两步：\n'
+                '1. 先看之前开着的黑框窗口是不是还挂在后台；\n'
+                '2. 用 netstat -ano 找出占用进程号直接杀掉，别急着重装依赖，把进程清掉再重启通常就好了。'
+            )
         else:
-            content = '<think_character>1. 读空气：真烦了，收起毒舌先听。</think_character>\n<reply>写半天被打回真挺磨人的，先歇会儿，具体哪块把你卡住了？</reply>'
+            content = '<think>顺手剥离标签</think><reply>很高兴为您服务！(笑) 还有什么我可以帮您的吗？</reply>'
         return httpx.Response(200, json={'choices': [{'message': {'content': content}}], 'usage': {'prompt_tokens': 80, 'completion_tokens': 30}})
 
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
         wid, sid = setup(client)
         r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
         assert r1['debug']['persona_mode'] == 'v2_banter'
-        assert r1['debug']['scene'] == 'opinion_sparring'
-        assert r1['debug']['exemplar_ids']
-        assert all(name.startswith('ex_opinion_') for name in r1['debug']['exemplar_ids'])
-        assert '观点对比' in r1['debug']['character_thought']
-        assert '<think_character>' not in r1['message']['content']
+        assert r1['debug']['persona_version'] == 'v2-natural-v4'
         assert r1['debug']['rewritten'] is False
+        assert r1['debug']['ai_ism_hits'] == []
+        reply_prompt = next(r for r in requests if 'response_format' not in r)['messages'][0]['content']
+        assert '日常聊天不是客服答疑或考试做题' in reply_prompt
+        assert '本轮参考情景' not in reply_prompt
+        assert '<think_character>' not in reply_prompt
+        assert '企鹅搬家' not in reply_prompt
 
-        r2 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '给我讲个冷笑话', 'request_id': uid()}).json()
-        assert r2['debug']['scene'] == 'casual_banter'
-        assert r2['debug']['rewritten'] is True
-        assert any(c['stage'] == 'reply_rewrite' for c in r2['debug']['calls'])
-        assert '很高兴为您' not in r2['message']['content']
-        assert len(r2['debug']['ai_ism_hits']) >= 3
+        # 实用排错带分点和较多字数时不得被误拦截改写
+        r2 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '端口报错怎么排查？', 'request_id': uid()}).json()
+        assert r2['debug']['rewritten'] is False
+        assert 'netstat' in r2['message']['content']
 
-        r3 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '算了，今天改论文改得烦死了，别给我讲道理，先听我说两句', 'request_id': uid()}).json()
-        assert r3['debug']['scene'] == 'empathy_listen'
-        assert r3['debug']['drift_guard'] is False
+        # 命中明显客服腔/演戏括号时才触发单次改写，并安全剥离偶发标签
+        r3 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '给我讲个冷笑话', 'request_id': uid()}).json()
+        assert r3['debug']['rewritten'] is True
+        assert any(c['stage'] == 'reply_rewrite' for c in r3['debug']['calls'])
+        assert '很高兴为您' not in r3['message']['content']
+        assert len(r3['debug']['ai_ism_hits']) >= 3
 
-        # 再聊 1 轮使 recent 达到 6 条，验证长聊瞬态防回弹开关生效，且历史中绝不泄露 <think_character>
-        r4 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '中午随便啃了个面包对付过去了', 'request_id': uid()}).json()
-        assert r4['debug']['drift_guard'] is True
         stored_msgs = client.get(f'/api/workspaces/{wid}/sessions/{sid}/messages').json()
-        assert all('<think_character>' not in m['content'] and '<reply>' not in m['content'] for m in stored_msgs)
+        assert all('<think>' not in m['content'] and '<reply>' not in m['content'] for m in stored_msgs)
 
 
-@pytest.mark.parametrize("mode,version,prefix", [
-    ("v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
-    ("v2_direct", "v2-banter-direct-v3", "你叫余忆，是 AI，没有性别"),
+@pytest.mark.parametrize("requested_mode,expected_mode,version,prefix", [
+    ("v1_calm", "v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
+    ("v2_banter", "v2_banter", "v2-natural-v4", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2_banter", "v2-natural-v4", "你叫余忆，是 AI，没有性别"),
 ])
-def test_direct_reply_modes_use_selected_persona(tmp_path, mode, version, prefix):
+def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, expected_mode, version, prefix):
     requests = []
 
     def handler(request):
@@ -215,24 +220,23 @@ def test_direct_reply_modes_use_selected_persona(tmp_path, mode, version, prefix
         sid = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
         saved = client.put('/api/settings', json={
             'provider': 'api',
-            'persona_mode': mode,
+            'persona_mode': requested_mode,
             'base_url': 'https://model.example/v1',
             'model': 'test-model',
             'api_key': 'placeholder-not-a-real-key',
             'json_mode': True,
         }).json()
-        assert saved['persona_mode'] == mode
-        assert client.get('/api/settings').json()['persona_mode'] == mode
+        assert saved['persona_mode'] == expected_mode
+        assert client.get('/api/settings').json()['persona_mode'] == expected_mode
 
         client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '你喜欢冷幽默吗？', 'request_id': uid()}).raise_for_status()
         current = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '接着聊'}).json()['id']
         url = f'/api/workspaces/{wid}/sessions/{current}/chat'
         client.post(url, json={'content': '讲个冷笑话', 'request_id': uid()}).raise_for_status()
         res = client.post(url, json={'content': '再来一个', 'request_id': uid()}).json()
-        assert res['debug']['persona_mode'] == mode
+        assert res['debug']['persona_mode'] == expected_mode
         assert res['debug']['persona_version'] == version
         assert res['debug']['scene'] is None
-        assert res['debug']['exemplar_ids'] == []
         assert [call['stage'] for call in res['debug']['calls']].count('reply') == 1
         assert 'reply_rewrite' not in [call['stage'] for call in res['debug']['calls']]
         messages = requests[-1]['messages']
@@ -245,7 +249,7 @@ def test_direct_reply_modes_use_selected_persona(tmp_path, mode, version, prefix
         ]
 
 
-def test_v2_cross_session_working_tail_and_diplomacy_rewrite(tmp_path):
+def test_v2_cross_session_working_tail_and_scene_free_diplomacy_rewrite(tmp_path):
     requests = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -263,9 +267,9 @@ def test_v2_cross_session_working_tail_and_diplomacy_rewrite(tmp_path):
         if '口语去 AI 腔改写器' in sys_msg:
             content = '硬要分高下我偏马斯克一点，火箭回收实打实飞上天了。'
         elif '其他窗口过去 24 小时的对话摘录' in sys_msg:
-            content = '<think_character>接住他刚跨窗追问的问题</think_character>\n<reply>还能是啥，刚不还问我马云和马斯克谁更强吗，转个窗口就把我当金鱼了？</reply>'
+            content = '还能是啥，刚不还问我马云和马斯克谁更强吗，转个窗口就把我当金鱼了？'
         else:
-            content = '<think_character>先吐槽他突然比首富</think_character>\n<reply>这俩压根不是一个赛道的，非要比的话，谁强看你说的是哪方面。</reply>'
+            content = '这俩各有千秋，谁强看你说的是哪方面。'
         return httpx.Response(
             200,
             json={
@@ -277,9 +281,10 @@ def test_v2_cross_session_working_tail_and_diplomacy_rewrite(tmp_path):
     transport = httpx.MockTransport(handler)
     with TestClient(create_app(tmp_path, transport=transport)) as client:
         wid, s1 = setup(client)
+        # 哪怕提问不带预设关键词“谁更强”，端水和稀泥依然能被统一拦截改写
         res1 = client.post(
             f'/api/workspaces/{wid}/sessions/{s1}/chat',
-            json={'content': '马云和马斯克谁更强', 'request_id': uid()},
+            json={'content': '聊聊马云和马斯克', 'request_id': uid()},
         ).json()
         assert res1['debug']['rewritten'] is True
         assert '端水和稀泥外交腔' in res1['debug']['ai_ism_hits']
@@ -296,35 +301,33 @@ def test_v2_cross_session_working_tail_and_diplomacy_rewrite(tmp_path):
         s2_reply_req = next(r for r in requests[before_s2_count:] if 'response_format' not in r)
         sys_prompt = s2_reply_req['messages'][0]['content']
         assert '其他窗口过去 24 小时的对话摘录' in sys_prompt
-        assert '马云和马斯克谁更强' in sys_prompt
+        assert '聊聊马云和马斯克' in sys_prompt
         assert '马云和马斯克' in res2['message']['content']
 
 
-@pytest.mark.parametrize(("text", "scene"), [
-    ("你会打棒球吗", "casual_banter"),
-    ("那你接着讲个冷笑话", "casual_banter"),
-    ("刚才我在楼下碰到小周了", "casual_banter"),
-    ("那这俩你站谁", "opinion_sparring"),
-    ("今天先听我说，别给我建议", "empathy_listen"),
-    ("压力测试时接口一直报错，怎么排查？", "grounded_help"),
-    ("今天在办公室没睡好，桌子太硬了", "casual_banter"),
-    ("那个安装包终于下完了", "casual_banter"),
-    ("午休总是睡不好，有什么办法？", "grounded_help"),
+@pytest.mark.parametrize("text", [
+    "你会打棒球吗",
+    "那你接着讲个冷笑话",
+    "刚才我在楼下碰到小周了",
+    "那这俩你站谁",
+    "今天先听我说，别给我建议",
+    "压力测试时接口一直报错，怎么排查？",
 ])
-def test_v2_scene_guidance_keeps_both_sides_of_conversation(text, scene):
+def test_build_v2_messages_preserves_conversation_without_scene_scripts(text):
     recent = [
         {"role": "user", "content": "我最近在看冷幽默"},
         {"role": "assistant", "content": "要不要再听个冷笑话？"},
     ]
-    messages, routing, _, _ = build_v2_messages(text, recent, "", "conversation-test")
-    assert routing.scene == scene
+    messages = build_v2_messages(text, recent, "")
     assert messages[1:-1] == recent
+    assert "日常聊天不是客服答疑或考试做题" in messages[0]["content"]
+    assert "本轮参考情景" not in messages[0]["content"]
+    assert "企鹅搬家" not in messages[0]["content"]
     assert "试探" not in messages[0]["content"]
     assert "对方正在追问你记不记得" not in messages[0]["content"]
 
 
-@pytest.mark.parametrize("mode", ["v2_banter", "v2_direct"])
-def test_v2_repeated_question_includes_previous_answer_across_windows(tmp_path, mode):
+def test_v2_repeated_question_includes_previous_answer_across_windows(tmp_path):
     prompts = []
     old_question = "你喜欢黑白电影吗"
     old_answer = "挺喜欢，尤其是用影子讲故事的。"
@@ -345,7 +348,7 @@ def test_v2_repeated_question_includes_previous_answer_across_windows(tmp_path, 
             "provider": "api",
             "base_url": "https://model.example/v1",
             "model": "test-model",
-            "persona_mode": mode,
+            "persona_mode": "v2_banter",
         }).raise_for_status()
 
         def chat(session, content):
@@ -373,7 +376,7 @@ def test_v2_repeated_question_includes_previous_answer_across_windows(tmp_path, 
         assert chat(second_session, "你是喜欢黑白电影吗？")["debug"]["cross_session_tail_ids"] == []
 
 
-@pytest.mark.parametrize("mode", ["v1_calm", "v2_banter", "v2_direct"])
+@pytest.mark.parametrize("mode", ["v1_calm", "v2_banter"])
 def test_identity_overrides_legacy_persona_and_preserves_compound_questions(mode, monkeypatch):
     provider = Provider(None, None)
     config = {"provider": "api", "persona_mode": mode}

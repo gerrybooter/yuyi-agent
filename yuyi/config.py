@@ -45,6 +45,8 @@ class Settings:
         }
         if self.path.exists():
             self.values.update(json.loads(self.path.read_text(encoding="utf-8")))
+        if self.values.get("persona_mode") == "v2_direct":
+            self.values["persona_mode"] = "v2_banter"
         if self.values.get("persona_mode") not in PERSONA_VERSIONS:
             self.values["persona_mode"] = "v2_banter"
 
@@ -60,6 +62,8 @@ class Settings:
 
     def update(self, payload):
         values = payload.model_dump()
+        if values.get("persona_mode") == "v2_direct":
+            values["persona_mode"] = "v2_banter"
         values["base_url"] = _validate_http_url(values["base_url"], "接口地址")
         values["embedding_base_url"] = values["embedding_base_url"].strip()
         if values["embedding_base_url"]:

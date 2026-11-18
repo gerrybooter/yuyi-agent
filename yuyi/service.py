@@ -74,7 +74,7 @@ class ChatService:
               ORDER BY rowid DESC LIMIT 1""", (workspace_id,))
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
                       if m["id"] != message_id and (not cutoff or m["created_at"] > cutoff["created_at"])]
-            persona_mode = config.get("persona_mode", "v2_banter")
+            persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
             context_cutoff = cutoff["created_at"] if cutoff else None
             warnings, changed, consolidated_ids = [], [], []
             try:
@@ -158,7 +158,7 @@ class ChatService:
                     selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
                 cross_session_tail = []
                 short_window = len(recent) < 6
-                question_key = companion_question_key(payload.content) if persona_mode in {"v2_banter", "v2_direct"} else ""
+                question_key = companion_question_key(payload.content) if persona_mode != "v1_calm" else ""
                 look_for_exchange = bool(question_key)
                 if workspace["strategy"] != "none" and (short_window or look_for_exchange):
                     history = self.store.recent_cross_session_messages(
@@ -181,7 +181,7 @@ class ChatService:
                 debug = {
                     "strategy": workspace["strategy"],
                     "provider": config["provider"],
-                    "model": config["model"] if config["provider"] == "api" else "rule-demo-v0.3",
+                    "model": config["model"] if config["provider"] == "api" else "rule-demo-v0.4",
                     "memory_context": context,
                     "memory_bytes": len(context.encode("utf-8")),
                     "budget_bytes": CONTEXT_BYTES,
@@ -200,10 +200,6 @@ class ChatService:
                     "persona_version": reply_meta.get("persona_version") or PERSONA_VERSIONS[persona_mode],
                     "scene": reply_meta.get("scene"),
                     "scene_label": reply_meta.get("scene_label"),
-                    "inertia_note": reply_meta.get("inertia_note", ""),
-                    "character_thought": reply_meta.get("character_thought", ""),
-                    "exemplar_ids": reply_meta.get("exemplar_ids", []),
-                    "drift_guard": reply_meta.get("drift_guard", False),
                     "ai_ism_hits": reply_meta.get("ai_ism_hits", []),
                     "rewritten": reply_meta.get("rewritten", False),
                 }

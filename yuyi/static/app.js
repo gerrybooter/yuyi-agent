@@ -1,8 +1,7 @@
 const $ = (selector) => document.querySelector(selector);
 const personaLabels = {
   v1_calm: 'V1 平和对照',
-  v2_banter: 'V2 日常聊天',
-  v2_direct: '日常聊天 · 自然接话',
+  v2_banter: 'V2 自然对话',
 };
 const state = {
   mode: 'user',
@@ -700,15 +699,12 @@ async function loadResearch() {
     : '暂无已完成对话';
   if (debug) {
     const pMode = personaLabels[debug.persona_mode] || '固定人格';
-    const hits = debug.ai_ism_hits?.length ? `${debug.ai_ism_hits.join('、')}（${debug.rewritten ? '已触发改写' : '未改写'}）` : '未命中客服腔/模板黑名单';
+    const hits = debug.ai_ism_hits?.length ? `${debug.ai_ism_hits.join('、')}（${debug.rewritten ? '已触发改写' : '未改写'}）` : '未命中套话护栏';
     const thoughtParts = [
       `管线模式：${pMode}`,
-      debug.scene_label ? `场景路由：${debug.scene_label} (${debug.scene})` : '',
+      debug.scene_label ? `特殊处理：${debug.scene_label} (${debug.scene})` : '',
       debug.cross_session_tail_ids?.length ? `跨窗短期衔接：已延续最近 ${debug.cross_session_tail_ids.length} 条同日对话` : '',
-      debug.inertia_note ? `心境惯性：${debug.inertia_note}` : '',
-      debug.exemplar_ids?.length ? `随机口语样本：${debug.exemplar_ids.join(', ')}` : '',
       debug.provider === 'api' && debug.persona_mode === 'v2_banter' ? `AI味监测：${hits}` : '',
-      debug.character_thought ? `\n[隐式内省 · 不写入历史]\n${debug.character_thought}` : '',
     ].filter(Boolean);
     $('#thoughtText').textContent = thoughtParts.join('\n');
   } else {
@@ -723,7 +719,7 @@ async function loadResearch() {
 async function openSettings() {
   state.settings = await api('/api/settings');
   $('#providerInput').value = state.settings.provider;
-  $('#personaModeInput').value = state.settings.persona_mode || 'v2_banter';
+  $('#personaModeInput').value = personaLabels[state.settings.persona_mode] ? state.settings.persona_mode : 'v2_banter';
   $('#baseUrlInput').value = state.settings.base_url;
   $('#modelInput').value = state.settings.model;
   $('#apiKeyInput').value = '';

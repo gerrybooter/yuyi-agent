@@ -12,11 +12,8 @@ from .persona import (
     PERSONA_VERSIONS,
     build_rewrite_messages,
     build_v2_messages,
-    dialogue_messages,
     detect_ai_isms,
-    parse_v2_response,
-    route_interaction_scene,
-    v2_base_prompt,
+    strip_accidental_tags,
 )
 from .store import uid, utcnow
 
@@ -244,6 +241,8 @@ class Provider:
 
     def reply(self, workspace_id, request_id, text, recent, context, selected, config, cross_session_tail=None):
         persona_mode = config.get("persona_mode", "v2_banter")
+        if persona_mode == "v2_direct":
+            persona_mode = "v2_banter"
         if normalized(text).removeprefix("余忆").rstrip("吗么啊呢") in DIRECT_IDENTITY_QUESTIONS:
             self._reply_meta[request_id] = {
                 "persona_mode": persona_mode,
@@ -253,18 +252,8 @@ class Provider:
             }
             return "我是余忆，一个 AI，没有性别。"
         if config["provider"] == "demo":
-            meta = {"persona_mode": persona_mode, "persona_version": "rule-demo-v0.3"}
-            if persona_mode != "v2_direct":
-                routing = route_interaction_scene(text)
-                meta.update(scene=routing.scene, scene_label=routing.label)
-            self._reply_meta[request_id] = meta
+            self._reply_meta[request_id] = {"persona_mode": persona_mode, "persona_version": "rule-demo-v0.4"}
             return demo_reply(text, selected, cross_session_tail=cross_session_tail)
-
-        if persona_mode == "v2_direct":
-            prompt = v2_base_prompt(context, cross_session_tail) + "\n\n顺着刚聊到的地方接话。只写你现在想发给对方的消息。"
-            reply = self.complete(workspace_id, request_id, "reply", dialogue_messages(prompt, recent, text), config)
-            self._reply_meta[request_id] = {"persona_mode": persona_mode, "persona_version": PERSONA_VERSIONS[persona_mode]}
-            return reply
 
         if persona_mode == "v1_calm":
             tail_section = ""
@@ -282,31 +271,24 @@ class Provider:
             reply_text = self.complete(workspace_id, request_id, "reply", messages, config)
             self._reply_meta[request_id] = {
                 "persona_mode": "v1_calm",
-                "persona_version": PERSONA_VERSIONS[persona_mode],
+                "persona_version": PERSONA_VERSIONS["v1_calm"],
                 "scene": None,
                 "scene_label": None,
-                "inertia_note": "",
-                "character_thought": "",
-                "exemplar_ids": [],
-                "drift_guard": False,
                 "ai_ism_hits": [],
                 "rewritten": False,
             }
             return reply_text
 
-        messages, routing, exemplar_ids, drift_guard = build_v2_messages(
-            text, recent, context, request_id, cross_session_tail=cross_session_tail
-        )
+        messages = build_v2_messages(text, recent, context, cross_session_tail=cross_session_tail)
         raw = self.complete(workspace_id, request_id, "reply", messages, config)
-        parsed = parse_v2_response(raw)
-        reply_text = parsed.reply_text
-        ai_ism_hits = detect_ai_isms(reply_text, routing.scene)
+        reply_text = strip_accidental_tags(raw)
+        ai_ism_hits = detect_ai_isms(reply_text)
         rewritten = False
         if ai_ism_hits and reply_text.strip():
             try:
-                rewrite_messages = build_rewrite_messages(text, reply_text, routing, ai_ism_hits)
+                rewrite_messages = build_rewrite_messages(text, reply_text, ai_ism_hits)
                 rewritten_raw = self.complete(workspace_id, request_id, "reply_rewrite", rewrite_messages, config)
-                cleaned = parse_v2_response(rewritten_raw).reply_text.strip()
+                cleaned = strip_accidental_tags(rewritten_raw)
                 if cleaned:
                     reply_text = cleaned
                     rewritten = True
@@ -315,12 +297,7 @@ class Provider:
 
         self._reply_meta[request_id] = {
             "persona_mode": "v2_banter",
-            "persona_version": PERSONA_VERSIONS[persona_mode],
-            "scene": routing.scene,
-            "scene_label": routing.label,
-            "character_thought": parsed.thought,
-            "exemplar_ids": exemplar_ids,
-            "drift_guard": drift_guard,
+            "persona_version": PERSONA_VERSIONS["v2_banter"],
             "ai_ism_hits": ai_ism_hits,
             "rewritten": rewritten,
         }
