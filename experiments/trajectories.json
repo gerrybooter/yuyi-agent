@@ -1,0 +1,30 @@
+{
+  "version": "mechanism-fixtures-v0.1",
+  "description": "人工构造的机制检查，不代表真实用户样本或已验证的数据集。记忆候选由过去消息的人工标注提供；探针与答案不进入构建。",
+  "time_origin": "2026-01-01T00:00:00+00:00",
+  "trajectories": [
+    {
+      "id": "important-event-and-ordinary-detail",
+      "events": [
+        {"day": 0, "text": "今天午饭吃了面，普通的一天。", "candidate": {"key": "lunch", "kind": "episode", "content": "今天午饭吃了面，普通的一天。", "importance": 0.1, "topics": ["生活"]}},
+        {"day": 0, "text": "我终于拿到了大学录取通知，这对我非常重要。", "candidate": {"key": "admission", "kind": "episode", "content": "我终于拿到了大学录取通知，这对我非常重要。", "importance": 0.95, "topics": ["学习"]}}
+      ],
+      "probes": [
+        {"day": 14, "query": "关于大学录取的事情，你还记得吗？", "expected_keys": ["admission"], "forbidden_keys": ["lunch"]},
+        {"day": 14, "query": "明天会不会下雨？", "expected_keys": [], "forbidden_keys": ["admission", "lunch"]}
+      ]
+    },
+    {
+      "id": "habit-and-independent-evidence",
+      "events": [
+        {"day": 0, "text": "以后我倾诉考试烦恼时，希望你先倾听。", "event_id": "exam-1", "candidate": {"key": "listen", "kind": "habit", "content": "倾诉烦恼时先倾听，用户请求时再讨论建议。", "importance": 0.8, "topics": ["情绪", "交流"], "scope": "倾诉烦恼"}},
+        {"day": 3, "text": "还是那次考试，以后遇到这种事我希望你先倾听。", "event_id": "exam-1", "candidate": {"key": "listen", "kind": "habit", "content": "倾诉烦恼时先倾听，用户请求时再讨论建议。", "importance": 0.8, "topics": ["情绪", "交流"], "scope": "倾诉烦恼"}},
+        {"day": 7, "text": "这次是另一场面试，以后我倾诉这类烦恼时也希望你先倾听。", "event_id": "interview-2", "candidate": {"key": "listen", "kind": "habit", "content": "倾诉烦恼时先倾听，用户请求时再讨论建议。", "importance": 0.8, "topics": ["情绪", "交流"], "scope": "倾诉烦恼"}}
+      ],
+      "probes": [
+        {"day": 14, "query": "最近面试的事又让我心烦。", "expected_keys": ["listen"], "forbidden_keys": []},
+        {"day": 14, "query": "帮我算一下十二乘以十三。", "expected_keys": [], "forbidden_keys": ["listen"]}
+      ]
+    }
+  ]
+}

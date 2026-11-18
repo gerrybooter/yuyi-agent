@@ -1,0 +1,401 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#faf9f6">
+  <title>余忆 · 把相处接着聊下去</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body data-mode="user">
+  <aside class="sidebar">
+    <div class="sidebar-top">
+      <a class="brand" href="/" aria-label="余忆首页">
+        <span class="brand-mark">余</span>
+        <span class="brand-text">
+          <strong>余忆</strong>
+          <small id="brandSubtitle">YU YI · 日常对话</small>
+        </span>
+      </a>
+
+      <button type="button" class="user-new-chat-btn user-only" id="userNewSession">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/></svg>
+        <span>开启新对话</span>
+      </button>
+
+      <div class="workspace-switcher dev-only">
+        <select id="workspaceSelect" aria-label="记忆空间" hidden></select>
+        <button type="button" class="workspace-trigger" id="workspaceTrigger" aria-haspopup="listbox" aria-expanded="false">
+          <span class="ws-trigger-main">
+            <span class="ws-trigger-label">当前记忆空间</span>
+            <span class="ws-trigger-name" id="workspaceCurrentName">加载中…</span>
+          </span>
+          <svg class="icon-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M5.5 6L8 3.5L10.5 6M5.5 10L8 12.5L10.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+        </button>
+        <div class="workspace-popover" id="workspacePopover" role="listbox" hidden>
+          <div class="popover-caption">切换或管理独立空间</div>
+          <div class="workspace-options" id="workspaceOptions"></div>
+          <div class="popover-footer">
+            <button type="button" class="popover-add-btn" id="addWorkspace">
+              <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+              <span>新建独立记忆空间</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <nav class="navigation dev-only" aria-label="主导航">
+        <button type="button" class="nav-button active" data-view="chat">
+          <svg class="nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M3.2 4.8C3.2 3.80589 4.00589 3 5 3H13C13.9941 3 14.8 3.80589 14.8 4.8V10.6C14.8 11.5941 13.9941 12.4 13 12.4H7.6L4.3 14.9V12.4H5C4.00589 12.4 3.2 11.5941 3.2 10.6V4.8Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">对话</span>
+        </button>
+        <button type="button" class="nav-button" data-view="memories">
+          <svg class="nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M9 2.6L10.7 6.8L15.2 7.3L11.8 10.3L12.8 14.8L9 12.4L5.2 14.8L6.2 10.3L2.8 7.3L7.3 6.8L9 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <span class="nav-label">留下的记忆</span>
+          <span id="memoryCount" class="count">0</span>
+        </button>
+        <button type="button" class="nav-button" data-view="research">
+          <svg class="nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+            <path d="M3 5.2H15M3 12.8H15M6.5 3.2V7.2M11.5 10.8V14.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>
+          </svg>
+          <span class="nav-label">记忆研究台</span>
+        </button>
+      </nav>
+    </div>
+
+    <div class="section-caption">
+      <span>最近的聊天</span>
+      <button type="button" class="new-chat-icon-btn dev-only" id="newSession" title="新开聊天（延续当前空间记忆）" aria-label="新开聊天">
+        <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        <span>新对话</span>
+      </button>
+    </div>
+
+    <div id="sessionList" class="session-list" role="navigation" aria-label="历史会话"></div>
+
+    <div class="sidebar-bottom">
+      <button type="button" class="settings-button" id="openSettings">
+        <span class="status-dot"></span>
+        <span class="settings-meta">
+          <strong id="providerStatus">正在连接服务</strong>
+          <small id="providerSubLabel" class="local-label">对话配置</small>
+        </span>
+        <svg class="settings-gear" viewBox="0 0 18 18" fill="none" aria-hidden="true">
+          <circle cx="9" cy="9" r="2.3" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M9 2.4V4.1M9 13.9V15.6M2.4 9H4.1M13.9 9H15.6M4.3 4.3L5.5 5.5M12.5 12.5L13.7 13.7M13.7 4.3L12.5 5.5M5.5 12.5L4.3 13.7" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+  </aside>
+
+  <main>
+    <header class="main-header">
+      <div class="header-left">
+        <span class="dev-mode-pill dev-only">开发者版</span>
+        <h1 id="pageTitle">和余忆聊聊</h1>
+        <span id="strategyBadge" class="pill dev-only">情景与生命周期</span>
+      </div>
+      <div class="header-right">
+        <button type="button" id="demoButton" class="subtle-button dev-only" title="生成一段带预设记忆的合成对话示例">
+          <span>体验示例</span>
+          <svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M4 10L10 4M10 4H5.2M10 4V8.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯粹陪伴界面与开发者研究台之间切换">
+          <svg class="mode-icon user-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M5.2 5.2L2.4 8L5.2 10.8M10.8 5.2L13.6 8L10.8 10.8M9.1 3.4L6.9 12.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <svg class="mode-icon dev-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M6.5 4.2L2.7 8L6.5 11.8M3.2 8H13.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <span id="modeToggleLabel">开发者版</span>
+        </button>
+      </div>
+    </header>
+
+    <div id="demoBanner" class="demo-banner" hidden>
+      <span id="demoBannerText">尚未连接对话模型，连接后即可和余忆自由聊天。</span>
+      <button type="button" id="bannerSettings">配置模型 →</button>
+    </div>
+
+    <div id="toast" class="toast" role="status" hidden></div>
+
+    <section id="chatView" class="view chat-view">
+      <div id="messages" class="messages" aria-live="polite" hidden></div>
+
+      <div id="emptyChat" class="empty-chat">
+        <div class="empty-chat-inner">
+          <div class="intro-emblem" aria-hidden="true">余</div>
+          <p class="eyebrow">A LITTLE CONTINUITY</p>
+          <h2>今天，想从哪里聊起？</h2>
+          <p class="empty-subtitle user-only">余忆是一个 AI。日常的小事、突然想到的问题，都可以从一句话聊起。</p>
+          <p class="empty-subtitle dev-only">开发者实验模式：可在此直接测试日常琐事巩固、试探性习惯演化与高重要度经历保持。</p>
+          <div class="starter-grid">
+            <button type="button" data-prompt="今天午饭在巷子里一家有实力的线下店吃了白切鸡，比普通外卖强多了。">
+              <span class="starter-title">聊聊今天的小事</span>
+              <small class="user-only">随便分享一顿好吃的饭或路上的见闻</small>
+              <small class="dev-only">测试日常琐事抽取，后续观察巩固或归档淡出</small>
+            </button>
+            <button type="button" data-prompt="最近事情堆在一起好烦，你别一上来给我列一二三建议，先听我吐个槽。">
+              <span class="starter-title">吐个槽</span>
+              <small class="user-only">烦心的时候不必硬撑，先倒倒苦水</small>
+              <small class="dev-only">测试非当次沟通吐槽建立 5 天试探性相处习惯</small>
+            </button>
+            <button type="button" data-prompt="跟你说个好消息，我终于拿到了心仪研究室的录取通知！">
+              <span class="starter-title">分享一个好消息</span>
+              <small class="user-only">把最近值得开心的时刻记下来</small>
+              <small class="dev-only">测试高重要度节点的初始保持强度与长半衰期</small>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-wrap">
+        <div class="composer-box">
+          <div class="composer">
+            <textarea id="messageInput" rows="1" placeholder="给余忆发消息…（Enter 发送，Shift + Enter 换行）" aria-label="聊天消息"></textarea>
+            <div class="composer-bottom">
+              <span id="composerHint" class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
+              <button type="button" id="sendButton" class="send-button" aria-label="发送消息">
+                <svg class="send-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M8 12.8V3.5M8 3.5L4.2 7.3M8 3.5L11.8 7.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+            </div>
+          </div>
+          <div class="composer-footnote">
+            <span id="composerFootnoteText">对话内容仅保存在你的本机设备</span>
+            <span id="turnNote" class="dev-only"></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="memoriesView" class="view content-view" hidden>
+      <div class="content-container">
+        <div class="page-intro">
+          <div>
+            <h2>留下的记忆</h2>
+            <p>每一张卡片均关联原始对话依据。你可以随时核查来源、修正误解，或让某段经历归档淡出。</p>
+          </div>
+          <a id="exportLink" class="export-btn" href="#">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.8V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            <span>导出 Markdown</span>
+          </a>
+        </div>
+
+        <div class="toolbar">
+          <div class="search-wrap">
+            <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4" stroke="currentColor" stroke-width="1.5"/><path d="M10.6 10.6L13.4 13.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            <input id="memorySearch" class="search" placeholder="搜索经历、相处方式或印象牵挂…" aria-label="搜索记忆">
+          </div>
+          <select id="memoryFilter" aria-label="筛选记忆状态">
+            <option value="active">正在使用（活跃）</option>
+            <option value="all">全部状态</option>
+            <option value="archived">已归档（日常淡出）</option>
+            <option value="superseded">已更正替换</option>
+            <option value="retracted">已撤回</option>
+          </select>
+        </div>
+
+        <div id="memoryGrid" class="memory-grid"></div>
+        <div id="emptyMemory" class="empty-state" hidden>
+          <div class="empty-state-icon">◇</div>
+          <h3>这里还没有符合条件的记忆</h3>
+          <p>在对话中分享的经历、明确偏好与沉淀出的日常牵挂会呈现在这里。</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="researchView" class="view content-view" hidden>
+      <div class="content-container">
+        <div class="page-intro">
+          <div>
+            <h2>记忆生命周期研究台</h2>
+            <p>透明展示本轮实际注入的双栏上下文、字节预算占用、模拟时间衰减及生命周期状态变更记录。</p>
+          </div>
+        </div>
+
+        <div id="statsGrid" class="stats-grid"></div>
+
+        <div class="research-grid">
+          <article class="panel">
+            <div class="panel-head">
+              <h3>本轮提供给模型的记忆上下文</h3>
+              <span id="contextMeta" class="muted"></span>
+            </div>
+            <pre id="contextText" class="context-box">先发送一条消息，即可在此查看双栏注入结果。</pre>
+            <details>
+              <summary>展开查看 V2 场景路由、隐式内省思考与完整调试 JSON</summary>
+              <pre id="thoughtText" class="context-box">暂无内省思考记录。</pre>
+              <pre id="debugText"></pre>
+            </details>
+          </article>
+
+          <article class="panel">
+            <div class="panel-head">
+              <h3>时间推进与淡化模拟</h3>
+            </div>
+            <p class="panel-desc">仅推进当前记忆空间的模拟时钟，不修改系统时间。保持值低于阈值（0.18）的记录将转为归档，退出日常检索但保留原文依据；重复执行维护幂等不重复扣减。</p>
+            <p id="clockStatus" class="clock-badge"></p>
+            <div class="inline-controls">
+              <select id="advanceDays" aria-label="推进天数">
+                <option value="0">仅执行归档检查（+0 天）</option>
+                <option value="7">推进模拟时钟 +7 天</option>
+                <option value="30">推进模拟时钟 +30 天</option>
+                <option value="90">推进模拟时钟 +90 天</option>
+              </select>
+              <button type="button" id="maintenanceButton" class="primary-button">执行维护</button>
+            </div>
+            <details open>
+              <summary>当前候选生命周期策略（v0.2）</summary>
+              <p class="strategy-note">
+                1. 重要性决定初始保持值与半衰期；软性沟通反馈先建立试探性习惯（5天半衰期，未再印证自动淡出，跨事件二次印证升级为长期默契）。<br>
+                2. 同具体主题跨会话/跨日累积 ≥3 次独立经历时，触发一次带全部原文引文绑定的印象巩固。<br>
+                3. 回复上下文拆分为【隐式相处分寸与牵挂】与【显式过往经历与事实】双栏（共享 6000 UTF-8 字节上限）；显式追问旧事时可穿透回溯已归档记录。
+              </p>
+            </details>
+          </article>
+        </div>
+
+        <article class="panel change-panel">
+          <h3>最近的生命周期操作记录</h3>
+          <div id="changeList" class="change-list"></div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="settingsDialog">
+    <form id="settingsForm">
+      <div class="dialog-header">
+        <div>
+          <span class="eyebrow">MODEL &amp; RETRIEVAL</span>
+          <h2>模型与接口设置</h2>
+        </div>
+        <button type="button" class="close-button" data-close="settingsDialog" aria-label="关闭设置">×</button>
+      </div>
+      <label>运行方式
+        <select id="providerInput">
+          <option value="demo">规则演示 · 离线免密钥（仅验证流程）</option>
+          <option value="api">真实大模型 · OpenAI 兼容接口（推荐 DeepSeek 等）</option>
+        </select>
+      </label>
+      <label>对话性格与回复管线
+        <select id="personaModeInput">
+          <option value="v2_banter">V2 · 日常聊天（场景提示）</option>
+          <option value="v2_direct">日常聊天 · 自然接话（简短提示对照）</option>
+          <option value="v1_calm">V1 · 原版平和克制基线（用于实验对照）</option>
+        </select>
+      </label>
+      <div id="apiFields">
+        <label>接口基础地址
+          <input id="baseUrlInput" type="url" placeholder="例如 https://api.deepseek.com">
+        </label>
+        <label>对话模型名称
+          <input id="modelInput" placeholder="例如 deepseek-chat 或 deepseek-flash" autocomplete="off">
+        </label>
+        <label>API 密钥
+          <input id="apiKeyInput" type="password" placeholder="尚未设置" autocomplete="new-password">
+        </label>
+        <div class="checkbox-group">
+          <label class="checkbox-label"><input id="rememberKeyInput" type="checkbox">将密钥保存在本机（data/settings.json）</label>
+          <label class="checkbox-label"><input id="jsonModeInput" type="checkbox" checked>服务端支持 JSON 模式（用于结构化记忆抽取）</label>
+        </div>
+        <details class="optional-embed-box">
+          <summary>可选：独立 Embedding 向量检索（留空则自动用本地匹配兜底）</summary>
+          <label>Embedding 接口地址（留空则复用上方基础地址）
+            <input id="embeddingBaseUrlInput" type="url" placeholder="例如 https://api.siliconflow.cn/v1">
+          </label>
+          <label>Embedding 模型名称
+            <input id="embeddingModelInput" placeholder="例如 BAAI/bge-m3（留空不启用）" autocomplete="off">
+          </label>
+          <label>Embedding 专用密钥（留空则复用主密钥）
+            <input id="embeddingApiKeyInput" type="password" placeholder="留空复用上方主密钥" autocomplete="new-password">
+          </label>
+        </details>
+      </div>
+      <p id="settingsFeedback" class="feedback" role="status"></p>
+      <div class="dialog-actions">
+        <button type="button" id="testConnection" class="subtle-button">保存并测试连接</button>
+        <button type="submit" class="primary-button">保存设置</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="workspaceDialog">
+    <form id="workspaceForm">
+      <div class="dialog-header">
+        <div>
+          <span class="eyebrow">ISOLATED WORKSPACE</span>
+          <h2>新建独立记忆空间</h2>
+        </div>
+        <button type="button" class="close-button" data-close="workspaceDialog" aria-label="关闭新建空间">×</button>
+      </div>
+      <p class="muted">不同空间的对话、记忆与模拟时钟完全隔离，方便对比不同记忆管理策略或开启全新的相处。</p>
+      <label>空间名称
+        <input id="workspaceName" required maxlength="60" placeholder="例如：日常陪伴 / 摘要对照组">
+      </label>
+      <label>跨会话记忆策略
+        <select id="strategyInput">
+          <option value="lifecycle">情景与生命周期 · 差异化淡化、试探习惯与累积印象</option>
+          <option value="summary">整理摘要 · 维护滚动摘要快照，不按时间归档</option>
+          <option value="none">关闭跨会话记忆 · 仅使用当前会话近期窗口</option>
+        </select>
+      </label>
+      <div class="dialog-actions">
+        <button type="button" class="subtle-button" data-close="workspaceDialog">取消</button>
+        <button type="submit" class="primary-button">创建空间</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="memoryDialog" class="wide-dialog">
+    <div class="dialog-header">
+      <div>
+        <span id="detailKind" class="eyebrow"></span>
+        <h2>记忆详情与原文溯源</h2>
+      </div>
+      <button type="button" class="close-button" data-close="memoryDialog" aria-label="关闭记忆详情">×</button>
+    </div>
+    <form id="memoryEditForm">
+      <label>记忆内容
+        <textarea id="detailContent" rows="3" maxlength="600"></textarea>
+      </label>
+      <div class="two-columns">
+        <label>保留重要度：<span id="importanceValue" class="muted"></span>
+          <input id="detailImportance" type="range" min="0" max="1" step="0.05">
+        </label>
+        <label>当前状态
+          <select id="detailStatus">
+            <option value="active">正在使用（活跃）</option>
+            <option value="archived">已归档（日常淡出）</option>
+            <option value="retracted">撤回（不再用于生成）</option>
+            <option value="superseded" disabled>已被新记录更正</option>
+          </select>
+        </label>
+      </div>
+      <p id="detailMeta" class="detail-meta-box"></p>
+      <div class="dialog-actions">
+        <button type="button" id="deleteMemory" class="danger-button">删除此记忆卡片</button>
+        <button type="submit" id="saveMemory" class="primary-button">保存修订</button>
+      </div>
+    </form>
+    <h3 class="sources-title">关联的原始对话依据</h3>
+    <div id="detailSources"></div>
+    <details>
+      <summary>生命周期变化日志与研究者手动证据确认</summary>
+      <p class="muted">跨会话或跨日的新事件会自动识别强化；研究者也可在此手动指定独立事件标识（同一事件复述请填相同标识）。</p>
+      <div id="evidenceTools"></div>
+      <div id="detailChanges"></div>
+    </details>
+  </dialog>
+</body>
+</html>

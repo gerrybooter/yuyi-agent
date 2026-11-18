@@ -1,0 +1,167 @@
+"""SQLite 只保存事实与操作记录，判断逻辑见 memory.py。"""
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+from uuid import uuid4
+
+
+def uid():
+    return uuid4().hex
+
+
+def utcnow():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def dumps(value):
+    return json.dumps(value, ensure_ascii=False)
+
+
+MEMORY_MIGRATIONS = (
+    ("interaction_note", "TEXT NOT NULL DEFAULT ''"),
+    ("habit_mode", "TEXT NOT NULL DEFAULT ''"),
+    ("consolidated", "INTEGER NOT NULL DEFAULT 0"),
+    ("embedding_json", "TEXT"),
+)
+
+
+class Store:
+    def __init__(self, path):
+        self.path = str(path)
+        with self.connect() as db:
+            db.executescript("""
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS workspaces (
+              id TEXT PRIMARY KEY, name TEXT NOT NULL, strategy TEXT NOT NULL,
+              user_id TEXT NOT NULL, companion_id TEXT NOT NULL, created_at TEXT NOT NULL,
+              clock_days REAL NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
+              summary_dirty INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE IF NOT EXISTS sessions (
+              id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              title TEXT NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS messages (
+              id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              session_id TEXT NOT NULL REFERENCES sessions(id), role TEXT NOT NULL,
+              content TEXT NOT NULL, created_at TEXT NOT NULL, request_id TEXT,
+              UNIQUE(session_id,role,request_id));
+            CREATE TABLE IF NOT EXISTS memories (
+              id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              kind TEXT NOT NULL, memory_key TEXT NOT NULL, content TEXT NOT NULL,
+              topics TEXT NOT NULL, emotion TEXT NOT NULL, scope TEXT NOT NULL,
+              interaction_note TEXT NOT NULL DEFAULT '', habit_mode TEXT NOT NULL DEFAULT '',
+              consolidated INTEGER NOT NULL DEFAULT 0, embedding_json TEXT,
+              importance REAL NOT NULL, confidence REAL NOT NULL, event_time TEXT,
+              base_strength REAL NOT NULL, half_life_days REAL NOT NULL,
+              strength_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+              status TEXT NOT NULL DEFAULT 'active', supersedes TEXT,
+              retrieval_count INTEGER NOT NULL DEFAULT 0, last_retrieved TEXT);
+            CREATE INDEX IF NOT EXISTS memories_scope ON memories(workspace_id,status);
+            CREATE TABLE IF NOT EXISTS memory_sources (
+              id TEXT PRIMARY KEY, memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+              message_id TEXT NOT NULL REFERENCES messages(id), quote TEXT NOT NULL,
+              event_id TEXT, independent INTEGER NOT NULL DEFAULT 0,
+              UNIQUE(memory_id,message_id));
+            CREATE TABLE IF NOT EXISTS memory_changes (
+              id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              memory_id TEXT REFERENCES memories(id) ON DELETE CASCADE, action TEXT NOT NULL,
+              reason TEXT NOT NULL, before_json TEXT, after_json TEXT, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS turns (
+              id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              session_id TEXT NOT NULL REFERENCES sessions(id), request_id TEXT NOT NULL,
+              user_message_id TEXT NOT NULL REFERENCES messages(id), assistant_message_id TEXT,
+              status TEXT NOT NULL, debug_json TEXT NOT NULL DEFAULT '{}',
+              created_at TEXT NOT NULL, UNIQUE(session_id,request_id));
+            CREATE TABLE IF NOT EXISTS llm_calls (
+              id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, request_id TEXT NOT NULL,
+              stage TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+              input_tokens INTEGER, output_tokens INTEGER, latency_ms REAL NOT NULL,
+              success INTEGER NOT NULL, created_at TEXT NOT NULL);
+            """)
+            existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
+            for col_name, col_def in MEMORY_MIGRATIONS:
+                if col_name not in existing_cols:
+                    db.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path, timeout=15)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def rows(self, sql, params=()):
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(sql, params)]
+
+    def one(self, sql, params=()):
+        rows = self.rows(sql, params)
+        return rows[0] if rows else None
+
+    def workspace(self, workspace_id):
+        result = self.one("SELECT * FROM workspaces WHERE id=?", (workspace_id,))
+        if not result:
+            raise LookupError("记忆空间不存在。")
+        return result
+
+    def now(self, workspace_id):
+        days = self.workspace(workspace_id)["clock_days"]
+        return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
+
+    def create_workspace(self, name, strategy):
+        item = dict(id=uid(), name=name, strategy=strategy, user_id=uid(), companion_id=uid(), created_at=utcnow())
+        with self.connect() as db:
+            db.execute("INSERT INTO workspaces(id,name,strategy,user_id,companion_id,created_at) VALUES(:id,:name,:strategy,:user_id,:companion_id,:created_at)", item)
+        return self.workspace(item["id"])
+
+    def create_session(self, workspace_id, title="新的聊天"):
+        item = dict(id=uid(), workspace_id=workspace_id, title=title, created_at=self.now(workspace_id))
+        with self.connect() as db:
+            db.execute("INSERT INTO sessions VALUES(:id,:workspace_id,:title,:created_at)", item)
+        return item
+
+    def session(self, workspace_id, session_id):
+        result = self.one("SELECT * FROM sessions WHERE workspace_id=? AND id=?", (workspace_id, session_id))
+        if not result:
+            raise LookupError("聊天不属于当前记忆空间。")
+        return result
+
+    def messages(self, workspace_id, session_id, limit=500):
+        self.session(workspace_id, session_id)
+        return list(reversed(self.rows("SELECT * FROM messages WHERE workspace_id=? AND session_id=? ORDER BY rowid DESC LIMIT ?", (workspace_id,session_id,limit))))
+
+    def recent_cross_session_messages(
+        self,
+        workspace_id: str,
+        current_session_id: str,
+        now_iso: str,
+        cutoff_created_at: str | None = None,
+        max_age_hours: float = 24.0,
+        limit: int = 6,
+    ) -> list[dict]:
+        """拉取同空间其他会话在短期时间窗（默认 24 小时）内、且未被更正/删卡截断的最近对话。"""
+        now_dt = datetime.fromisoformat(now_iso)
+        rows = self.rows(
+            "SELECT * FROM messages WHERE workspace_id=? AND session_id!=? ORDER BY rowid DESC LIMIT 40",
+            (workspace_id, current_session_id),
+        )
+        kept = []
+        for row in rows:
+            if cutoff_created_at and row["created_at"] <= cutoff_created_at:
+                continue
+            age_hours = (now_dt - datetime.fromisoformat(row["created_at"])).total_seconds() / 3600.0
+            if -0.05 <= age_hours <= max_age_hours:
+                kept.append(row)
+            if len(kept) >= limit:
+                break
+        return list(reversed(kept))
+
+    def log(self, db, workspace_id, memory_id, action, reason, before=None, after=None, at=None):
+        db.execute("INSERT INTO memory_changes VALUES(?,?,?,?,?,?,?,?)", (uid(),workspace_id,memory_id,action,reason,dumps(before) if before is not None else None,dumps(after) if after is not None else None,at or self.now(workspace_id)))

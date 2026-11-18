@@ -1,0 +1,2 @@
+# 仅运行 scripts/check_layout.py 时需要；使用独立的临时 Chrome，不读取个人资料。
+playwright==1.64.1

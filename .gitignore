@@ -1,0 +1,27 @@
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+.env
+.env.*
+!.env.example
+data/
+artifacts/
+*.sqlite*
+
+# Local collaboration and unpublished research
+AGENTS.md
+AGENTS.override.md
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+.agents/
+.codex/
+/PROJECT_HANDOFF.md
+/docs/
+/scripts/compile_v2_notes.py
+/scripts/curate_100_papers.py
+/scripts/curate_v2_papers.py
+/scripts/fetch_fulltext.py
+/scripts/harvest_literature.py
+

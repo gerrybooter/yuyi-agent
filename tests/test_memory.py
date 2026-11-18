@@ -1,0 +1,435 @@
+import json
+import pytest
+from fastapi.testclient import TestClient
+from yuyi.app import create_app
+from yuyi.models import Candidate, ChatInput, MemoryEdit
+from yuyi.provider import ProviderError
+from yuyi.store import Store, uid
+from yuyi.memory import strength, pack, format_memory_for_reply
+
+
+@pytest.fixture
+def client(tmp_path):
+    with TestClient(create_app(tmp_path)) as client:
+        yield client
+
+
+def space(client,strategy='lifecycle'):
+    workspace = client.post('/api/workspaces',json={'name':'测试空间','strategy':strategy}).json()
+    session = client.get(f"/api/workspaces/{workspace['id']}/sessions").json()[0]
+    return workspace['id'],session['id']
+
+
+def send(client,wid,sid,text,request_id=None):
+    return client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat',json={'content':text,'request_id':request_id or uid()})
+
+
+def seed(client,wid,sid,text,key='event',importance=.8,kind='episode',operation='add',target_id=None,topics=None):
+    store = client.app.state.store
+    mid = uid()
+    with store.connect() as db:
+        db.execute('INSERT INTO messages VALUES(?,?,?,?,?,?,?)',(mid,wid,sid,'user',text,store.now(wid),uid()))
+    candidate = Candidate(key=key,content=text,evidence_quote=text,topics=topics if topics is not None else ['学习','情绪'],importance=importance,kind=kind,operation=operation,target_id=target_id)
+    ids,_ = client.app.state.service.memory.ingest(wid,mid,[candidate])
+    return ids[0],mid
+
+
+def test_cross_session_habit_without_recent_history(client):
+    wid,sid = space(client)
+    assert send(client,wid,sid,'以后我倾诉烦恼时，希望你先听我说，别急着给建议。').status_code == 200
+    new = client.post(f'/api/workspaces/{wid}/sessions',json={}).json()['id']
+    response = send(client,wid,new,'最近面试的事让我心烦。').json()
+    assert response['debug']['recent_message_ids'] == []
+    assert any(m['kind']=='habit' for m in response['debug']['selected_memories'])
+    assert '先听着' in response['message']['content']
+    assert response['debug']['provider'] == 'demo'
+
+
+def test_requests_are_idempotent_and_cannot_be_reused_for_other_text(client):
+    wid,sid = space(client)
+    key=uid()
+    first=send(client,wid,sid,'我终于收到录取通知了，这件事很重要。',key).json()
+    second=send(client,wid,sid,'我终于收到录取通知了，这件事很重要。',key).json()
+    assert first['message']['id']==second['message']['id']
+    assert second['cached']
+    assert len(client.get(f'/api/workspaces/{wid}/sessions/{sid}/messages').json())==2
+    assert send(client,wid,sid,'不同的消息',key).status_code==400
+
+
+def test_spaces_and_sessions_are_isolated(client):
+    a,sa=space(client); b,sb=space(client)
+    memory_id,_=seed(client,a,sa,'我收到了重要录取通知。')
+    assert client.get(f'/api/workspaces/{b}/memories/{memory_id}').status_code==404
+    assert client.get(f'/api/workspaces/{b}/sessions/{sa}/messages').status_code==404
+    response=send(client,b,sb,'你记得我的录取通知吗？').json()
+    assert not response['debug']['selected_memories']
+
+
+def test_only_user_quotes_can_be_sources(client):
+    wid,sid=space(client)
+    response=send(client,wid,sid,'你好，今天想聊一聊。').json()
+    engine=client.app.state.service.memory
+    with pytest.raises(ValueError):
+        engine.ingest(wid,response['message']['id'],[Candidate(key='bad',content='伪事实',evidence_quote='伪事实')])
+    user=client.app.state.store.one("SELECT id FROM messages WHERE session_id=? AND role='user'",(sid,))
+    ids,warnings=engine.ingest(wid,user['id'],[Candidate(key='bad',content='用户住在东京',evidence_quote='东京')])
+    assert not ids and warnings
+
+
+def test_retrieval_and_repetition_do_not_reinforce(client):
+    wid,sid=space(client)
+    engine=client.app.state.service.memory
+    memory_id,_=seed(client,wid,sid,'考试经历对我很重要。')
+    original=engine.get(wid,memory_id)
+    for _ in range(5): engine.retrieve(wid,'考试的经历')
+    seed(client,wid,sid,'还是在说同一次考试的事情。',key='event')
+    final=engine.get(wid,memory_id)
+    assert final['retrieval_count']==5
+    assert final['base_strength']==original['base_strength']
+    assert final['strength_at']==original['strength_at']
+
+
+def test_only_confirmed_distinct_events_reinforce(client):
+    wid,sid=space(client);engine=client.app.state.service.memory
+    memory_id,_=seed(client,wid,sid,'第一场考试，我希望先被倾听。')
+    seed(client,wid,sid,'复述第一场考试。')
+    seed(client,wid,sid,'第二场考试，我再次反馈需要倾听。')
+    sources=client.app.state.service.detail(wid,memory_id)['sources']
+    original=engine.get(wid,memory_id)['base_strength']
+    engine.confirm_evidence(wid,memory_id,sources[0]['id'],'exam-1')
+    engine.confirm_evidence(wid,memory_id,sources[1]['id'],'exam-1')
+    assert engine.get(wid,memory_id)['base_strength']==original
+    engine.confirm_evidence(wid,memory_id,sources[2]['id'],'exam-2')
+    reinforced=engine.get(wid,memory_id)['base_strength']
+    assert reinforced>original
+    engine.confirm_evidence(wid,memory_id,sources[2]['id'],'exam-2')
+    assert engine.get(wid,memory_id)['base_strength']==reinforced
+
+
+def test_elapsed_time_and_maintenance_are_idempotent(client):
+    wid,sid=space(client);engine=client.app.state.service.memory
+    low,_=seed(client,wid,sid,'今天午饭吃了面。',key='lunch',importance=.1)
+    high,_=seed(client,wid,sid,'终于拿到录取，这对我很重要。',key='admission',importance=.95)
+    archived=engine.maintain(wid,14)
+    assert low in archived and high not in archived
+    anchor=engine.get(wid,high)['strength_at']
+    assert engine.maintain(wid)==[]
+    assert engine.get(wid,high)['strength_at']==anchor
+    assert engine.get(wid,low)['content']=='今天午饭吃了面。'
+    assert client.app.state.store.one('SELECT COUNT(*) AS n FROM messages WHERE workspace_id=?',(wid,))['n']==2
+
+
+def test_explicit_correction_supersedes_but_preserves_history(client):
+    wid,sid=space(client);engine=client.app.state.service.memory
+    old,_=seed(client,wid,sid,'我长期喜欢咖啡。',key='drink')
+    new,_=seed(client,wid,sid,'更正，我现在长期更喜欢茶。',key='drink',operation='correct',target_id=old)
+    assert engine.get(wid,old)['status']=='superseded'
+    assert engine.get(wid,new)['supersedes']==old
+    context,chosen=engine.retrieve(wid,'长期喜欢喝什么？')
+    assert old not in [m['id'] for m in chosen]
+    with pytest.raises(ValueError): engine.edit(wid,old,MemoryEdit(status='active'))
+
+
+def test_temporary_request_is_not_a_persistent_habit(client):
+    wid,sid=space(client)
+    send(client,wid,sid,'今天别急着给建议，先听我说。')
+    assert not any(m['kind']=='habit' for m in client.get(f'/api/workspaces/{wid}/memories').json())
+
+
+def test_budget_holds_whole_records(client):
+    wid,sid=space(client);engine=client.app.state.service.memory
+    for i in range(6):seed(client,wid,sid,'考试经历'+str(i)+'。'*100,key=str(i))
+    context,chosen=engine.retrieve(wid,'考试经历',budget=850)
+    assert len(context.encode())<=850
+    assert 0<len(chosen)<6
+    assert all(json.loads(line)['content'] for line in context.splitlines())
+
+
+def test_summary_is_rebuilt_after_withdrawal_and_recent_window_resets(client):
+    wid,sid=space(client,'summary')
+    send(client,wid,sid,'我终于收到了录取通知，这件事很重要。')
+    memory=client.get(f'/api/workspaces/{wid}/memories').json()[0]
+    assert client.app.state.store.workspace(wid)['summary']
+    client.patch(f"/api/workspaces/{wid}/memories/{memory['id']}",json={'status':'retracted'})
+    response=send(client,wid,sid,'继续聊聊。').json()
+    assert '录取' not in response['debug']['memory_context']
+    assert response['debug']['recent_message_ids']==[]
+
+
+def test_delete_card_preserves_raw_chat_but_excludes_it_from_generation(client):
+    wid,sid=space(client)
+    send(client,wid,sid,'我收到了录取通知，这很重要。')
+    memory=client.get(f'/api/workspaces/{wid}/memories').json()[0]
+    assert client.delete(f"/api/workspaces/{wid}/memories/{memory['id']}").status_code==200
+    assert client.get(f'/api/workspaces/{wid}/sessions/{sid}/messages').json()
+    response=send(client,wid,sid,'之前录取的事情，你记得吗？').json()
+    assert response['debug']['memory_context']==''
+    assert response['debug']['recent_message_ids']==[]
+
+
+def test_same_edit_cannot_refresh_strength(client):
+    wid,sid=space(client);engine=client.app.state.service.memory
+    mid,_=seed(client,wid,sid,'我收到了重要录取通知。')
+    before=engine.get(wid,mid)
+    engine.edit(wid,mid,MemoryEdit(content=before['content'],importance=before['importance'],status='active'))
+    assert engine.get(wid,mid)['strength_at']==before['strength_at']
+
+
+def test_foreign_origin_cannot_change_settings(client):
+    response=client.put('/api/settings',headers={'Origin':'https://unrelated.example'},json={'provider':'demo'})
+    assert response.status_code==403
+
+
+def test_demo_is_isolated_and_has_no_real_calls(client):
+    result=client.post('/api/demo').json();wid=result['workspace']['id']
+    assert '规则演示' in result['workspace']['name']
+    assert client.get(f'/api/workspaces/{wid}/stats').json()['llm']['calls']==0
+    assert client.get(f"/api/workspaces/{wid}/sessions/{result['session']['id']}/messages").json()==[]
+
+
+def test_shared_emotion_does_not_make_unrelated_episodes_relevant(client):
+    wid,sid=space(client)
+    memory_id,_=seed(client,wid,sid,'上次考试失利让我很难过。',key='exam')
+    _,chosen=client.app.state.service.memory.retrieve(wid,'今天面试让我紧张。')
+    assert memory_id not in [m['id'] for m in chosen]
+
+
+def test_exact_current_text_is_not_echoed_back_as_old_memory(client):
+    wid,sid=space(client)
+    text='我拿到了重要录取通知。'
+    memory_id,_=seed(client,wid,sid,text,key='admission')
+    _,chosen=client.app.state.service.memory.retrieve(wid,text)
+    assert memory_id not in [m['id'] for m in chosen]
+
+
+def test_tentative_habit_fades_out_if_unconfirmed_but_stabilizes_across_sessions(client):
+    # 分支 A：单次软性吐槽（不含“以后”，也不含“今天”），7天后未再印证应自动归档淡出
+    wid_a, s1_a = space(client)
+    send(client, wid_a, s1_a, '你一上来列一二三建议我看着头大，我只是想吐槽。')
+    habits_a = [m for m in client.get(f'/api/workspaces/{wid_a}/memories').json() if m['kind'] == 'habit']
+    assert len(habits_a) == 1
+    assert habits_a[0]['habit_mode'] == 'tentative'
+    assert habits_a[0]['half_life_days'] == 5.0
+    client.post(f'/api/workspaces/{wid_a}/maintenance', json={'advance_days': 7})
+    faded = client.get(f"/api/workspaces/{wid_a}/memories/{habits_a[0]['id']}").json()['memory']
+    assert faded['status'] == 'archived'
+
+    # 分支 B：跨两次不同会话出现同类反馈，自动确认独立证据并升级为长期相处默契
+    wid_b, s1_b = space(client)
+    send(client, wid_b, s1_b, '一上来列一二三建议我看着头大，我只是想吐槽。')
+    client.post(f'/api/workspaces/{wid_b}/maintenance', json={'advance_days': 3})
+    s2_b = client.post(f'/api/workspaces/{wid_b}/sessions', json={'title': '第二次倾诉'}).json()['id']
+    send(client, wid_b, s2_b, '工作好烦，别说教，我就是想吐个槽。')
+    habits_b = [m for m in client.get(f'/api/workspaces/{wid_b}/memories').json() if m['kind'] == 'habit']
+    assert len(habits_b) == 1
+    assert habits_b[0]['habit_mode'] == 'confirmed'
+    assert habits_b[0]['half_life_days'] >= 21.0
+    client.post(f'/api/workspaces/{wid_b}/maintenance', json={'advance_days': 14})
+    s3_b = client.post(f'/api/workspaces/{wid_b}/sessions', json={'title': '两周后'}).json()['id']
+    reply = send(client, wid_b, s3_b, '最近论文进展不顺，心里好烦。').json()
+    assert any(m['kind'] == 'habit' for m in reply['debug']['selected_memories'])
+
+
+def test_poached_chicken_consolidation_and_archival_recall(client):
+    wid, s1 = space(client)
+    send(client, wid, s1, '今天午饭在一家有实力的线下店吃了白切鸡，比外卖强多了。')
+    client.post(f'/api/workspaces/{wid}/maintenance', json={'advance_days': 5})
+    s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '第五天'}).json()['id']
+    send(client, wid, s2, '今晚加班太忙，晚饭又随便点了个外卖凑合。')
+    client.post(f'/api/workspaces/{wid}/maintenance', json={'advance_days': 5})
+    s3 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '第十天'}).json()['id']
+    res3 = send(client, wid, s3, '今天中午还是忙得只能点外卖应付一口。').json()
+    assert res3['debug']['consolidated_memory_ids']
+
+    memories = client.get(f'/api/workspaces/{wid}/memories').json()
+    impressions = [m for m in memories if m['kind'] == 'impression']
+    assert len(impressions) == 1
+    imp_detail = client.get(f"/api/workspaces/{wid}/memories/{impressions[0]['id']}").json()
+    # 巩固印象必须同时关联 3 条原始对话依据，且保留堂食对比、不篡改早先原文
+    assert len(imp_detail['sources']) == 3
+    assert '堂食' in impressions[0]['content'] and '外卖' in impressions[0]['content']
+
+    # 再过 15 天（累计 25 天）：单次白切鸡琐事已归档退出日常检索，而沉淀印象仍活跃
+    client.post(f'/api/workspaces/{wid}/maintenance', json={'advance_days': 15})
+    memories_after = client.get(f'/api/workspaces/{wid}/memories').json()
+    chicken_ep = next(m for m in memories_after if '白切鸡' in m['content'] and m['kind'] == 'episode')
+    assert chicken_ep['status'] == 'archived'
+
+    # 1) 聊无关电影日常：既不注入饮食印象，也不翻白切鸡旧账
+    s4 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '聊电影'}).json()['id']
+    unrelated = send(client, wid, s4, '周末去电影院看了一部悬疑电影。').json()
+    assert not unrelated['debug']['selected_memories']
+
+    # 2) 聊加班没吃晚饭：注入隐式饮食牵挂，但不生硬捞出已归档的白切鸡单次记录
+    s5 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '加班晚饭'}).json()['id']
+    care_turn = send(client, wid, s5, '今晚加班晚饭又没着落了。').json()
+    selected_kinds = {m['kind'] for m in care_turn['debug']['selected_memories']}
+    assert 'impression' in selected_kinds
+    assert chicken_ep['id'] not in {m['id'] for m in care_turn['debug']['selected_memories']}
+    assert '[隐式相处分寸与牵挂' in care_turn['debug']['memory_context']
+
+    # 3) 用户显式追问历史细节：穿透归档库准确找回“线下店白切鸡”原文卡片
+    s6 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '追问旧事'}).json()['id']
+    recall_turn = send(client, wid, s6, '你还记得我之前说过哪家午饭白切鸡好吃吗？').json()
+    recalled_ids = {m['id'] for m in recall_turn['debug']['selected_memories'] if m['recalled_from_archive']}
+    assert chicken_ep['id'] in recalled_ids
+    assert '白切鸡' in recall_turn['message']['content']
+
+
+def test_episode_admission_draw_is_reproducible_and_fades_to_zero():
+    from yuyi.memory import episode_admission_draw, episode_admission_probability
+
+    memory = {"id": "original", "memory_key": "chicken", "content": "线下店的白切鸡"}
+    draws = [episode_admission_draw(str(seed), memory) for seed in range(1024)]
+    rebuilt = {**memory, "id": "rebuilt"}
+    assert draws == [episode_admission_draw(str(seed), rebuilt) for seed in range(1024)]
+    assert episode_admission_probability(0.45) == 1.0
+    assert episode_admission_probability(0.1917) == pytest.approx(0.0433333333)
+    assert episode_admission_probability(0.18) == episode_admission_probability(0.178) == 0
+    rates = [
+        sum(draw < episode_admission_probability(retention) for draw in draws) / len(draws)
+        for retention in (0.45, 0.315, 0.1917, 0.178)
+    ]
+    assert rates == pytest.approx([1.0, 0.5, 0.0433, 0.0], abs=0.04)
+
+
+def test_episode_fade_at_chat_entry_and_explicit_recall(client, monkeypatch):
+    from yuyi import memory
+
+    wid, source_session = space(client)
+    source = "今天午饭在那家线下店吃了白切鸡，比外卖强多了。"
+    query = "今晚晚饭想吃点清淡的。"
+    question = "你还记得我上次夸那家线下店的哪道菜吗？"
+    card_id, _ = seed(client, wid, source_session, source, importance=0.235, topics=["饮食"])
+    service = client.app.state.service
+    engine = service.memory
+    session = client.post(f"/api/workspaces/{wid}/sessions", json={}).json()["id"]
+
+    # 在概率为 1 时，接近 1 的抽样值也能通过。
+    monkeypatch.setattr(memory, "episode_admission_draw", lambda seed, card: 0.99)
+    assert source in send(client, wid, session, query).json()["debug"]["memory_context"]
+    client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 13}).raise_for_status()
+    assert engine.get(wid, card_id)["status"] == "active"
+    assert source not in send(client, wid, session, query).json()["debug"]["memory_context"]
+    _, baseline_cards = engine.retrieve(wid, query)
+    assert card_id in {card["id"] for card in baseline_cards}
+    assert source in send(client, wid, session, question).json()["debug"]["memory_context"]
+
+    seeds = []
+
+    def low_draw(seed, card):
+        if card["id"] == card_id:
+            seeds.append(seed)
+        return 0.02
+
+    def fail_reply(*args, **kwargs):
+        raise ProviderError("模拟回复失败")
+
+    monkeypatch.setattr(memory, "episode_admission_draw", low_draw)
+    request_id = uid()
+    with monkeypatch.context() as failing:
+        failing.setattr(service.provider, "reply", fail_reply)
+        assert send(client, wid, session, query, request_id).status_code == 502
+    turn = send(client, wid, session, query, request_id).json()
+    assert len(seeds) == 2 and seeds[0] == seeds[1]
+    assert source in turn["debug"]["memory_context"]
+    selected = next(card for card in turn["debug"]["selected_memories"] if card["id"] == card_id)
+    assert 0.04 < selected["admission_probability"] < 0.05
+    retried = send(client, wid, session, query, request_id).json()
+    assert retried["cached"] and retried["debug"] == turn["debug"]
+    assert source not in send(client, wid, session, "刚看完一部悬疑电影。").json()["debug"]["memory_context"]
+
+    client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 1}).raise_for_status()
+    assert engine.get(wid, card_id)["status"] == "archived"
+    assert source not in send(client, wid, session, query).json()["debug"]["memory_context"]
+    recall = send(client, wid, session, question).json()["debug"]
+    assert source in recall["memory_context"]
+    assert any(card["id"] == card_id and card["recalled_from_archive"] for card in recall["selected_memories"])
+
+
+def test_dual_column_memory_prompt_separates_implicit_and_explicit():
+    records = [
+        {'id': '1', 'kind': 'habit', 'content': '倾诉时先倾听', 'scope': '倾诉烦恼', 'emotion': '', 'event_time': None},
+        {'id': '2', 'kind': 'episode', 'content': '拿到录取通知', 'scope': '', 'emotion': '开心', 'interaction_note': '一起庆祝', 'event_time': '上周', 'recalled_from_archive': False},
+    ]
+    formatted = format_memory_for_reply(records, budget=600)
+    assert '[隐式相处分寸与牵挂' in formatted
+    assert '[可参考的过往经历与事实' in formatted
+    assert formatted.index('[隐式相处分寸与牵挂') < formatted.index('[可参考的过往经历与事实')
+    assert len(formatted.encode('utf-8')) <= 600
+
+
+def test_sqlite_migration_upgrades_legacy_v01_memories_table(tmp_path):
+    import sqlite3
+    db_file = tmp_path / 'legacy.sqlite3'
+    conn = sqlite3.connect(db_file)
+    conn.executescript("""
+        CREATE TABLE workspaces (id TEXT PRIMARY KEY, name TEXT NOT NULL, strategy TEXT NOT NULL,
+          user_id TEXT NOT NULL, companion_id TEXT NOT NULL, created_at TEXT NOT NULL,
+          clock_days REAL NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '', summary_dirty INTEGER NOT NULL DEFAULT 1);
+        CREATE TABLE memories (id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, kind TEXT NOT NULL,
+          memory_key TEXT NOT NULL, content TEXT NOT NULL, topics TEXT NOT NULL, emotion TEXT NOT NULL,
+          scope TEXT NOT NULL, importance REAL NOT NULL, confidence REAL NOT NULL, event_time TEXT,
+          base_strength REAL NOT NULL, half_life_days REAL NOT NULL, strength_at TEXT NOT NULL,
+          created_at TEXT NOT NULL, updated_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+          supersedes TEXT, retrieval_count INTEGER NOT NULL DEFAULT 0, last_retrieved TEXT);
+    """)
+    conn.close()
+    upgraded = Store(db_file)
+    cols = {r['name'] for r in upgraded.rows("PRAGMA table_info(memories)")}
+    assert {'interaction_note', 'habit_mode', 'consolidated', 'embedding_json'}.issubset(cols)
+
+
+def test_delete_workspace_cleans_demo_space_and_protects_last_one(client):
+    demo = client.post('/api/demo').json()['workspace']
+    workspaces_before = client.get('/api/workspaces').json()
+    assert len(workspaces_before) == 2
+
+    deleted = client.delete(f"/api/workspaces/{demo['id']}")
+    assert deleted.status_code == 200
+    assert deleted.json()['deleted'] is True
+
+    workspaces_after = client.get('/api/workspaces').json()
+    assert len(workspaces_after) == 1
+    remaining_id = workspaces_after[0]['id']
+    assert remaining_id != demo['id']
+
+    # 最后一个空间不允许删除
+    blocked = client.delete(f'/api/workspaces/{remaining_id}')
+    assert blocked.status_code == 400
+    assert '保留一个' in blocked.json()['detail']
+
+
+def test_cross_session_tail_respects_24h_horizon_and_deletion_cutoff(client):
+    ws = client.post('/api/workspaces', json={'name': '跨窗短期延续', 'strategy': 'lifecycle'}).json()
+    wid = ws['id']
+    s1 = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
+
+    client.post(f'/api/workspaces/{wid}/sessions/{s1}/chat', json={'content': '我喜欢喝无糖冰美式，每次熬夜加班都会点。', 'request_id': 'tail-seed-01'}).raise_for_status()
+    client.post(f'/api/workspaces/{wid}/sessions/{s1}/chat', json={'content': '马云和马斯克谁更强？', 'request_id': 'tail-query-01'}).raise_for_status()
+
+    s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '新窗口二'}).json()['id']
+    res2 = client.post(f'/api/workspaces/{wid}/sessions/{s2}/chat', json={'content': '我刚才问了你什么问题吗？', 'request_id': 'tail-query-02'}).json()
+    assert res2['debug']['recent_message_ids'] == []
+    assert len(res2['debug']['cross_session_tail_ids']) >= 2
+    assert '马云和马斯克谁更强' in res2['message']['content']
+    ordinary = send(client, wid, s2, '刚才我在楼下碰到小周了。').raise_for_status().json()
+    assert '马云和马斯克谁更强' not in ordinary['message']['content']
+
+    client.post(f'/api/workspaces/{wid}/maintenance', json={'advance_days': 3}).raise_for_status()
+    s3 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '新窗口三'}).json()['id']
+    res3 = client.post(f'/api/workspaces/{wid}/sessions/{s3}/chat', json={'content': '我刚才问了你什么问题吗？', 'request_id': 'tail-query-03'}).json()
+    assert res3['debug']['cross_session_tail_ids'] == []
+
+    s4 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '新窗口四'}).json()['id']
+    client.post(f'/api/workspaces/{wid}/sessions/{s4}/chat', json={'content': '我今天还是点了一杯冰美式。', 'request_id': 'tail-query-04'}).raise_for_status()
+    memories = client.get(f'/api/workspaces/{wid}/memories').json()
+    assert memories
+    client.delete(f"/api/workspaces/{wid}/memories/{memories[0]['id']}").raise_for_status()
+
+    s5 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '新窗口五'}).json()['id']
+    res5 = client.post(f'/api/workspaces/{wid}/sessions/{s5}/chat', json={'content': '我刚才聊了什么？', 'request_id': 'tail-query-05'}).json()
+    assert res5['debug']['cross_session_tail_ids'] == []
+
+
+

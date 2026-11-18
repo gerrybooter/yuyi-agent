@@ -1,0 +1,403 @@
+import json
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from yuyi.app import create_app
+from yuyi.persona import build_v2_messages
+from yuyi.provider import Provider
+from yuyi.store import uid
+
+
+@pytest.mark.parametrize('status,expected',[(401,'密钥鉴权失败'),(402,'余额不足'),(404,'接口路径或模型不存在'),(429,'频率或并发')])
+def test_provider_errors_explain_cause_without_exposing_key(tmp_path,status,expected):
+    def handler(request):
+        return httpx.Response(status,json={'error':{'message':'failed placeholder-not-a-real-key'}})
+    with TestClient(create_app(tmp_path,httpx.MockTransport(handler))) as client:
+        setup(client)
+        response=client.post('/api/settings/test')
+        assert response.status_code==502
+        assert expected in response.json()['detail']
+        assert 'placeholder-not-a-real-key' not in response.text
+
+
+def test_network_permission_error_is_not_reported_as_bad_key(tmp_path):
+    def handler(request):
+        denied=PermissionError(13,'denied')
+        denied.winerror=10013
+        raise httpx.ConnectError('connection failed',request=request) from denied
+    with TestClient(create_app(tmp_path,httpx.MockTransport(handler))) as client:
+        setup(client)
+        response=client.post('/api/settings/test')
+        assert response.status_code==502
+        assert '10013' in response.json()['detail']
+        assert '这不是密钥鉴权失败' in response.json()['detail']
+
+
+def test_read_timeout_has_specific_message(tmp_path):
+    def handler(request):
+        raise httpx.ReadTimeout('timeout',request=request)
+    with TestClient(create_app(tmp_path,httpx.MockTransport(handler))) as client:
+        setup(client)
+        response=client.post('/api/settings/test')
+        assert '等待模型回复超过75秒' in response.json()['detail']
+
+
+def setup(client):
+    wid=client.get('/api/workspaces').json()[0]['id']
+    sid=client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
+    response=client.put('/api/settings',json={'provider':'api','base_url':'https://model.example/v1','model':'test-model','api_key':'placeholder-not-a-real-key','json_mode':True})
+    assert 'api_key' not in response.json()
+    return wid,sid
+
+
+def test_api_pipeline_and_usage_are_real_protocol_mocked(tmp_path):
+    requests=[]
+    def handler(request):
+        payload=json.loads(request.content);requests.append(payload)
+        assert request.url.path=='/v1/chat/completions'
+        if 'response_format' in payload:
+            text=json.loads(payload['messages'][-1]['content'])['current_user_text']
+            content=json.dumps({'memories':[{'key':'admission','content':text,'evidence_quote':text,'kind':'episode','importance':.9,'topics':['学习']}]},ensure_ascii=False)
+        else:content='收到，我会按当前话题回应。'
+        return httpx.Response(200,json={'choices':[{'message':{'content':content}}],'usage':{'prompt_tokens':100,'completion_tokens':25}})
+    with TestClient(create_app(tmp_path,httpx.MockTransport(handler))) as client:
+        wid,sid=setup(client)
+        response=client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat',json={'content':'我拿到了录取通知。','request_id':uid()})
+        assert response.status_code==200
+        assert response.json()['debug']['provider']=='api'
+        assert len(response.json()['debug']['calls'])==2
+        assert all(c['input_tokens']==100 for c in response.json()['debug']['calls'])
+        assert len(requests)==2
+        assert 'placeholder-not-a-real-key' not in json.dumps(response.json())
+        assert 'placeholder-not-a-real-key' not in (tmp_path/'settings.json').read_text()
+
+
+def test_failed_reply_does_not_silently_become_demo(tmp_path):
+    def handler(request):
+        body=json.loads(request.content)
+        if 'response_format' in body:
+            return httpx.Response(200,json={'choices':[{'message':{'content':'{"memories":[]}'}}]})
+        return httpx.Response(503,json={'error':{'message':'unavailable'}})
+    with TestClient(create_app(tmp_path,httpx.MockTransport(handler))) as client:
+        wid,sid=setup(client)
+        response=client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat',json={'content':'今天聊聊天。','request_id':uid()})
+        assert response.status_code==502
+        assert not client.app.state.store.rows("SELECT id FROM messages WHERE role='assistant'")
+
+
+def test_malformed_extraction_warns_without_inventing_memories(tmp_path):
+    def handler(request):
+        body=json.loads(request.content)
+        content='not-json' if 'response_format' in body else '真实接口回复（测试替身）。'
+        return httpx.Response(200,json={'choices':[{'message':{'content':content}}]})
+    with TestClient(create_app(tmp_path,httpx.MockTransport(handler))) as client:
+        wid,sid=setup(client)
+        response=client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat',json={'content':'我拿到录取通知了。','request_id':uid()})
+        assert response.status_code==200
+        assert response.json()['debug']['warnings']
+        assert client.get(f'/api/workspaces/{wid}/memories').json()==[]
+
+
+def test_optional_embedding_recalls_cross_wording_and_hides_embedding_key(tmp_path):
+    def fake_vector(text):
+        # 将“升学喜讯”与“去校区办手续”映射到同一语义方向（二者无字面二元重合）
+        if any(w in text for w in ('升学喜讯', '校区手续')):
+            return [0.95, 0.05, 0.0]
+        return [0.0, 0.05, 0.95]
+
+    def handler(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith('/embeddings'):
+            assert request.headers.get('Authorization') == 'Bearer emb-secret-token'
+            inputs = body['input']
+            data = [{'index': idx, 'embedding': fake_vector(item)} for idx, item in enumerate(inputs)]
+            return httpx.Response(200, json={'data': data, 'usage': {'prompt_tokens': 12}})
+        if 'response_format' in body:
+            text = json.loads(body['messages'][-1]['content'])['current_user_text']
+            if '升学喜讯' in text:
+                mem = [{'key': 'grad_offer', 'content': text, 'evidence_quote': text, 'kind': 'episode', 'importance': 0.9, 'topics': []}]
+            else:
+                mem = []
+            return httpx.Response(200, json={'choices': [{'message': {'content': json.dumps({'memories': mem}, ensure_ascii=False)}}], 'usage': {'prompt_tokens': 40, 'completion_tokens': 15}})
+        return httpx.Response(200, json={'choices': [{'message': {'content': '祝贺，手续慢慢办别着急。'}}], 'usage': {'prompt_tokens': 60, 'completion_tokens': 20}})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        wid = client.get('/api/workspaces').json()[0]['id']
+        s1 = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
+        saved = client.put('/api/settings', json={
+            'provider': 'api',
+            'base_url': 'https://model.example/v1',
+            'model': 'test-chat',
+            'api_key': 'chat-secret-token',
+            'embedding_base_url': 'https://embed.example/v1',
+            'embedding_model': 'bge-m3',
+            'embedding_api_key': 'emb-secret-token',
+            'json_mode': True,
+        }).json()
+        assert 'embedding_api_key' not in saved
+        assert saved['has_embedding_key'] is True
+        assert client.post('/api/settings/test').status_code == 200
+
+        assert client.post(f'/api/workspaces/{wid}/sessions/{s1}/chat', json={'content': '昨天收到了升学喜讯！', 'request_id': uid()}).status_code == 200
+        s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '新会话'}).json()['id']
+        res2 = client.post(f'/api/workspaces/{wid}/sessions/{s2}/chat', json={'content': '下周要去办校区手续了。', 'request_id': uid()}).json()
+        assert any('升学喜讯' in m['content'] for m in res2['debug']['selected_memories'])
+        assert any(c['stage'] == 'embed' for c in res2['debug']['calls'])
+        assert 'emb-secret-token' not in json.dumps(res2)
+
+
+def test_v2_banter_pipeline_routes_strips_thought_and_rewrites_cliches(tmp_path):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if 'response_format' in body:
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{"memories":[]}'}}], 'usage': {'prompt_tokens': 20, 'completion_tokens': 5}})
+        sys_msg = body['messages'][0]['content']
+        if '口语去 AI 腔改写器' in sys_msg:
+            return httpx.Response(200, json={'choices': [{'message': {'content': '企鹅搬家去了冰箱二楼，冷冻层。'}}]})
+        user_msg = body['messages'][-1]['content']
+        assert all(m['role'] != 'system' for m in body['messages'][1:]), 'strict OpenAI/DeepSeek compatibility: system role only at index 0'
+        if '谁更强' in user_msg:
+            content = '<think_character>1. 读空气：观点对比。2. 动作：直给不和稀泥。</think_character>\n<reply>这俩凑一块比挺硬凑的，非投一个我站老黄，至少不天天发推放炮。</reply>'
+        elif '冷笑话' in user_msg:
+            content = '<think_character>对方想听个笑话。</think_character>\n<reply>很高兴为您服务！1. 首先讲一个笑话；2. 其次希望您喜欢。(笑) 还有什么我可以帮您的吗？</reply>'
+        else:
+            content = '<think_character>1. 读空气：真烦了，收起毒舌先听。</think_character>\n<reply>写半天被打回真挺磨人的，先歇会儿，具体哪块把你卡住了？</reply>'
+        return httpx.Response(200, json={'choices': [{'message': {'content': content}}], 'usage': {'prompt_tokens': 80, 'completion_tokens': 30}})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        wid, sid = setup(client)
+        r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
+        assert r1['debug']['persona_mode'] == 'v2_banter'
+        assert r1['debug']['scene'] == 'opinion_sparring'
+        assert r1['debug']['exemplar_ids']
+        assert all(name.startswith('ex_opinion_') for name in r1['debug']['exemplar_ids'])
+        assert '观点对比' in r1['debug']['character_thought']
+        assert '<think_character>' not in r1['message']['content']
+        assert r1['debug']['rewritten'] is False
+
+        r2 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '给我讲个冷笑话', 'request_id': uid()}).json()
+        assert r2['debug']['scene'] == 'casual_banter'
+        assert r2['debug']['rewritten'] is True
+        assert any(c['stage'] == 'reply_rewrite' for c in r2['debug']['calls'])
+        assert '很高兴为您' not in r2['message']['content']
+        assert len(r2['debug']['ai_ism_hits']) >= 3
+
+        r3 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '算了，今天改论文改得烦死了，别给我讲道理，先听我说两句', 'request_id': uid()}).json()
+        assert r3['debug']['scene'] == 'empathy_listen'
+        assert r3['debug']['drift_guard'] is False
+
+        # 再聊 1 轮使 recent 达到 6 条，验证长聊瞬态防回弹开关生效，且历史中绝不泄露 <think_character>
+        r4 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '中午随便啃了个面包对付过去了', 'request_id': uid()}).json()
+        assert r4['debug']['drift_guard'] is True
+        stored_msgs = client.get(f'/api/workspaces/{wid}/sessions/{sid}/messages').json()
+        assert all('<think_character>' not in m['content'] and '<reply>' not in m['content'] for m in stored_msgs)
+
+
+@pytest.mark.parametrize("mode,version,prefix", [
+    ("v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2-banter-direct-v3", "你叫余忆，是 AI，没有性别"),
+])
+def test_direct_reply_modes_use_selected_persona(tmp_path, mode, version, prefix):
+    requests = []
+
+    def handler(request):
+        body = json.loads(request.content)
+        requests.append(body)
+        if 'response_format' in body:
+            return httpx.Response(200, json={'choices': [{'message': {'content': '{"memories":[]}'}}]})
+        return httpx.Response(200, json={'choices': [{'message': {'content': '好的，那我给你讲一个冷笑话。'}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        wid = client.get('/api/workspaces').json()[0]['id']
+        sid = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
+        saved = client.put('/api/settings', json={
+            'provider': 'api',
+            'persona_mode': mode,
+            'base_url': 'https://model.example/v1',
+            'model': 'test-model',
+            'api_key': 'placeholder-not-a-real-key',
+            'json_mode': True,
+        }).json()
+        assert saved['persona_mode'] == mode
+        assert client.get('/api/settings').json()['persona_mode'] == mode
+
+        client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '你喜欢冷幽默吗？', 'request_id': uid()}).raise_for_status()
+        current = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '接着聊'}).json()['id']
+        url = f'/api/workspaces/{wid}/sessions/{current}/chat'
+        client.post(url, json={'content': '讲个冷笑话', 'request_id': uid()}).raise_for_status()
+        res = client.post(url, json={'content': '再来一个', 'request_id': uid()}).json()
+        assert res['debug']['persona_mode'] == mode
+        assert res['debug']['persona_version'] == version
+        assert res['debug']['scene'] is None
+        assert res['debug']['exemplar_ids'] == []
+        assert [call['stage'] for call in res['debug']['calls']].count('reply') == 1
+        assert 'reply_rewrite' not in [call['stage'] for call in res['debug']['calls']]
+        messages = requests[-1]['messages']
+        prompt = messages[0]['content']
+        assert prompt.startswith(prefix)
+        assert '你喜欢冷幽默吗' in prompt
+        assert '本轮参考情景' not in prompt and '<think_character>' not in prompt
+        assert [msg['content'] for msg in messages[1:]] == [
+            '讲个冷笑话', '好的，那我给你讲一个冷笑话。', '再来一个'
+        ]
+
+
+def test_v2_cross_session_working_tail_and_diplomacy_rewrite(tmp_path):
+    requests = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode('utf-8'))
+        requests.append(payload)
+        if 'response_format' in payload:
+            return httpx.Response(
+                200,
+                json={
+                    'choices': [{'message': {'content': '{"memories":[]}'}}],
+                    'usage': {'prompt_tokens': 12, 'completion_tokens': 8},
+                },
+            )
+        sys_msg = payload['messages'][0]['content']
+        if '口语去 AI 腔改写器' in sys_msg:
+            content = '硬要分高下我偏马斯克一点，火箭回收实打实飞上天了。'
+        elif '其他窗口过去 24 小时的对话摘录' in sys_msg:
+            content = '<think_character>接住他刚跨窗追问的问题</think_character>\n<reply>还能是啥，刚不还问我马云和马斯克谁更强吗，转个窗口就把我当金鱼了？</reply>'
+        else:
+            content = '<think_character>先吐槽他突然比首富</think_character>\n<reply>这俩压根不是一个赛道的，非要比的话，谁强看你说的是哪方面。</reply>'
+        return httpx.Response(
+            200,
+            json={
+                'choices': [{'message': {'content': content}}],
+                'usage': {'prompt_tokens': 20, 'completion_tokens': 18},
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    with TestClient(create_app(tmp_path, transport=transport)) as client:
+        wid, s1 = setup(client)
+        res1 = client.post(
+            f'/api/workspaces/{wid}/sessions/{s1}/chat',
+            json={'content': '马云和马斯克谁更强', 'request_id': uid()},
+        ).json()
+        assert res1['debug']['rewritten'] is True
+        assert '端水和稀泥外交腔' in res1['debug']['ai_ism_hits']
+        assert '火箭回收' in res1['message']['content']
+
+        before_s2_count = len(requests)
+        s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '新窗口'}).json()['id']
+        res2 = client.post(
+            f'/api/workspaces/{wid}/sessions/{s2}/chat',
+            json={'content': '我刚才问了你什么问题吗？', 'request_id': uid()},
+        ).json()
+        assert res2['debug']['recent_message_ids'] == []
+        assert len(res2['debug']['cross_session_tail_ids']) == 2
+        s2_reply_req = next(r for r in requests[before_s2_count:] if 'response_format' not in r)
+        sys_prompt = s2_reply_req['messages'][0]['content']
+        assert '其他窗口过去 24 小时的对话摘录' in sys_prompt
+        assert '马云和马斯克谁更强' in sys_prompt
+        assert '马云和马斯克' in res2['message']['content']
+
+
+@pytest.mark.parametrize(("text", "scene"), [
+    ("你会打棒球吗", "casual_banter"),
+    ("那你接着讲个冷笑话", "casual_banter"),
+    ("刚才我在楼下碰到小周了", "casual_banter"),
+    ("那这俩你站谁", "opinion_sparring"),
+    ("今天先听我说，别给我建议", "empathy_listen"),
+    ("压力测试时接口一直报错，怎么排查？", "grounded_help"),
+    ("今天在办公室没睡好，桌子太硬了", "casual_banter"),
+    ("那个安装包终于下完了", "casual_banter"),
+    ("午休总是睡不好，有什么办法？", "grounded_help"),
+])
+def test_v2_scene_guidance_keeps_both_sides_of_conversation(text, scene):
+    recent = [
+        {"role": "user", "content": "我最近在看冷幽默"},
+        {"role": "assistant", "content": "要不要再听个冷笑话？"},
+    ]
+    messages, routing, _, _ = build_v2_messages(text, recent, "", "conversation-test")
+    assert routing.scene == scene
+    assert messages[1:-1] == recent
+    assert "试探" not in messages[0]["content"]
+    assert "对方正在追问你记不记得" not in messages[0]["content"]
+
+
+@pytest.mark.parametrize("mode", ["v2_banter", "v2_direct"])
+def test_v2_repeated_question_includes_previous_answer_across_windows(tmp_path, mode):
+    prompts = []
+    old_question = "你喜欢黑白电影吗"
+    old_answer = "挺喜欢，尤其是用影子讲故事的。"
+
+    def handler(request):
+        payload = json.loads(request.content)
+        messages = payload["messages"]
+        if "response_format" in payload:
+            answer = '{"memories":[]}'
+        else:
+            prompts.append(messages[0]["content"])
+            answer = old_answer if messages[-1]["content"] == old_question else "嗯，我在。"
+        return httpx.Response(200, json={"choices": [{"message": {"content": answer}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        wid, first_session = setup(client)
+        client.put("/api/settings", json={
+            "provider": "api",
+            "base_url": "https://model.example/v1",
+            "model": "test-model",
+            "persona_mode": mode,
+        }).raise_for_status()
+
+        def chat(session, content):
+            return client.post(
+                f"/api/workspaces/{wid}/sessions/{session}/chat",
+                json={"content": content, "request_id": uid()},
+            ).raise_for_status().json()
+
+        saved = chat(first_session, old_question)
+        for n in range(4):
+            chat(first_session, f"聊点别的，第{n}条。")
+
+        second_session = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "新窗口"}).json()["id"]
+        for n in range(3):
+            chat(second_session, f"这边先说些别的，第{n}条。")
+
+        reopened = chat(second_session, "你是喜欢黑白电影吗？")
+        excerpt_ids = reopened["debug"]["cross_session_tail_ids"]
+        assert len(excerpt_ids) == 2
+        assert saved["message"]["id"] in excerpt_ids
+        assert f"用户：{old_question}\n余忆：{old_answer}" in prompts[-1]
+        assert chat(second_session, "你是做什么的？")["debug"]["cross_session_tail_ids"] == []
+
+        client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 2}).raise_for_status()
+        assert chat(second_session, "你是喜欢黑白电影吗？")["debug"]["cross_session_tail_ids"] == []
+
+
+@pytest.mark.parametrize("mode", ["v1_calm", "v2_banter", "v2_direct"])
+def test_identity_overrides_legacy_persona_and_preserves_compound_questions(mode, monkeypatch):
+    provider = Provider(None, None)
+    config = {"provider": "api", "persona_mode": mode}
+    recent = [{"role": "assistant", "content": "按以前的设定，我是女生。"}]
+    prompts = []
+
+    def complete(workspace_id, request_id, stage, messages, config):
+        prompts.append(messages)
+        return "我是 AI，没有性别。故事可以从这里开始。"
+
+    monkeypatch.setattr(provider, "complete", complete)
+    for backend in ("demo", "api"):
+        reply = provider.reply("w", "identity", "你是男的还是女的？", recent, "", [], {**config, "provider": backend})
+        assert reply == "我是余忆，一个 AI，没有性别。"
+        assert provider.pop_reply_meta("identity")["scene"] == "identity"
+    assert prompts == []
+
+    question = "你是真人吗？顺便讲个故事。"
+    provider.reply("w", "compound", question, recent, "", [], config)
+    messages, = prompts
+    assert "是 AI，没有性别" in messages[0]["content"]
+    assert "旧回答里的错误" in messages[0]["content"]
+    assert messages[-1]["content"] == question
+
+
+
+
