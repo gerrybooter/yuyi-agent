@@ -77,6 +77,28 @@ class Store:
               stage TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
               input_tokens INTEGER, output_tokens INTEGER, latency_ms REAL NOT NULL,
               success INTEGER NOT NULL, created_at TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS mind_buffer (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              source_message_id TEXT NOT NULL REFERENCES messages(id),
+              loop_key TEXT NOT NULL,
+              topic TEXT NOT NULL DEFAULT '',
+              summary TEXT NOT NULL,
+              evidence_quote TEXT NOT NULL,
+              kind TEXT NOT NULL DEFAULT 'open_loop',
+              salience REAL NOT NULL DEFAULT 0.65,
+              status TEXT NOT NULL DEFAULT 'pending',
+              earliest_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              last_checked_at TEXT,
+              delivered_at TEXT,
+              delivered_session_id TEXT,
+              delivered_message_id TEXT,
+              decision_reason TEXT NOT NULL DEFAULT '');
+            CREATE INDEX IF NOT EXISTS mind_buffer_scope ON mind_buffer(workspace_id,status);
             """)
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:

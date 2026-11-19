@@ -52,6 +52,20 @@ const actions = {
   retracted: '撤回记忆',
   deleted: '删除卡片',
   clock_advanced: '推进模拟时间',
+  loop_buffered: '写入思维缓冲',
+  proactive_delivered: '主动轻追问',
+  proactive_no_reply: '门控保持沉默 (NO_REPLY)',
+  loop_resolved: '未闭环已完结',
+  loop_expired: '缓冲事项过期',
+  loop_suppressed: '抑制主动提及',
+};
+const bufferStates = {
+  waiting: '等待时间窗',
+  due: '已成熟可评估',
+  delivered: '已主动发出',
+  resolved: '已闭环',
+  expired: '已过期',
+  suppressed: '已抑制',
 };
 
 let toastTimer;
@@ -395,6 +409,7 @@ function renderSessions() {
 function messageNode(message, options = {}) {
   const { pending = false, usedMemoriesCount = 0 } = options;
   const node = el('article', '', `message ${message.role}${pending ? ' pending' : ''}`);
+  if (message.id) node.dataset.messageId = message.id;
   if (message.role === 'assistant') {
     node.append(el('div', '余', 'avatar'));
   }
@@ -411,14 +426,18 @@ function messageNode(message, options = {}) {
     contentBox.append(row);
   } else if (message.role === 'assistant') {
     renderAssistantContent(contentBox, message.content);
+    body.append(contentBox);
+    if ((message.request_id || '').startsWith('proactive:')) {
+      body.append(el('span', '◇ 主动念头 · Mind Buffer', 'proactive-tag dev-only'));
+    }
     if (usedMemoriesCount > 0) {
       const chip = el('button', `◇ 本轮参考了 ${usedMemoriesCount} 条跨会话记忆 · 查看`, 'memory-trace-chip dev-only');
       chip.type = 'button';
       chip.addEventListener('click', () => showView('research'));
-      body.append(contentBox, chip);
-      node.append(body);
-      return node;
+      body.append(chip);
     }
+    node.append(body);
+    return node;
   } else {
     contentBox.textContent = message.content;
   }
@@ -458,6 +477,38 @@ async function selectSession(id, keepInput = false) {
     $('#messages').scrollTop = $('#messages').scrollHeight;
   } finally {
     lock(false);
+  }
+  checkProactive(false).catch(() => {});
+}
+
+async function checkProactive(manual = false) {
+  if (!state.workspace || !state.session) return;
+  if (!manual && (state.workspace.strategy === 'none' || state.settings.proactive_enabled === false)) return;
+  const wid = state.workspace.id;
+  const sid = state.session.id;
+  const res = await api(`/api/workspaces/${wid}/proactive/check`, {
+    method: 'POST',
+    body: JSON.stringify({ session_id: sid, manual }),
+  });
+  if (state.workspace?.id !== wid) return;
+  state.lastProactive = res;
+  if ($('#proactiveStatus')) {
+    $('#proactiveStatus').textContent = `最近门控：${res.action} — ${res.reason}`;
+  }
+  if (res.action === 'SPEAK' && res.message) {
+    if (state.session?.id === sid && !$(`[data-message-id="${res.message.id}"]`)) {
+      syncChatEmptyState(true);
+      $('#messages').append(messageNode(res.message));
+      $('#messages').scrollTop = $('#messages').scrollHeight;
+    }
+    state.sessions = await api(path('/sessions'));
+    renderSessions();
+    if (manual) toast('Mind Buffer 已向当前对话发出一条主动轻追问。');
+  } else if (manual) {
+    toast(`门控结果：NO_REPLY（${res.reason}）`);
+  }
+  if (manual || ($('#researchView') && !$('#researchView').hidden)) {
+    await loadResearch();
   }
 }
 
@@ -672,11 +723,36 @@ function changeNode(change) {
   return node;
 }
 
+function bufferCardNode(item) {
+  const card = el('div', '', 'buffer-card');
+  const head = el('div', '', 'buffer-head');
+  const badge = el('span', bufferStates[item.window_state] || item.window_state, `buffer-pill state-${item.window_state}`);
+  head.append(el('strong', item.topic || item.loop_key), badge);
+  card.append(head, el('p', item.summary, 'buffer-summary'));
+  card.append(el('small', `原文依据：${item.evidence_quote}`, 'buffer-meta'));
+  card.append(el('small', `重要度 ${Number(item.salience).toFixed(2)} · 成熟时间 ${date(item.earliest_at)} · 过期 ${date(item.expires_at)}`, 'buffer-meta'));
+  if (item.decision_reason) {
+    card.append(el('small', `状态说明：${item.decision_reason}`, 'buffer-meta'));
+  }
+  if (item.status === 'pending') {
+    const btn = el('button', '暂不提起', 'subtle-button buffer-dismiss');
+    btn.type = 'button';
+    btn.addEventListener('click', async () => {
+      await api(path(`/mind-buffer/${item.id}/dismiss`), { method: 'POST' });
+      await loadResearch();
+      toast('已抑制该条主动提及。');
+    });
+    card.append(btn);
+  }
+  return card;
+}
+
 async function loadResearch() {
-  const [stats, changes, debug] = await Promise.all([
+  const [stats, changes, debug, buffer] = await Promise.all([
     api(path('/stats')),
     api(path('/changes')),
     api(path(`/sessions/${state.session.id}/debug`)),
+    api(path('/mind-buffer')),
   ]);
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
   const values = [
@@ -712,6 +788,8 @@ async function loadResearch() {
   }
   $('#debugText').textContent = JSON.stringify(debug, null, 2);
   $('#clockStatus').textContent = `当前空间累计推进 ${stats.clock_days} 个模拟日 · 输入 Token：${stats.llm.input_tokens ?? 0} · 输出 Token：${stats.llm.output_tokens ?? 0}`;
+  $('#mindBufferList').replaceChildren(...buffer.map((item) => bufferCardNode(item)));
+  if (!buffer.length) $('#mindBufferList').append(el('p', '当前空间还没有记录到待跟进的未闭环事项。', 'muted'));
   $('#changeList').replaceChildren(...changes.map((change) => changeNode(change)));
   if (!changes.length) $('#changeList').append(el('p', '当前空间还没有产生记忆变化记录。', 'muted'));
 }
@@ -720,6 +798,7 @@ async function openSettings() {
   state.settings = await api('/api/settings');
   $('#providerInput').value = state.settings.provider;
   $('#personaModeInput').value = personaLabels[state.settings.persona_mode] ? state.settings.persona_mode : 'v2_banter';
+  $('#proactiveEnabledInput').checked = state.settings.proactive_enabled !== false;
   $('#baseUrlInput').value = state.settings.base_url;
   $('#modelInput').value = state.settings.model;
   $('#apiKeyInput').value = '';
@@ -743,6 +822,7 @@ async function saveSettings(test = false) {
     body: JSON.stringify({
       provider: $('#providerInput').value,
       persona_mode: $('#personaModeInput').value,
+      proactive_enabled: $('#proactiveEnabledInput').checked,
       base_url: $('#baseUrlInput').value.trim(),
       model: $('#modelInput').value.trim(),
       api_key: key || null,
@@ -893,6 +973,7 @@ handle('#maintenanceButton', 'click', async () => {
   await loadMemories();
   toast(`生命周期维护完成，新增归档 ${result.archived.length} 条记忆。`);
 });
+handle('#proactiveCheckButton', 'click', () => checkProactive(true));
 handle('#demoButton', 'click', async () => {
   if (state.busy) return;
   lock(true);

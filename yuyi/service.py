@@ -5,6 +5,7 @@ from .store import uid, dumps
 from .memory import MemoryEngine, CONTEXT_BYTES, pack, format_memory_for_reply, normalized
 from .provider import ProviderError
 from .persona import PERSONA_VERSIONS
+from .proactive import MindBuffer
 
 
 def fit_text(text, budget=CONTEXT_BYTES):
@@ -45,6 +46,7 @@ class ChatService:
     def __init__(self, store, provider, settings):
         self.store, self.provider, self.settings = store, provider, settings
         self.memory = MemoryEngine(store)
+        self.proactive = MindBuffer(store)
         self.locks = defaultdict(threading.RLock)
 
     def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True):
@@ -77,12 +79,21 @@ class ChatService:
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
             context_cutoff = cutoff["created_at"] if cutoff else None
             warnings, changed, consolidated_ids = [], [], []
+            opened_loops, ext_resolved, auto_resolved = [], [], []
             try:
                 if workspace["strategy"] != "none":
+                    auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, payload.content, at)
+                    pending_loops = [
+                        {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
+                        for item in self.proactive.list_pending(workspace_id)
+                    ]
                     known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]}
                              for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
                     try:
-                        extraction = self.provider.extract(workspace_id, payload.request_id, payload.content, recent, known, config)
+                        extraction = self.provider.extract(
+                            workspace_id, payload.request_id, payload.content, recent, known, config,
+                            existing_open_loops=pending_loops,
+                        )
                         cand_embeddings = None
                         if extraction.memories and config.get("embedding_model", "").strip():
                             try:
@@ -98,9 +109,14 @@ class ChatService:
                             auto_confirm=True, embeddings=cand_embeddings,
                         )
                         warnings += rejected
+                        opened_loops, ext_resolved, loop_warnings = self.proactive.ingest_open_loops(
+                            workspace_id, session_id, message_id, extraction.open_loops, at=at,
+                        )
+                        warnings += loop_warnings
                         if any(item.operation in {"correct", "retract"} for item in extraction.memories) and changed:
                             recent = []
                             context_cutoff = self.store.now(workspace_id)
+                            self.proactive.sync_lifecycle(workspace_id, cutoff_created_at=context_cutoff)
                     except ProviderError as exc:
                         warnings.append(str(exc))
 
@@ -192,6 +208,8 @@ class ChatService:
                     ] if workspace["strategy"] == "lifecycle" else [],
                     "written_memory_ids": changed,
                     "consolidated_memory_ids": consolidated_ids,
+                    "buffered_open_loop_ids": opened_loops,
+                    "resolved_open_loop_ids": list(dict.fromkeys(auto_resolved + ext_resolved)),
                     "warnings": warnings,
                     "calls": calls,
                     "recent_message_ids": [m["id"] for m in recent[-12:]],
@@ -212,6 +230,22 @@ class ChatService:
                 with self.store.connect() as db:
                     db.execute("UPDATE turns SET status='failed' WHERE id=?", (turn_id,))
                 raise
+
+    def check_proactive(
+        self,
+        workspace_id: str,
+        session_id: str | None = None,
+        *,
+        manual: bool = False,
+        allow_proactive: bool = True,
+        config_override=None,
+    ) -> dict:
+        with self.locks[workspace_id]:
+            config = config_override or self.settings.snapshot()
+            return self.proactive.evaluate_and_act(
+                workspace_id, session_id, self.provider, config,
+                manual=manual, allow_proactive=allow_proactive,
+            )
 
     def detail(self, workspace_id, memory_id):
         memory = self.memory.get(workspace_id, memory_id)

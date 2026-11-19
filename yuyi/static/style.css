@@ -1782,3 +1782,79 @@ dialog .checkbox-label input {
   .toolbar select { width: 100%; }
   .two-columns { grid-template-columns: 1fr; }
 }
+
+/* ==================== 思维缓冲区与主动门控 ==================== */
+.mind-buffer-panel {
+  margin-top: 18px;
+}
+
+.mind-buffer-list {
+  display: grid;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.buffer-card {
+  background: #f5f4ee;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 12px 14px;
+  display: grid;
+  gap: 6px;
+}
+
+.buffer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.buffer-summary {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+}
+
+.buffer-meta {
+  font-size: 12px;
+  color: var(--ink-muted);
+  overflow-wrap: anywhere;
+}
+
+.buffer-pill {
+  font-size: 11.5px;
+  font-weight: 550;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #e9e6dc;
+  color: var(--ink-soft);
+}
+
+.buffer-pill.state-due {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.buffer-pill.state-delivered {
+  background: #dfeee3;
+  color: #1f5c35;
+}
+
+.buffer-pill.state-suppressed,
+.buffer-pill.state-expired {
+  background: #eceae3;
+  color: var(--ink-muted);
+}
+
+.buffer-dismiss {
+  justify-self: start;
+  margin-top: 2px;
+}
+
+.proactive-tag {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--accent);
+}

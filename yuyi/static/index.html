@@ -248,6 +248,8 @@
             <div class="inline-controls">
               <select id="advanceDays" aria-label="推进天数">
                 <option value="0">仅执行归档检查（+0 天）</option>
+                <option value="1">推进模拟时钟 +1 天</option>
+                <option value="3">推进模拟时钟 +3 天</option>
                 <option value="7">推进模拟时钟 +7 天</option>
                 <option value="30">推进模拟时钟 +30 天</option>
                 <option value="90">推进模拟时钟 +90 天</option>
@@ -264,6 +266,15 @@
             </details>
           </article>
         </div>
+
+        <article class="panel mind-buffer-panel">
+          <div class="panel-head">
+            <h3>思维缓冲区与主动门控（Mind Buffer / NO_REPLY）</h3>
+            <button type="button" id="proactiveCheckButton" class="subtle-button">立即评估主动门控</button>
+          </div>
+          <p id="proactiveStatus" class="panel-desc">仅在未闭环事项进入成熟时间窗且通过防打扰冷却检查时才主动开口；否则保持 NO_REPLY 沉默。</p>
+          <div id="mindBufferList" class="mind-buffer-list"></div>
+        </article>
 
         <article class="panel change-panel">
           <h3>最近的生命周期操作记录</h3>
@@ -294,6 +305,7 @@
           <option value="v1_calm">V1 · 原版平和克制基线（用于实验对照）</option>
         </select>
       </label>
+      <label class="checkbox-label"><input id="proactiveEnabledInput" type="checkbox" checked>允许跨时段主动轻追问未完结事项（不合适时自动保持 NO_REPLY 沉默）</label>
       <div id="apiFields">
         <label>接口基础地址
           <input id="baseUrlInput" type="url" placeholder="例如 https://api.deepseek.com">

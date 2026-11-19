@@ -40,6 +40,7 @@ class Settings:
             "embedding_model": os.getenv("YUYI_EMBEDDING_MODEL", ""),
             "embedding_api_key": os.getenv("YUYI_EMBEDDING_API_KEY", ""),
             "persona_mode": os.getenv("YUYI_PERSONA_MODE", "v2_banter"),
+            "proactive_enabled": True,
             "json_mode": True,
             "remember_key": False,
         }

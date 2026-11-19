@@ -21,9 +21,37 @@ class Candidate(BaseModel):
     target_id: str | None = None
 
 
+class OpenLoopCandidate(BaseModel):
+    """未闭环待跟进事项候选（仅进入思维缓冲区，不自动强制发言）。"""
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field(min_length=1, max_length=100)
+    summary: str = Field(min_length=1, max_length=300)
+    evidence_quote: str = Field(min_length=1, max_length=2000)
+    topic: str = Field(default="", max_length=60)
+    salience: float = Field(default=0.65, ge=0, le=1)
+    follow_up_after_hours: float = Field(default=18.0, ge=0.5, le=168.0)
+    expires_after_hours: float = Field(default=96.0, ge=2.0, le=720.0)
+    operation: Literal["open", "resolve"] = "open"
+
+
 class Extraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     memories: list[Candidate] = Field(default_factory=list, max_length=6)
+    open_loops: list[OpenLoopCandidate] = Field(default_factory=list, max_length=3)
+
+
+class ProactiveDecision(BaseModel):
+    """Mind Buffer 主动发言门控输出：SPEAK 或显式 NO_REPLY 沉默。"""
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["SPEAK", "NO_REPLY"]
+    message: str = Field(default="", max_length=400)
+    reason: str = Field(default="", max_length=240)
+
+
+class ProactiveCheckInput(BaseModel):
+    session_id: str | None = None
+    manual: bool = False
+    allow_proactive: bool = True
 
 
 class ConsolidationItem(BaseModel):
@@ -64,5 +92,6 @@ class SettingsInput(BaseModel):
     embedding_model: str = Field(default="", max_length=200)
     embedding_api_key: str | None = Field(default=None, max_length=2000)
     persona_mode: Literal["v2_banter", "v2_direct", "v1_calm"] = "v2_banter"
+    proactive_enabled: bool = True
     remember_key: bool = False
     json_mode: bool = True

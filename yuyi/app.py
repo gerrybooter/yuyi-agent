@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .config import Settings
-from .models import WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput
+from .models import WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput, ProactiveCheckInput
 from .store import Store, uid
 from .provider import Provider, ProviderError
 from .service import ChatService
@@ -105,6 +105,7 @@ def create_app(data_dir=None, transport=None):
                 raise ValueError("至少需要保留一个记忆空间。")
             with store.connect() as db:
                 db.execute("DELETE FROM turns WHERE workspace_id=?", (wid,))
+                db.execute("DELETE FROM mind_buffer WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM memory_changes WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM memories WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM messages WHERE workspace_id=?", (wid,))
@@ -176,7 +177,24 @@ def create_app(data_dir=None, transport=None):
     @app.post("/api/workspaces/{wid}/maintenance")
     def maintenance(wid: str, payload: MaintenanceInput):
         with service.locks[wid]:
-            return {"archived": service.memory.maintain(wid, payload.advance_days), "now": store.now(wid), "clock_days": store.workspace(wid)["clock_days"]}
+            archived = service.memory.maintain(wid, payload.advance_days)
+            service.proactive.sync_lifecycle(wid)
+            return {"archived": archived, "now": store.now(wid), "clock_days": store.workspace(wid)["clock_days"]}
+
+    @app.get("/api/workspaces/{wid}/mind-buffer")
+    def list_mind_buffer(wid: str):
+        return service.proactive.list_items(wid)
+
+    @app.post("/api/workspaces/{wid}/proactive/check")
+    def proactive_check(wid: str, payload: ProactiveCheckInput):
+        return service.check_proactive(
+            wid, payload.session_id, manual=payload.manual, allow_proactive=payload.allow_proactive,
+        )
+
+    @app.post("/api/workspaces/{wid}/mind-buffer/{item_id}/dismiss")
+    def dismiss_mind_buffer_item(wid: str, item_id: str):
+        with service.locks[wid]:
+            return service.proactive.dismiss(wid, item_id)
 
     @app.get("/api/workspaces/{wid}/changes")
     def changes(wid: str):
