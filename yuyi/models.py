@@ -21,6 +21,25 @@ class Candidate(BaseModel):
     target_id: str | None = None
 
 
+class AgentStanceCandidate(BaseModel):
+    """AI 自身在对话中真实表达过的观点、共同默契或观念变化；来源必须绑定余忆回复原文。"""
+    model_config = ConfigDict(extra="forbid")
+    key: str = Field(min_length=1, max_length=100)
+    content: str = Field(min_length=1, max_length=400)
+    evidence_quote: str = Field(min_length=1, max_length=1200)
+    topics: list[str] = Field(default_factory=list, max_length=8)
+    change_note: str = Field(default="", max_length=240)
+    importance: float = Field(default=0.55, ge=0, le=1)
+    operation: Literal["add", "revise"] = "add"
+    target_id: str | None = None
+
+
+class AgentStanceExtraction(BaseModel):
+    """余忆自身立场抽取输出；忽略无关外层字段以兼容通用测试替身返回。"""
+    model_config = ConfigDict(extra="ignore")
+    stances: list[AgentStanceCandidate] = Field(default_factory=list, max_length=2)
+
+
 class OpenLoopCandidate(BaseModel):
     """未闭环待跟进事项候选（仅进入思维缓冲区，不自动强制发言）。"""
     model_config = ConfigDict(extra="forbid")
@@ -92,6 +111,7 @@ class SettingsInput(BaseModel):
     embedding_model: str = Field(default="", max_length=200)
     embedding_api_key: str | None = Field(default=None, max_length=2000)
     persona_mode: Literal["v2_banter", "v2_direct", "v1_calm"] = "v2_banter"
+    temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
     proactive_enabled: bool = True
     remember_key: bool = False
     json_mode: bool = True

@@ -87,7 +87,10 @@ def run_condition(
                 context = ws_row["summary"]
             selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
         elif cond_key == "flat_retrieval":
-            memories = [m for m in service.memory.list(wid) if m["status"] in {"active", "archived"} and m["kind"] != "impression"]
+            memories = [
+                m for m in service.memory.list(wid)
+                if m["status"] in {"active", "archived"} and m["kind"] not in {"impression", "agent_stance"}
+            ]
             scored = []
             for m in memories:
                 rel = relevance(query, m)
@@ -121,6 +124,7 @@ def main():
     parser = argparse.ArgumentParser(description="比较整理摘要、无淡化检索与生命周期策略。")
     parser.add_argument("--live", action="store_true", help="使用本机已保存的真实 API 模型运行（会产生少量 API 调用）")
     parser.add_argument("--persona", choices=PERSONA_VERSIONS, default=None, help="覆盖对话性格与回复模式")
+    parser.add_argument("--temperature", default=None, help="覆盖对话采样温度（数字如 0.7，或 default 表示跟随服务端默认）")
     parser.add_argument("--episode-fade", choices=("smooth", "binary"), default="smooth", help="采用概率淡出或原归档截断")
     parser.add_argument("--seed", type=int, default=42, help="盲读标签与记忆准入抽样的种子")
     args = parser.parse_args()
@@ -128,11 +132,21 @@ def main():
     real_settings = Settings().snapshot()
     if args.persona:
         real_settings["persona_mode"] = args.persona
+    if args.temperature is not None:
+        raw_temp = str(args.temperature).strip().lower()
+        if raw_temp in {"default", "none", "null"}:
+            real_settings["temperature"] = None
+        else:
+            temp_val = round(float(raw_temp), 2)
+            if not (0.0 <= temp_val <= 2.0):
+                raise SystemExit("--temperature 必须在 0.0 到 2.0 之间，或填 default。")
+            real_settings["temperature"] = temp_val
     if args.live:
         if real_settings.get("provider") != "api" or not real_settings.get("model"):
             raise SystemExit("尚未在余忆中配置真实 API 模型。请先启动余忆在左下角完成模型设置，或去掉 --live 先跑规则检查。")
         config = real_settings
-        mode_title = f"真实模型调用（模型：{config['model']}）"
+        temp_desc = config.get("temperature") if config.get("temperature") is not None else "服务端默认"
+        mode_title = f"真实模型调用（模型：{config['model']}，temperature：{temp_desc}）"
     else:
         config = {**real_settings, "provider": "demo", "embedding_model": ""}
         mode_title = "本地规则演示（0 模型调用，仅核验注入上下文差异）"

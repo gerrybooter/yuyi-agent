@@ -99,6 +99,25 @@ class Store:
               delivered_message_id TEXT,
               decision_reason TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS mind_buffer_scope ON mind_buffer(workspace_id,status);
+            CREATE TABLE IF NOT EXISTS recall_ledger (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              session_id TEXT NOT NULL REFERENCES sessions(id),
+              memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+              turn_index INTEGER NOT NULL,
+              delivered_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS recall_ledger_lookup ON recall_ledger(workspace_id,session_id,memory_id,turn_index);
+            CREATE TABLE IF NOT EXISTS memory_rejections (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              kind TEXT NOT NULL,
+              memory_key TEXT NOT NULL,
+              content_norm TEXT NOT NULL,
+              content_preview TEXT NOT NULL,
+              reason TEXT NOT NULL,
+              source_memory_id TEXT,
+              created_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS memory_rejections_scope ON memory_rejections(workspace_id,kind,memory_key);
             """)
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:

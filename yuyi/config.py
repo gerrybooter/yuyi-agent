@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from pathlib import Path
 from threading import RLock
@@ -24,6 +25,21 @@ def _validate_http_url(url: str, label: str = "接口地址") -> str:
     return url.rstrip("/")
 
 
+def _parse_optional_temperature(raw: str | None, default: float | None = 0.7) -> float | None:
+    if raw is None or not str(raw).strip():
+        return default
+    text = str(raw).strip().lower()
+    if text in {"none", "default", "null"}:
+        return None
+    try:
+        val = float(text)
+    except ValueError:
+        return default
+    if not math.isfinite(val) or not (0.0 <= val <= 2.0):
+        return default
+    return round(val, 2)
+
+
 class Settings:
     def __init__(self, data_dir=None):
         load_dotenv()
@@ -40,12 +56,22 @@ class Settings:
             "embedding_model": os.getenv("YUYI_EMBEDDING_MODEL", ""),
             "embedding_api_key": os.getenv("YUYI_EMBEDDING_API_KEY", ""),
             "persona_mode": os.getenv("YUYI_PERSONA_MODE", "v2_banter"),
+            "temperature": _parse_optional_temperature(os.getenv("YUYI_TEMPERATURE"), 0.7),
             "proactive_enabled": True,
             "json_mode": True,
             "remember_key": False,
         }
         if self.path.exists():
-            self.values.update(json.loads(self.path.read_text(encoding="utf-8")))
+            loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            self.values.update(loaded)
+            if "temperature" in loaded:
+                temp = loaded["temperature"]
+                if temp is None:
+                    self.values["temperature"] = None
+                elif isinstance(temp, (int, float)) and not isinstance(temp, bool) and math.isfinite(temp) and 0.0 <= float(temp) <= 2.0:
+                    self.values["temperature"] = round(float(temp), 2)
+                else:
+                    self.values["temperature"] = 0.7
         if self.values.get("persona_mode") == "v2_direct":
             self.values["persona_mode"] = "v2_banter"
         if self.values.get("persona_mode") not in PERSONA_VERSIONS:
@@ -65,6 +91,8 @@ class Settings:
         values = payload.model_dump()
         if values.get("persona_mode") == "v2_direct":
             values["persona_mode"] = "v2_banter"
+        if values.get("temperature") is not None:
+            values["temperature"] = round(float(values["temperature"]), 2)
         values["base_url"] = _validate_http_url(values["base_url"], "接口地址")
         values["embedding_base_url"] = values["embedding_base_url"].strip()
         if values["embedding_base_url"]:

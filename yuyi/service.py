@@ -3,8 +3,8 @@ import threading
 from collections import defaultdict
 from .store import uid, dumps
 from .memory import MemoryEngine, CONTEXT_BYTES, pack, format_memory_for_reply, normalized
-from .provider import ProviderError
-from .persona import PERSONA_VERSIONS
+from .provider import ProviderError, should_extract_stance
+from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .proactive import MindBuffer
 
 
@@ -137,9 +137,10 @@ class ChatService:
                             except ProviderError as exc:
                                 warnings.append(str(exc))
 
-                context, selected = "", []
+                context, selected, retrieval_report = "", [], None
                 if workspace["strategy"] == "lifecycle":
                     query_emb = None
+                    retrieval_report = {}
                     has_searchable = any(m["status"] in {"active", "archived"} for m in self.memory.list(workspace_id))
                     if has_searchable and config.get("embedding_model", "").strip():
                         try:
@@ -150,7 +151,9 @@ class ChatService:
                     _, selected = self.memory.retrieve(
                         workspace_id, payload.content,
                         exclude_message_id=message_id, query_embedding=query_emb,
+                        session_id=session_id,
                         episode_admission_seed=turn_id if smooth_episode_fade else None,
+                        report=retrieval_report,
                     )
                     context = format_memory_for_reply(selected, budget=CONTEXT_BYTES)
                 elif workspace["strategy"] == "summary":
@@ -186,18 +189,63 @@ class ChatService:
                     exchange = related_cross_session_exchange(history, question_key) if look_for_exchange else []
                     excerpt_ids = {message["id"] for message in usual_tail + exchange}
                     cross_session_tail = [message for message in history if message["id"] in excerpt_ids]
+                familiarity = None
+                familiarity_text = ""
+                if workspace["strategy"] != "none" and persona_mode != "v1_calm":
+                    familiarity = self.memory.interaction_profile(workspace_id)
+                    familiarity_text = format_familiarity_context(familiarity)
                 text = self.provider.reply(
                     workspace_id, payload.request_id, payload.content, recent, context, selected, config,
                     cross_session_tail=cross_session_tail,
+                    familiarity_text=familiarity_text,
                 )
                 reply_meta = self.provider.pop_reply_meta(payload.request_id) if hasattr(self.provider, "pop_reply_meta") else {}
                 response_id = uid()
                 at = self.store.now(workspace_id)
+                turn_index = self.memory.next_turn_index(workspace_id, session_id)
+                with self.store.connect() as db:
+                    db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (response_id, workspace_id, session_id, "assistant", text, at, payload.request_id))
+                if workspace["strategy"] == "lifecycle" and selected:
+                    self.memory.record_delivered_recalls(
+                        workspace_id, session_id, turn_index, selected,
+                        explicit_recall=bool((retrieval_report or {}).get("explicit_recall")),
+                        at=at,
+                    )
+                stance_ids: list[str] = []
+                if (
+                    workspace["strategy"] == "lifecycle"
+                    and reply_meta.get("scene") != "identity"
+                    and should_extract_stance(text)
+                ):
+                    try:
+                        existing_stances = [
+                            {k: m[k] for k in ["id", "memory_key", "content", "status"]}
+                            for m in self.memory.list(workspace_id)
+                            if m["kind"] == "agent_stance" and m["status"] in {"active", "archived"}
+                        ]
+                        stance_ext = self.provider.extract_agent_stance(
+                            workspace_id, payload.request_id, payload.content, text, existing_stances, config,
+                        )
+                        stance_embs = None
+                        if stance_ext.stances and config.get("embedding_model", "").strip():
+                            try:
+                                stance_embs = self.provider.embed(
+                                    workspace_id, payload.request_id, [s.content for s in stance_ext.stances], config,
+                                )
+                            except ProviderError as emb_exc:
+                                warnings.append(str(emb_exc))
+                        stance_ids, stance_rejected = self.memory.ingest_agent_stances(
+                            workspace_id, message_id, response_id, stance_ext.stances, embeddings=stance_embs,
+                        )
+                        warnings += stance_rejected
+                    except ProviderError as exc:
+                        warnings.append(str(exc))
                 calls = self.store.rows("SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid", (workspace_id, payload.request_id))
                 debug = {
                     "strategy": workspace["strategy"],
                     "provider": config["provider"],
                     "model": config["model"] if config["provider"] == "api" else "rule-demo-v0.4",
+                    "temperature": reply_meta.get("temperature"),
                     "memory_context": context,
                     "memory_bytes": len(context.encode("utf-8")),
                     "budget_bytes": CONTEXT_BYTES,
@@ -208,8 +256,11 @@ class ChatService:
                     ] if workspace["strategy"] == "lifecycle" else [],
                     "written_memory_ids": changed,
                     "consolidated_memory_ids": consolidated_ids,
+                    "agent_stance_ids": stance_ids,
                     "buffered_open_loop_ids": opened_loops,
                     "resolved_open_loop_ids": list(dict.fromkeys(auto_resolved + ext_resolved)),
+                    "familiarity": familiarity,
+                    "retrieval_report": retrieval_report if workspace["strategy"] == "lifecycle" else None,
                     "warnings": warnings,
                     "calls": calls,
                     "recent_message_ids": [m["id"] for m in recent[-12:]],
@@ -222,7 +273,6 @@ class ChatService:
                     "rewritten": reply_meta.get("rewritten", False),
                 }
                 with self.store.connect() as db:
-                    db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (response_id, workspace_id, session_id, "assistant", text, at, payload.request_id))
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
                 message = self.store.one("SELECT * FROM messages WHERE id=?", (response_id,))
                 return {"message": message, "debug": debug, "cached": False}
@@ -249,7 +299,7 @@ class ChatService:
 
     def detail(self, workspace_id, memory_id):
         memory = self.memory.get(workspace_id, memory_id)
-        sources = self.store.rows("SELECT s.*,m.content AS original_content,m.session_id,m.created_at FROM memory_sources s JOIN messages m ON m.id=s.message_id WHERE s.memory_id=? AND m.workspace_id=? ORDER BY m.rowid", (memory_id, workspace_id))
+        sources = self.store.rows("SELECT s.*,m.role AS source_role,m.content AS original_content,m.session_id,m.created_at FROM memory_sources s JOIN messages m ON m.id=s.message_id WHERE s.memory_id=? AND m.workspace_id=? ORDER BY m.rowid", (memory_id, workspace_id))
         changes = self.store.rows("SELECT * FROM memory_changes WHERE memory_id=? AND workspace_id=? ORDER BY rowid DESC", (memory_id, workspace_id))
         return {"memory": memory, "sources": sources, "changes": changes}
 

@@ -104,6 +104,8 @@ def create_app(data_dir=None, transport=None):
             if total <= 1:
                 raise ValueError("至少需要保留一个记忆空间。")
             with store.connect() as db:
+                db.execute("DELETE FROM recall_ledger WHERE workspace_id=?", (wid,))
+                db.execute("DELETE FROM memory_rejections WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM turns WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM mind_buffer WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM memory_changes WHERE workspace_id=?", (wid,))
@@ -167,12 +169,8 @@ def create_app(data_dir=None, transport=None):
     @app.delete("/api/workspaces/{wid}/memories/{mid}")
     def delete_memory(wid: str, mid: str):
         with service.locks[wid]:
-            service.memory.get(wid, mid)
-            with store.connect() as db:
-                db.execute("DELETE FROM memories WHERE id=? AND workspace_id=?", (mid, wid))
-                db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (wid,))
-                store.log(db, wid, None, "deleted", "删除卡片并重建后续生成窗口；原始聊天仍保留", None, {"memory_id": mid})
-        return {"deleted": True, "scope": "记忆卡片、其来源关联与变更记录；原始聊天、历史回复与调试快照仍保留。"}
+            service.memory.delete(wid, mid)
+        return {"deleted": True, "scope": "记忆卡片、其来源关联与变更记录；已登记防回流保护，原始聊天与调试快照仍保留。"}
 
     @app.post("/api/workspaces/{wid}/maintenance")
     def maintenance(wid: str, payload: MaintenanceInput):

@@ -22,6 +22,12 @@ const kinds = {
   fact: '明确的信息',
   habit: '相处的方式',
   impression: '沉淀的印象与牵挂',
+  agent_stance: '余忆的看法与变化',
+};
+const stageLabels = {
+  stranger: '初识（普通网友分寸）',
+  warming: '渐熟（慢慢熟悉）',
+  familiar: '熟络（长期伙伴）',
 };
 const habitModes = {
   tentative: '试探中 · 待二次印证',
@@ -50,6 +56,8 @@ const actions = {
   user_edited: '手动修订',
   superseded: '更正旧认识',
   retracted: '撤回记忆',
+  stance_revised: '调整了原先看法',
+  backflow_blocked: '拦截已否决回流',
   deleted: '删除卡片',
   clock_advanced: '推进模拟时间',
   loop_buffered: '写入思维缓冲',
@@ -629,6 +637,7 @@ function renderMemories() {
 
     let badgeClass = 'kind-label';
     if (memory.kind === 'impression') badgeClass += ' kind-impression';
+    else if (memory.kind === 'agent_stance') badgeClass += ' kind-agent-stance';
     else if (memory.kind === 'habit' && memory.habit_mode === 'tentative') badgeClass += ' kind-habit-tentative';
 
     const top = el('div', '', 'card-top');
@@ -673,9 +682,10 @@ async function openMemory(id) {
   tools.replaceChildren();
 
   for (const source of sources) {
+    const roleLabel = source.source_role === 'assistant' ? '余忆原话' : '用户原话';
     const card = el('div', '', 'source');
     card.append(
-      el('small', `${date(source.created_at)} · 用户原话`),
+      el('small', `${date(source.created_at)} · ${roleLabel}`),
       el('p', source.original_content),
       el('small', `绑定引文：${source.quote}`),
     );
@@ -776,10 +786,21 @@ async function loadResearch() {
   if (debug) {
     const pMode = personaLabels[debug.persona_mode] || '固定人格';
     const hits = debug.ai_ism_hits?.length ? `${debug.ai_ism_hits.join('、')}（${debug.rewritten ? '已触发改写' : '未改写'}）` : '未命中套话护栏';
+    const fam = debug.familiarity;
+    const sc = debug.retrieval_report?.suppressed_counts;
+    const sampleNotes = (debug.retrieval_report?.suppressed_samples || [])
+      .slice(0, 3)
+      .map((s) => `${s.gate}: ${s.content}（${s.detail}）`)
+      .join('；');
     const thoughtParts = [
       `管线模式：${pMode}`,
+      debug.provider === 'api' ? `采样温度：${debug.temperature === null || debug.temperature === undefined ? '服务端默认' : debug.temperature}` : '',
+      fam ? `相处阶段：${stageLabels[fam.stage] || fam.stage}（第 ${fam.distinct_active_days} 天 · 已完成 ${fam.completed_turns} 轮 · 默契 ${fam.confirmed_habits} / 观点 ${fam.agent_stances ?? 0}）` : '',
       debug.scene_label ? `特殊处理：${debug.scene_label} (${debug.scene})` : '',
       debug.cross_session_tail_ids?.length ? `跨窗短期衔接：已延续最近 ${debug.cross_session_tail_ids.length} 条同日对话` : '',
+      debug.agent_stance_ids?.length ? `余忆自身观点记录：本轮更新 ${debug.agent_stance_ids.length} 条` : '',
+      sc ? `压制统计：低相关 ${sc.low_relevance || 0} ｜ 概率淡出 ${sc.episode_fade || 0} ｜ 会话冷却 ${sc.session_cooldown || 0} ｜ 预算裁剪 ${sc.budget_trimmed || 0}` : '',
+      sampleNotes ? `本轮拦截示例：${sampleNotes}` : '',
       debug.provider === 'api' && debug.persona_mode === 'v2_banter' ? `AI味监测：${hits}` : '',
     ].filter(Boolean);
     $('#thoughtText').textContent = thoughtParts.join('\n');
@@ -801,6 +822,10 @@ async function openSettings() {
   $('#proactiveEnabledInput').checked = state.settings.proactive_enabled !== false;
   $('#baseUrlInput').value = state.settings.base_url;
   $('#modelInput').value = state.settings.model;
+  $('#temperatureInput').value =
+    state.settings.temperature === null || state.settings.temperature === undefined
+      ? ''
+      : String(state.settings.temperature);
   $('#apiKeyInput').value = '';
   $('#apiKeyInput').placeholder = state.settings.has_key ? '已保存密钥（留空保持不变）' : '填写 API 密钥；本地免密服务可留空';
   $('#embeddingBaseUrlInput').value = state.settings.embedding_base_url || '';
@@ -817,6 +842,7 @@ async function openSettings() {
 async function saveSettings(test = false) {
   const key = $('#apiKeyInput').value;
   const embKey = $('#embeddingApiKeyInput').value;
+  const rawTemp = $('#temperatureInput').value.trim();
   state.settings = await api('/api/settings', {
     method: 'PUT',
     body: JSON.stringify({
@@ -825,6 +851,7 @@ async function saveSettings(test = false) {
       proactive_enabled: $('#proactiveEnabledInput').checked,
       base_url: $('#baseUrlInput').value.trim(),
       model: $('#modelInput').value.trim(),
+      temperature: rawTemp === '' ? null : Number(rawTemp),
       api_key: key || null,
       embedding_base_url: $('#embeddingBaseUrlInput').value.trim(),
       embedding_model: $('#embeddingModelInput').value.trim(),

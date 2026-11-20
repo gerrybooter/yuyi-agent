@@ -175,7 +175,7 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
         wid, sid = setup(client)
         r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
         assert r1['debug']['persona_mode'] == 'v2_banter'
-        assert r1['debug']['persona_version'] == 'v2-natural-v4'
+        assert r1['debug']['persona_version'] == 'v2-natural-v5'
         assert r1['debug']['rewritten'] is False
         assert r1['debug']['ai_ism_hits'] == []
         reply_prompt = next(r for r in requests if 'response_format' not in r)['messages'][0]['content']
@@ -202,8 +202,8 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
 
 @pytest.mark.parametrize("requested_mode,expected_mode,version,prefix", [
     ("v1_calm", "v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
-    ("v2_banter", "v2_banter", "v2-natural-v4", "你叫余忆，是 AI，没有性别"),
-    ("v2_direct", "v2_banter", "v2-natural-v4", "你叫余忆，是 AI，没有性别"),
+    ("v2_banter", "v2_banter", "v2-natural-v5", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2_banter", "v2-natural-v5", "你叫余忆，是 AI，没有性别"),
 ])
 def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, expected_mode, version, prefix):
     requests = []

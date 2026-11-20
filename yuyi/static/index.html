@@ -257,11 +257,11 @@
               <button type="button" id="maintenanceButton" class="primary-button">执行维护</button>
             </div>
             <details open>
-              <summary>当前候选生命周期策略（v0.2）</summary>
+              <summary>当前候选生命周期策略（v0.3）</summary>
               <p class="strategy-note">
-                1. 重要性决定初始保持值与半衰期；软性沟通反馈先建立试探性习惯（5天半衰期，未再印证自动淡出，跨事件二次印证升级为长期默契）。<br>
-                2. 同具体主题跨会话/跨日累积 ≥3 次独立经历时，触发一次带全部原文引文绑定的印象巩固。<br>
-                3. 回复上下文拆分为【隐式相处分寸与牵挂】与【显式过往经历与事实】双栏（共享 6000 UTF-8 字节上限）；显式追问旧事时可穿透回溯已归档记录。
+                1. 重要性决定初始保持值与半衰期；日常单次经历采用概率准入淡出，软性沟通反馈先建 5 天试探习惯，跨事件二次印证升级长期默契。<br>
+                2. 同主题累积 ≥3 次独立经历触发印象巩固；余忆自身观点与改口轨迹记为 <code>agent_stance</code>（活跃硬上限 12 条）。<br>
+                3. 注入 Recall Ledger 同会话防复读冷却、拒绝防回流账本与基于真实交互史的陌生到熟络背景；上下文仍共享 6000 UTF-8 字节上限。
               </p>
             </details>
           </article>
@@ -312,6 +312,10 @@
         </label>
         <label>对话模型名称
           <input id="modelInput" placeholder="例如 deepseek-chat 或 deepseek-flash" autocomplete="off">
+        </label>
+        <label>对话采样温度（Temperature，留空则跟随服务端默认）
+          <input id="temperatureInput" type="number" min="0" max="2" step="0.1" placeholder="推荐 0.7；留空不传参">
+          <small class="field-hint">仅作用于对话回复与改写，不改动 top_p；推荐 0.7 压低客服散文腔。</small>
         </label>
         <label>API 密钥
           <input id="apiKeyInput" type="password" placeholder="尚未设置" autocomplete="new-password">
