@@ -1,7 +1,7 @@
 const $ = (selector) => document.querySelector(selector);
 const personaLabels = {
   v1_calm: 'V1 平和对照',
-  v2_banter: 'V2 自然对话',
+  v2_banter: 'V2 电子存在者',
 };
 const state = {
   mode: 'user',
@@ -792,12 +792,21 @@ async function loadResearch() {
       .slice(0, 3)
       .map((s) => `${s.gate}: ${s.content}（${s.detail}）`)
       .join('；');
+    const tl = debug.timeline_summary;
+    const fpList = debug.timeline_footprints || [];
+    const fpNotes = fpList
+      .slice(-4)
+      .map((fp) => `${fp.day_key}（${fp.vibe}）：${fp.summary}`)
+      .join('；');
     const thoughtParts = [
       `管线模式：${pMode}`,
       debug.provider === 'api' ? `采样温度：${debug.temperature === null || debug.temperature === undefined ? '服务端默认' : debug.temperature}` : '',
       fam ? `相处阶段：${stageLabels[fam.stage] || fam.stage}（第 ${fam.distinct_active_days} 天 · 已完成 ${fam.completed_turns} 轮 · 默契 ${fam.confirmed_habits} / 观点 ${fam.agent_stances ?? 0}）` : '',
       debug.scene_label ? `特殊处理：${debug.scene_label} (${debug.scene})` : '',
-      debug.cross_session_tail_ids?.length ? `跨窗短期衔接：已延续最近 ${debug.cross_session_tail_ids.length} 条同日对话` : '',
+      tl ? `三层时间轴：近窗跨会话 ${tl.near_messages || 0} 条（24h）｜ 中期每日脚印 ${tl.mid_days || 0} 天（1–14天）｜ 长期记忆 ${tl.long_memories || 0} 条` : (
+        debug.cross_session_tail_ids?.length ? `跨窗短期衔接：已延续最近 ${debug.cross_session_tail_ids.length} 条同日对话` : ''
+      ),
+      fpNotes ? `中期画风脚印：${fpNotes}` : '',
       debug.agent_stance_ids?.length ? `余忆自身观点记录：本轮更新 ${debug.agent_stance_ids.length} 条` : '',
       sc ? `压制统计：低相关 ${sc.low_relevance || 0} ｜ 概率淡出 ${sc.episode_fade || 0} ｜ 会话冷却 ${sc.session_cooldown || 0} ｜ 预算裁剪 ${sc.budget_trimmed || 0}` : '',
       sampleNotes ? `本轮拦截示例：${sampleNotes}` : '',

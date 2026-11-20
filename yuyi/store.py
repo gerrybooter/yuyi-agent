@@ -118,6 +118,19 @@ class Store:
               source_memory_id TEXT,
               created_at TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS memory_rejections_scope ON memory_rejections(workspace_id,kind,memory_key);
+            CREATE TABLE IF NOT EXISTS timeline_footprints (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              day_key TEXT NOT NULL,
+              summary TEXT NOT NULL,
+              vibe TEXT NOT NULL DEFAULT '',
+              message_count INTEGER NOT NULL DEFAULT 0,
+              last_message_id TEXT NOT NULL,
+              last_message_at TEXT NOT NULL,
+              source_kind TEXT NOT NULL DEFAULT 'rule',
+              updated_at TEXT NOT NULL,
+              UNIQUE(workspace_id, day_key));
+            CREATE INDEX IF NOT EXISTS timeline_footprints_scope ON timeline_footprints(workspace_id,day_key);
             """)
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:
@@ -186,12 +199,14 @@ class Store:
         cutoff_created_at: str | None = None,
         max_age_hours: float = 24.0,
         limit: int = 6,
+        scan_limit: int = 80,
     ) -> list[dict]:
         """拉取同空间其他会话在短期时间窗（默认 24 小时）内、且未被更正/删卡截断的最近对话。"""
         now_dt = datetime.fromisoformat(now_iso)
+        fetch_cap = max(limit, scan_limit)
         rows = self.rows(
-            "SELECT * FROM messages WHERE workspace_id=? AND session_id!=? ORDER BY rowid DESC LIMIT 40",
-            (workspace_id, current_session_id),
+            "SELECT * FROM messages WHERE workspace_id=? AND session_id!=? ORDER BY rowid DESC LIMIT ?",
+            (workspace_id, current_session_id, fetch_cap),
         )
         kept = []
         for row in rows:

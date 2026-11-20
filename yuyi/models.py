@@ -82,6 +82,13 @@ class ConsolidationItem(BaseModel):
     importance: float = Field(default=0.78, ge=0, le=1)
 
 
+class DayFootprint(BaseModel):
+    """中期时间轴的按日画风脚印（仅概括 1–14 天前的真实聊天画风与话题线头）。"""
+    model_config = ConfigDict(extra="ignore")
+    vibe: str = Field(default="日常闲聊", max_length=32)
+    summary: str = Field(min_length=1, max_length=220)
+
+
 class WorkspaceCreate(BaseModel):
     name: str = Field(default="我的余忆", min_length=1, max_length=60)
     strategy: Literal["lifecycle", "summary", "none"] = "lifecycle"

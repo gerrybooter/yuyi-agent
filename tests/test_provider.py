@@ -175,7 +175,7 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
         wid, sid = setup(client)
         r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
         assert r1['debug']['persona_mode'] == 'v2_banter'
-        assert r1['debug']['persona_version'] == 'v2-natural-v5'
+        assert r1['debug']['persona_version'] == 'v2-natural-v6'
         assert r1['debug']['rewritten'] is False
         assert r1['debug']['ai_ism_hits'] == []
         reply_prompt = next(r for r in requests if 'response_format' not in r)['messages'][0]['content']
@@ -202,8 +202,8 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
 
 @pytest.mark.parametrize("requested_mode,expected_mode,version,prefix", [
     ("v1_calm", "v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
-    ("v2_banter", "v2_banter", "v2-natural-v5", "你叫余忆，是 AI，没有性别"),
-    ("v2_direct", "v2_banter", "v2-natural-v5", "你叫余忆，是 AI，没有性别"),
+    ("v2_banter", "v2_banter", "v2-natural-v6", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2_banter", "v2-natural-v6", "你叫余忆，是 AI，没有性别"),
 ])
 def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, expected_mode, version, prefix):
     requests = []
@@ -266,7 +266,7 @@ def test_v2_cross_session_working_tail_and_scene_free_diplomacy_rewrite(tmp_path
         sys_msg = payload['messages'][0]['content']
         if '口语去 AI 腔改写器' in sys_msg:
             content = '硬要分高下我偏马斯克一点，火箭回收实打实飞上天了。'
-        elif '其他窗口过去 24 小时的对话摘录' in sys_msg:
+        elif '过去 24 小时其他窗口的聊天流水' in sys_msg:
             content = '还能是啥，刚不还问我马云和马斯克谁更强吗，转个窗口就把我当金鱼了？'
         else:
             content = '这俩各有千秋，谁强看你说的是哪方面。'
@@ -300,7 +300,7 @@ def test_v2_cross_session_working_tail_and_scene_free_diplomacy_rewrite(tmp_path
         assert len(res2['debug']['cross_session_tail_ids']) == 2
         s2_reply_req = next(r for r in requests[before_s2_count:] if 'response_format' not in r)
         sys_prompt = s2_reply_req['messages'][0]['content']
-        assert '其他窗口过去 24 小时的对话摘录' in sys_prompt
+        assert '过去 24 小时其他窗口的聊天流水' in sys_prompt
         assert '聊聊马云和马斯克' in sys_prompt
         assert '马云和马斯克' in res2['message']['content']
 
@@ -358,22 +358,30 @@ def test_v2_repeated_question_includes_previous_answer_across_windows(tmp_path):
             ).raise_for_status().json()
 
         saved = chat(first_session, old_question)
-        for n in range(4):
+        for n in range(11):
             chat(first_session, f"聊点别的，第{n}条。")
 
         second_session = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "新窗口"}).json()["id"]
         for n in range(3):
             chat(second_session, f"这边先说些别的，第{n}条。")
 
+        # old_question 已超出近 20 条跨窗流水，但重复提问匹配仍能将其原问原答一并补回
         reopened = chat(second_session, "你是喜欢黑白电影吗？")
         excerpt_ids = reopened["debug"]["cross_session_tail_ids"]
-        assert len(excerpt_ids) == 2
+        assert len(excerpt_ids) == 22
         assert saved["message"]["id"] in excerpt_ids
-        assert f"用户：{old_question}\n余忆：{old_answer}" in prompts[-1]
-        assert chat(second_session, "你是做什么的？")["debug"]["cross_session_tail_ids"] == []
+        assert f"用户：{old_question}" in prompts[-1]
+        assert f"余忆：{old_answer}" in prompts[-1]
 
+        other_q = chat(second_session, "你是做什么的？")
+        assert len(other_q["debug"]["cross_session_tail_ids"]) == 20
+        assert saved["message"]["id"] not in other_q["debug"]["cross_session_tail_ids"]
+
+        # 推进 2 天离开 24h 近窗后，跨窗原话清空并自然过渡到中期每日脚印
         client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 2}).raise_for_status()
-        assert chat(second_session, "你是喜欢黑白电影吗？")["debug"]["cross_session_tail_ids"] == []
+        after_2d = chat(second_session, "你是喜欢黑白电影吗？")
+        assert after_2d["debug"]["cross_session_tail_ids"] == []
+        assert after_2d["debug"]["timeline_summary"]["mid_days"] == 1
 
 
 @pytest.mark.parametrize("mode", ["v1_calm", "v2_banter"])

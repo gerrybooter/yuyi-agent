@@ -6,6 +6,7 @@ from .memory import MemoryEngine, CONTEXT_BYTES, pack, format_memory_for_reply, 
 from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .proactive import MindBuffer
+from .timeline import TimelineEngine
 
 
 def fit_text(text, budget=CONTEXT_BYTES):
@@ -47,6 +48,7 @@ class ChatService:
         self.store, self.provider, self.settings = store, provider, settings
         self.memory = MemoryEngine(store)
         self.proactive = MindBuffer(store)
+        self.timeline = TimelineEngine(store)
         self.locks = defaultdict(threading.RLock)
 
     def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True):
@@ -176,19 +178,28 @@ class ChatService:
                         context = workspace["summary"]
                     selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
                 cross_session_tail = []
-                short_window = len(recent) < 6
+                timeline_footprints = []
                 question_key = companion_question_key(payload.content) if persona_mode != "v1_calm" else ""
-                look_for_exchange = bool(question_key)
-                if workspace["strategy"] != "none" and (short_window or look_for_exchange):
-                    history = self.store.recent_cross_session_messages(
-                        workspace_id, session_id, at,
-                        cutoff_created_at=context_cutoff,
-                        limit=40 if look_for_exchange else 6,
-                    )
-                    usual_tail = history[-6:] if short_window else []
-                    exchange = related_cross_session_exchange(history, question_key) if look_for_exchange else []
-                    excerpt_ids = {message["id"] for message in usual_tail + exchange}
-                    cross_session_tail = [message for message in history if message["id"] in excerpt_ids]
+                if workspace["strategy"] != "none":
+                    if persona_mode == "v1_calm":
+                        if len(recent) < 6:
+                            cross_session_tail = self.store.recent_cross_session_messages(
+                                workspace_id, session_id, at,
+                                cutoff_created_at=context_cutoff,
+                                limit=6,
+                            )
+                    else:
+                        cross_session_tail = self.timeline.near_cross_session_messages(
+                            workspace_id, session_id, at,
+                            cutoff_created_at=context_cutoff,
+                            question_key=question_key,
+                            related_finder=related_cross_session_exchange,
+                        )
+                        timeline_footprints, fp_warnings = self.timeline.collect_mid_term_footprints(
+                            workspace_id, payload.request_id, at, self.provider, config,
+                            cutoff_created_at=context_cutoff,
+                        )
+                        warnings += fp_warnings
                 familiarity = None
                 familiarity_text = ""
                 if workspace["strategy"] != "none" and persona_mode != "v1_calm":
@@ -198,6 +209,8 @@ class ChatService:
                     workspace_id, payload.request_id, payload.content, recent, context, selected, config,
                     cross_session_tail=cross_session_tail,
                     familiarity_text=familiarity_text,
+                    timeline_footprints=timeline_footprints,
+                    now_iso=at,
                 )
                 reply_meta = self.provider.pop_reply_meta(payload.request_id) if hasattr(self.provider, "pop_reply_meta") else {}
                 response_id = uid()
@@ -265,6 +278,15 @@ class ChatService:
                     "calls": calls,
                     "recent_message_ids": [m["id"] for m in recent[-12:]],
                     "cross_session_tail_ids": [m["id"] for m in cross_session_tail],
+                    "timeline_footprints": [
+                        {k: fp[k] for k in ["day_key", "vibe", "summary", "message_count", "source_kind"]}
+                        for fp in timeline_footprints
+                    ],
+                    "timeline_summary": {
+                        "near_messages": len(cross_session_tail),
+                        "mid_days": len(timeline_footprints),
+                        "long_memories": len(selected) if workspace["strategy"] == "lifecycle" else 0,
+                    },
                     "persona_mode": persona_mode,
                     "persona_version": reply_meta.get("persona_version") or PERSONA_VERSIONS[persona_mode],
                     "scene": reply_meta.get("scene"),
@@ -296,6 +318,19 @@ class ChatService:
                 workspace_id, session_id, self.provider, config,
                 manual=manual, allow_proactive=allow_proactive,
             )
+
+    def timeline_overview(self, workspace_id: str) -> dict:
+        self.store.workspace(workspace_id)
+        cutoff = self.store.one(
+            """SELECT created_at FROM memory_changes WHERE workspace_id=? AND
+              (action IN ('retracted','superseded','deleted') OR (action='user_edited' AND
+              (json_extract(after_json,'$.status')='retracted' OR json_type(after_json,'$.content') IS NOT NULL)))
+              ORDER BY rowid DESC LIMIT 1""",
+            (workspace_id,),
+        )
+        cutoff_at = cutoff["created_at"] if cutoff else None
+        footprints = self.timeline.list_footprints(workspace_id, cutoff_created_at=cutoff_at)
+        return {"footprints": footprints, "cutoff_created_at": cutoff_at}
 
     def detail(self, workspace_id, memory_id):
         memory = self.memory.get(workspace_id, memory_id)

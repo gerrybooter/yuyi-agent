@@ -104,6 +104,7 @@ def create_app(data_dir=None, transport=None):
             if total <= 1:
                 raise ValueError("至少需要保留一个记忆空间。")
             with store.connect() as db:
+                db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM recall_ledger WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM memory_rejections WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM turns WHERE workspace_id=?", (wid,))
@@ -142,6 +143,10 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/memories")
     def list_memories(wid: str):
         return service.memory.list(wid)
+
+    @app.get("/api/workspaces/{wid}/timeline")
+    def read_timeline(wid: str):
+        return service.timeline_overview(wid)
 
     @app.get("/api/workspaces/{wid}/memories/{mid}")
     def memory_detail(wid: str, mid: str):
