@@ -332,6 +332,92 @@ class ChatService:
         footprints = self.timeline.list_footprints(workspace_id, cutoff_created_at=cutoff_at)
         return {"footprints": footprints, "cutoff_created_at": cutoff_at}
 
+    def delete_session(self, workspace_id: str, session_id: str) -> dict:
+        """删除单条会话及其原始消息，安全清理外键关联与孤立记忆（多会话共同支撑的记忆予以保留）。"""
+        with self.locks[workspace_id]:
+            self.store.workspace(workspace_id)
+            target = self.store.session(workspace_id, session_id)
+            at = self.store.now(workspace_id)
+            with self.store.connect() as db:
+                msg_rows = db.execute(
+                    "SELECT id, created_at FROM messages WHERE workspace_id=? AND session_id=?",
+                    (workspace_id, session_id),
+                ).fetchall()
+                msg_ids = [row["id"] for row in msg_rows]
+                affected_days = sorted({row["created_at"][:10] for row in msg_rows if row["created_at"]})
+                affected_mem_ids: list[str] = []
+                if msg_ids:
+                    placeholders = ",".join("?" * len(msg_ids))
+                    affected_mem_ids = [
+                        row["memory_id"]
+                        for row in db.execute(
+                            f"SELECT DISTINCT memory_id FROM memory_sources WHERE message_id IN ({placeholders})",
+                            msg_ids,
+                        ).fetchall()
+                    ]
+                    db.execute(
+                        f"DELETE FROM memory_sources WHERE message_id IN ({placeholders})",
+                        msg_ids,
+                    )
+                    db.execute(
+                        f"DELETE FROM mind_buffer WHERE workspace_id=? AND source_message_id IN ({placeholders})",
+                        [workspace_id, *msg_ids],
+                    )
+                db.execute(
+                    "UPDATE mind_buffer SET delivered_session_id=NULL, delivered_message_id=NULL WHERE workspace_id=? AND delivered_session_id=?",
+                    (workspace_id, session_id),
+                )
+                db.execute("DELETE FROM mind_buffer WHERE workspace_id=? AND session_id=?", (workspace_id, session_id))
+                db.execute("DELETE FROM recall_ledger WHERE workspace_id=? AND session_id=?", (workspace_id, session_id))
+                db.execute("DELETE FROM turns WHERE workspace_id=? AND session_id=?", (workspace_id, session_id))
+                db.execute("DELETE FROM messages WHERE workspace_id=? AND session_id=?", (workspace_id, session_id))
+                db.execute("DELETE FROM sessions WHERE workspace_id=? AND id=?", (workspace_id, session_id))
+
+                removed_orphan_memories = 0
+                for mem_id in affected_mem_ids:
+                    remaining = db.execute(
+                        "SELECT COUNT(*) AS count FROM memory_sources WHERE memory_id=?",
+                        (mem_id,),
+                    ).fetchone()["count"]
+                    if remaining == 0:
+                        db.execute("DELETE FROM memories WHERE workspace_id=? AND id=?", (workspace_id, mem_id))
+                        removed_orphan_memories += 1
+
+                for day_key in affected_days:
+                    db.execute(
+                        "DELETE FROM timeline_footprints WHERE workspace_id=? AND day_key=?",
+                        (workspace_id, day_key),
+                    )
+                db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+                self.store.log(
+                    db,
+                    workspace_id,
+                    None,
+                    "session_deleted",
+                    f"用户删除对话「{target['title'][:40]}」",
+                    {"session_id": session_id, "title": target["title"], "message_count": len(msg_ids)},
+                    {"removed_orphan_memories": removed_orphan_memories},
+                    at,
+                )
+
+            remaining_sessions = self.store.rows(
+                "SELECT * FROM sessions WHERE workspace_id=? ORDER BY rowid DESC",
+                (workspace_id,),
+            )
+            if remaining_sessions:
+                next_session = remaining_sessions[0]
+            else:
+                next_session = self.store.create_session(workspace_id)
+                remaining_sessions = [next_session]
+            return {
+                "deleted": True,
+                "session_id": session_id,
+                "removed_messages": len(msg_ids),
+                "removed_orphan_memories": removed_orphan_memories,
+                "next_session": next_session,
+                "sessions": remaining_sessions,
+            }
+
     def detail(self, workspace_id, memory_id):
         memory = self.memory.get(workspace_id, memory_id)
         sources = self.store.rows("SELECT s.*,m.role AS source_role,m.content AS original_content,m.session_id,m.created_at FROM memory_sources s JOIN messages m ON m.id=s.message_id WHERE s.memory_id=? AND m.workspace_id=? ORDER BY m.rowid", (memory_id, workspace_id))

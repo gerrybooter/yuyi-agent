@@ -126,6 +126,10 @@ def create_app(data_dir=None, transport=None):
     def new_session(wid: str, payload: SessionCreate):
         return store.create_session(wid, payload.title)
 
+    @app.delete("/api/workspaces/{wid}/sessions/{sid}")
+    def delete_session(wid: str, sid: str):
+        return service.delete_session(wid, sid)
+
     @app.get("/api/workspaces/{wid}/sessions/{sid}/messages")
     def messages(wid: str, sid: str):
         return store.messages(wid, sid)

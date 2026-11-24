@@ -432,4 +432,52 @@ def test_cross_session_tail_respects_24h_horizon_and_deletion_cutoff(client):
     assert res5['debug']['cross_session_tail_ids'] == []
 
 
+def test_delete_session_cleans_foreign_keys_orphans_and_auto_creates_fallback(client):
+    ws = client.post('/api/workspaces', json={'name': '删对话测试', 'strategy': 'lifecycle'}).json()
+    wid = ws['id']
+    s1 = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
+    s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '保留的对话'}).json()['id']
+    other_ws = client.post('/api/workspaces', json={'name': '另一空间', 'strategy': 'lifecycle'}).json()
+
+    # s1 产生：孤立记忆 + 未闭环事项 + 共享习惯的第一条来源
+    send(client, wid, s1, '明天要交开题报告，我今天超级紧张。').raise_for_status()
+    send(client, wid, s1, '以后我倾诉烦恼时，希望你先听我说，别急着给建议。').raise_for_status()
+
+    # s2 产生：共享习惯的第二条来源，且接收 recall_ledger 与主动消息投递
+    send(client, wid, s2, '每次倾诉烦心事时，我希望你先听我说。').raise_for_status()
+    client.post(f'/api/workspaces/{wid}/maintenance', json={'advance_days': 2}).raise_for_status()
+    send(client, wid, s2, '今天面试的事又让我心烦。').raise_for_status()
+    # 确认此时已生成中期脚印、mind_buffer 与 recall_ledger
+    assert client.app.state.store.rows('SELECT * FROM timeline_footprints WHERE workspace_id=?', (wid,))
+    assert client.app.state.store.rows('SELECT * FROM mind_buffer WHERE workspace_id=?', (wid,))
+    assert client.app.state.store.rows('SELECT * FROM recall_ledger WHERE workspace_id=?', (wid,))
+
+    # 跨空间删除必须 404
+    assert client.delete(f"/api/workspaces/{other_ws['id']}/sessions/{s1}").status_code == 404
+
+    # 删除 s1：应清理 s1 的消息、turns、mind_buffer、孤立记忆和受影响日期脚印，但保留 s2 共同支撑的习惯记忆
+    deleted = client.delete(f'/api/workspaces/{wid}/sessions/{s1}').raise_for_status().json()
+    assert deleted['deleted'] is True
+    assert deleted['removed_messages'] >= 4
+    assert deleted['removed_orphan_memories'] >= 1
+    assert deleted['next_session']['id'] == s2
+    assert [s['id'] for s in deleted['sessions']] == [s2]
+
+    remaining_mems = client.get(f'/api/workspaces/{wid}/memories').json()
+    assert not any('明天要交开题报告' in m['content'] for m in remaining_mems)
+    habit_mems = [m for m in remaining_mems if m['kind'] == 'habit']
+    assert habit_mems
+    assert client.get(f"/api/workspaces/{wid}/memories/{habit_mems[0]['id']}").json()['sources']
+    assert client.app.state.store.rows('SELECT * FROM mind_buffer WHERE workspace_id=? AND session_id=?', (wid, s1)) == []
+
+    # 删除最后一个会话 s2 时，自动补建一个新的空白会话，保证空间始终可继续聊天
+    deleted_last = client.delete(f'/api/workspaces/{wid}/sessions/{s2}').raise_for_status().json()
+    assert deleted_last['deleted'] is True
+    assert deleted_last['next_session']['id'] != s2
+    assert deleted_last['next_session']['title'] == '新的聊天'
+    assert len(deleted_last['sessions']) == 1
+    assert client.get(f"/api/workspaces/{wid}/sessions/{deleted_last['next_session']['id']}/messages").json() == []
+
+
+
 

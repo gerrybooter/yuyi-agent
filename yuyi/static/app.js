@@ -403,15 +403,57 @@ function renderSessions() {
   const list = $('#sessionList');
   list.replaceChildren();
   for (const session of state.sessions) {
-    const button = el('button', '', `session-item${session.id === state.session.id ? ' active' : ''}`);
+    const isActive = state.session && session.id === state.session.id;
+    const row = el('div', '', `session-row${isActive ? ' active' : ''}`);
+    row.dataset.sessionId = session.id;
+
+    const button = el('button', '', `session-item${isActive ? ' active' : ''}`);
     button.type = 'button';
     button.title = session.title;
     button.append(el('span', '', 'session-dot'), el('span', session.title, 'session-title'));
     button.addEventListener('click', () => {
       if (!state.busy) selectSession(session.id).catch((error) => toast(error.message, true));
     });
-    list.append(button);
+
+    const delBtn = el('button', '×', 'session-delete');
+    delBtn.type = 'button';
+    delBtn.title = `删除对话「${session.title}」`;
+    delBtn.setAttribute('aria-label', `删除对话「${session.title}」`);
+    delBtn.addEventListener('click', (event) => {
+      event.stopPropagation();
+      if (!state.busy) deleteSession(session).catch((error) => toast(error.message, true));
+    });
+
+    row.append(button, delBtn);
+    list.append(row);
   }
+}
+
+async function deleteSession(session) {
+  const ok = window.confirm(
+    `确定删除对话「${session.title}」吗？\n\n该对话中的聊天记录会被移除，仅来源于此对话的记忆卡片也会同步清理；由其他对话共同支撑的记忆会保留。`,
+  );
+  if (!ok) return;
+  const deletingCurrent = state.session && state.session.id === session.id;
+  lock(true);
+  let res;
+  try {
+    res = await api(path(`/sessions/${session.id}`), { method: 'DELETE' });
+    state.sessions = res.sessions || [];
+  } finally {
+    lock(false);
+  }
+  if (deletingCurrent && res.next_session) {
+    await selectSession(res.next_session.id);
+  } else {
+    renderSessions();
+  }
+  await loadMemories();
+  if ($('#researchView') && !$('#researchView').hidden) {
+    await loadResearch();
+  }
+  const extra = res.removed_orphan_memories > 0 ? `（同步清理 ${res.removed_orphan_memories} 条仅源于此对话的记忆）` : '';
+  toast(`已删除对话「${session.title}」${extra}`);
 }
 
 function messageNode(message, options = {}) {
