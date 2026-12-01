@@ -1,4 +1,19 @@
-# 余忆 Yuyi Agent
+# Yuyi Agent (余忆)
+
+> **English Overview** — A local, reproducible research prototype for **long-term multi-session conversational LLM agents** focused on **memory lifecycle management and conversational restraint** (v0.2.0, ongoing B.Sc. thesis project).
+>
+> - **Motivation:** Rather than relying on static profile rewriting (which causes factual drift) or flat always-on similarity retrieval (which surfaces trivial or outdated details awkwardly), Yuyi separates immutable raw messages from structured memory items and governs *what persists, how memories fade or consolidate across sessions, and when memories should be expressed implicitly vs. explicitly*.
+> - **Key Implemented Mechanisms:**
+>   - **Provenance-Grounded Storage (SQLite3):** Immutable raw messages separated from structured memories (`episode`, `fact`, `habit`, `impression`, `agent_stance`) with schema validation and verbatim user-quote verification.
+>   - **Selective Memory Lifecycle:** Importance-differentiated exponential decay, smooth reproducible probabilistic fading for single episodes, strict cross-session independent-event reinforcement (system retrieval never self-reinforces), tentative-to-confirmed habit evolution, and multi-source impression consolidation.
+>   - **Conversational Restraint & Controllability:** Three-tier temporal timeline (24h cross-session verbatim + 1–14d daily footprints + long-term memory), dual-channel prompting (implicit communication cues vs. explicit facts/episodes), session-level recall cooldowns, user deletion/rejection blocklists, and safe per-session deletion.
+>   - **Dual-Mode Evaluation UI:** Clean user-facing chat mode (suitable for blind evaluation) + developer workbench with isolated strategy spaces (`lifecycle`, `summary`, `none`), simulated clock progression, and per-turn prompt/injection diagnostics.
+> - **Stack & Verification:** Python 3.11+, FastAPI, Pydantic, SQLite3, vanilla HTML/CSS/JS, OpenAI-compatible Chat & optional Embedding APIs, plus a zero-cost offline rule demo mode. **70 automated unit/regression tests (`pytest`)** and offline mechanism/replay checks pass; formal live-LLM comparative ablations and human evaluations are currently in progress.
+> - **Quick Start:** `python -m venv .venv && .\.venv\Scripts\python.exe -m pip install -r requirements.txt && .\.venv\Scripts\python.exe run.py` (or double-click `启动余忆.cmd` on Windows).
+
+---
+
+# 余忆 Yuyi Agent（中文说明）
 
 一个支持跨会话情景记忆与相处默契演化的本地聊天原型。当前版本 **0.2.0**，底座人格固定，通过外部记忆管理具体经历、试探性/稳定相处习惯及跨多次独立经历巩固的日常牵挂，观察它们怎样影响后续回应。
 
@@ -71,7 +86,7 @@ python -m venv .venv
 
 `run_checks.py` 读取 `experiments/trajectories.json`，使用原归档截断重放人工开发轨迹并生成 `artifacts/mechanism-checks.json`。`compare_strategies.py` 读取 `experiments/companion_trajectories.json`，对比整理摘要（`.md` 快照风格）、无淡化检索与生命周期，输出 `artifacts/strategy-comparison.md`。生命周期探针默认启用单次经历的概率淡出，使用 `--episode-fade binary` 切回原归档截断并生成 `artifacts/strategy-comparison-binary.md`。`--seed` 控制探针准入抽样和盲读顺序。默认采用离线规则演示，测试题和期望答案不参与构建。
 
-截至2026-11-05，累计35项自动测试、16次离线检索探针及多会话策略对比检查通过。DeepSeek官方接口已完成真实连接检查；正式大规模独立测试集和用户体验评价仍待开展。
+截至2026-12-01，累计 **70 项自动测试（`pytest`）**、离线检索探针及多会话策略对比检查全部通过。DeepSeek官方接口已完成真实连接检查；正式大规模独立测试集和用户体验评价仍待开展。
 
 可选的布局回归检查使用临时Chrome和100条合成消息，不读取个人浏览器资料、不调用模型：
 
