@@ -1,10 +1,12 @@
 const $ = (selector) => document.querySelector(selector);
-const personaLabels = {
-  v1_calm: 'V1 平和对照',
-  v2_banter: 'V2 电子存在者',
-};
+const I18N = window.YUYI_I18N;
+const LANG_STORAGE_KEY = 'yuyi_lang';
+const DEFAULT_SESSION_TITLES = new Set(['新的聊天', 'New Chat', '新しいチャット']);
+
 const state = {
+  lang: 'zh',
   mode: 'user',
+  view: 'chat',
   workspace: null,
   session: null,
   workspaces: [],
@@ -12,72 +14,103 @@ const state = {
   memories: [],
   settings: {},
   debug: null,
+  lastProactive: null,
   busy: false,
   detail: null,
   retry: null,
 };
 
-const kinds = {
-  episode: '一段经历',
-  fact: '明确的信息',
-  habit: '相处的方式',
-  impression: '沉淀的印象与牵挂',
-  agent_stance: '余忆的看法与变化',
-};
-const stageLabels = {
-  stranger: '初识（普通网友分寸）',
-  warming: '渐熟（慢慢熟悉）',
-  familiar: '熟络（长期伙伴）',
-};
-const habitModes = {
-  tentative: '试探中 · 待二次印证',
-  confirmed: '已跨事件印证',
-  explicit: '明确约定',
-};
-const statuses = {
-  active: '正在使用',
-  archived: '已归档',
-  superseded: '已更正',
-  retracted: '已撤回',
-};
-const strategies = {
-  lifecycle: '情景与生命周期',
-  summary: '整理摘要',
-  none: '仅本轮对话',
-};
-const actions = {
-  created: '留下记忆',
-  source_linked: '关联新来源',
-  evidence_confirmed: '确认事件锚点',
-  reinforced: '跨事件强化',
-  consolidated: '累积巩固印象',
-  consolidated_updated: '更新巩固印象',
-  archived: '自动归档淡出',
-  user_edited: '手动修订',
-  superseded: '更正旧认识',
-  retracted: '撤回记忆',
-  stance_revised: '调整了原先看法',
-  backflow_blocked: '拦截已否决回流',
-  deleted: '删除卡片',
-  clock_advanced: '推进模拟时间',
-  loop_buffered: '写入思维缓冲',
-  proactive_delivered: '主动轻追问',
-  proactive_no_reply: '门控保持沉默 (NO_REPLY)',
-  loop_resolved: '未闭环已完结',
-  loop_expired: '缓冲事项过期',
-  loop_suppressed: '抑制主动提及',
-};
-const bufferStates = {
-  waiting: '等待时间窗',
-  due: '已成熟可评估',
-  delivered: '已主动发出',
-  resolved: '已闭环',
-  expired: '已过期',
-  suppressed: '已抑制',
-};
-
 let toastTimer;
 let pendingOperations = 0;
+
+function tr(key, params = null) {
+  return I18N.t(state.lang, key, params);
+}
+
+function trMap(group, key, fallback = '') {
+  return I18N.mapLabel(state.lang, group, key, fallback);
+}
+
+function formatSessionTitle(title) {
+  if (!title || DEFAULT_SESSION_TITLES.has(title)) {
+    return tr('default_session_title');
+  }
+  return title;
+}
+
+function applyStaticI18n() {
+  document.documentElement.lang = I18N.HTML_LANGS[state.lang] || 'zh-CN';
+  document.title = tr('page_title_doc');
+
+  for (const node of document.querySelectorAll('[data-i18n]')) {
+    node.textContent = tr(node.dataset.i18n);
+  }
+  for (const node of document.querySelectorAll('[data-i18n-placeholder]')) {
+    node.placeholder = tr(node.dataset.i18nPlaceholder);
+  }
+  for (const node of document.querySelectorAll('[data-i18n-title]')) {
+    node.title = tr(node.dataset.i18nTitle);
+  }
+  for (const node of document.querySelectorAll('[data-i18n-aria]')) {
+    node.setAttribute('aria-label', tr(node.dataset.i18nAria));
+  }
+  for (const node of document.querySelectorAll('[data-i18n-prompt]')) {
+    node.dataset.prompt = tr(node.dataset.i18nPrompt);
+  }
+  for (const btn of document.querySelectorAll('.lang-btn')) {
+    const active = btn.dataset.lang === state.lang;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+}
+
+function setLang(nextLang, syncUrl = true) {
+  state.lang = I18N.normalizeLang(nextLang);
+  try {
+    localStorage.setItem(LANG_STORAGE_KEY, state.lang);
+  } catch {
+    // ignore storage errors in private contexts
+  }
+  applyStaticI18n();
+  if (syncUrl) {
+    const location = new URL(window.location.href);
+    if (state.lang === 'zh') {
+      location.searchParams.delete('lang');
+    } else {
+      location.searchParams.set('lang', state.lang);
+    }
+    window.history.replaceState(null, '', location);
+  }
+  renderModeCopy();
+  if (state.workspace) {
+    renderWorkspace();
+    renderSessions();
+    renderMemories();
+    renderTurnNote();
+    updateHeaderTitle(state.view);
+    for (const node of document.querySelectorAll('.message.assistant .avatar')) {
+      node.textContent = tr('brand_mark');
+    }
+    for (const node of document.querySelectorAll('.message.assistant .message-name')) {
+      node.textContent = tr('brand_name');
+    }
+    for (const node of document.querySelectorAll('.proactive-tag')) {
+      node.textContent = tr('proactive_tag');
+    }
+    for (const node of document.querySelectorAll('.memory-trace-chip')) {
+      const count = node.dataset.memCount;
+      if (count) node.textContent = tr('trace_chip', { n: count });
+    }
+    if (state.view === 'research') {
+      loadResearch().catch((error) => toast(error.message, true));
+    }
+    if ($('#memoryDialog')?.open && state.detail?.memory?.id) {
+      openMemory(state.detail.memory.id).catch((error) => toast(error.message, true));
+    }
+  } else {
+    updateHeaderTitle(state.view);
+  }
+}
 
 function el(tag, text = '', className = '') {
   const node = document.createElement(tag);
@@ -102,7 +135,7 @@ async function api(urlPath, options = {}) {
   });
   const data = await response.json();
   if (!response.ok) {
-    throw new Error(typeof data.detail === 'string' ? data.detail : '请求内容不符合要求，请检查输入。');
+    throw new Error(typeof data.detail === 'string' ? data.detail : tr('err_bad_request'));
   }
   return data;
 }
@@ -112,9 +145,10 @@ function path(suffix) {
 }
 
 function date(value) {
+  const locale = I18N.LOCALES[state.lang] || 'zh-CN';
   return value
-    ? new Date(value).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
-    : '时间未提供';
+    ? new Date(value).toLocaleString(locale, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+    : tr('time_unknown');
 }
 
 function autoResizeInput() {
@@ -244,16 +278,18 @@ function closeWorkspacePopover() {
 
 function updateHeaderTitle(view) {
   if (view === 'memories') {
-    $('#pageTitle').textContent = '留下的记忆';
+    $('#pageTitle').textContent = tr('nav_memories');
   } else if (view === 'research') {
-    $('#pageTitle').textContent = '记忆研究台';
+    $('#pageTitle').textContent = tr('nav_research');
   } else {
-    const sessTitle = state.session?.title && state.session.title !== '新的聊天' ? state.session.title : '和余忆聊聊';
+    const raw = state.session?.title;
+    const sessTitle = raw && !DEFAULT_SESSION_TITLES.has(raw) ? raw : tr('header_chat_title');
     $('#pageTitle').textContent = sessTitle;
   }
 }
 
 function showView(view) {
+  state.view = view;
   closeWorkspacePopover();
   for (const item of ['chat', 'memories', 'research']) {
     $(`#${item}View`).hidden = item !== view;
@@ -270,15 +306,15 @@ function renderProvider() {
   const demo = state.settings.provider === 'demo';
   const isDev = state.mode === 'dev';
   if (isDev) {
-    $('#providerStatus').textContent = demo ? '规则演示 · 未连模型' : state.settings.model || '已连接模型';
-    $('#providerSubLabel').textContent = '本机 SQLite · 余忆 v0.2';
-    $('#demoBannerText').textContent = '当前处于规则演示模式（仅用于离线观察记忆读写，未调用大模型）。连接真实模型后即可自由对话。';
-    $('#bannerSettings').textContent = '立即配置模型 →';
+    $('#providerStatus').textContent = demo ? tr('provider_dev_demo') : state.settings.model || tr('provider_dev_connected');
+    $('#providerSubLabel').textContent = tr('provider_dev_sub');
+    $('#demoBannerText').textContent = tr('banner_dev_demo');
+    $('#bannerSettings').textContent = tr('banner_dev_btn');
   } else {
-    $('#providerStatus').textContent = demo ? '尚未连接模型' : '余忆在线';
-    $('#providerSubLabel').textContent = demo ? '点击填写对话接口' : '点击查看接口设置';
-    $('#demoBannerText').textContent = '尚未连接对话模型，连接后即可和余忆自由聊天。';
-    $('#bannerSettings').textContent = '连接模型 →';
+    $('#providerStatus').textContent = demo ? tr('provider_user_demo') : tr('provider_user_online');
+    $('#providerSubLabel').textContent = demo ? tr('provider_user_sub_demo') : tr('provider_user_sub_online');
+    $('#demoBannerText').textContent = tr('banner_user_demo');
+    $('#bannerSettings').textContent = tr('banner_user_btn');
   }
   $('#demoBanner').hidden = !demo;
   $('.status-dot').classList.toggle('connected', !demo);
@@ -286,17 +322,17 @@ function renderProvider() {
 
 function renderModeCopy() {
   const isDev = state.mode === 'dev';
-  $('#brandSubtitle').textContent = isDev ? 'YU YI · 开发者实验台' : 'YU YI · 日常对话';
-  $('#modeToggleLabel').textContent = isDev ? '返回用户版' : '开发者版';
+  $('#brandSubtitle').textContent = isDev ? tr('brand_sub_dev') : tr('brand_sub_user');
+  $('#modeToggleLabel').textContent = isDev ? tr('mode_to_user') : tr('mode_to_dev');
   if (isDev && state.workspace) {
     $('#composerHint').textContent =
       state.workspace.strategy === 'none'
-        ? '当前空间仅使用本次对话的近期上下文'
-        : '新开对话后，当前空间的记忆仍会自然延续';
-    $('#composerFootnoteText').textContent = '内容仅保存在本机 SQLite，可随时在「留下的记忆」中核查来源、修订或撤回';
+        ? tr('composer_hint_dev_none')
+        : tr('composer_hint_dev_mem');
+    $('#composerFootnoteText').textContent = tr('composer_foot_dev');
   } else {
-    $('#composerHint').textContent = 'Enter 发送 · Shift + Enter 换行';
-    $('#composerFootnoteText').textContent = '对话内容仅保存在你的本机设备';
+    $('#composerHint').textContent = tr('composer_hint_user');
+    $('#composerFootnoteText').textContent = tr('composer_foot_user');
   }
   renderProvider();
 }
@@ -337,7 +373,7 @@ function renderWorkspace() {
     chooseBtn.type = 'button';
     chooseBtn.append(
       el('span', workspace.name, 'ws-option-title'),
-      el('span', strategies[workspace.strategy] || workspace.strategy, 'ws-option-sub'),
+      el('span', trMap('strategy', workspace.strategy, workspace.strategy), 'ws-option-sub'),
     );
     chooseBtn.addEventListener('click', () => {
       closeWorkspacePopover();
@@ -350,11 +386,11 @@ function renderWorkspace() {
     if (state.workspaces.length > 1) {
       const delBtn = el('button', '×', 'ws-delete-btn');
       delBtn.type = 'button';
-      delBtn.title = `删除空间「${workspace.name}」`;
-      delBtn.setAttribute('aria-label', `删除空间 ${workspace.name}`);
+      delBtn.title = tr('del_ws_title', { name: workspace.name });
+      delBtn.setAttribute('aria-label', tr('del_ws_title', { name: workspace.name }));
       delBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
-        if (!confirm(`确定删除独立空间「${workspace.name}」及其所有聊天与记忆吗？此操作不可恢复。`)) return;
+        if (!confirm(tr('del_ws_confirm', { name: workspace.name }))) return;
         try {
           await api(`/api/workspaces/${workspace.id}`, { method: 'DELETE' });
           state.workspaces = state.workspaces.filter((w) => w.id !== workspace.id);
@@ -364,7 +400,7 @@ function renderWorkspace() {
           } else {
             renderWorkspace();
           }
-          toast(`已删除空间「${workspace.name}」。`);
+          toast(tr('del_ws_done', { name: workspace.name }));
         } catch (error) {
           toast(error.message, true);
         }
@@ -375,7 +411,7 @@ function renderWorkspace() {
   }
 
   $('#workspaceCurrentName').textContent = state.workspace.name;
-  $('#strategyBadge').textContent = strategies[state.workspace.strategy];
+  $('#strategyBadge').textContent = trMap('strategy', state.workspace.strategy, state.workspace.strategy);
   $('#exportLink').href = path('/export');
   renderModeCopy();
 }
@@ -404,21 +440,22 @@ function renderSessions() {
   list.replaceChildren();
   for (const session of state.sessions) {
     const isActive = state.session && session.id === state.session.id;
+    const displayTitle = formatSessionTitle(session.title);
     const row = el('div', '', `session-row${isActive ? ' active' : ''}`);
     row.dataset.sessionId = session.id;
 
     const button = el('button', '', `session-item${isActive ? ' active' : ''}`);
     button.type = 'button';
-    button.title = session.title;
-    button.append(el('span', '', 'session-dot'), el('span', session.title, 'session-title'));
+    button.title = displayTitle;
+    button.append(el('span', '', 'session-dot'), el('span', displayTitle, 'session-title'));
     button.addEventListener('click', () => {
       if (!state.busy) selectSession(session.id).catch((error) => toast(error.message, true));
     });
 
     const delBtn = el('button', '×', 'session-delete');
     delBtn.type = 'button';
-    delBtn.title = `删除对话「${session.title}」`;
-    delBtn.setAttribute('aria-label', `删除对话「${session.title}」`);
+    delBtn.title = tr('del_sess_title', { title: displayTitle });
+    delBtn.setAttribute('aria-label', tr('del_sess_title', { title: displayTitle }));
     delBtn.addEventListener('click', (event) => {
       event.stopPropagation();
       if (!state.busy) deleteSession(session).catch((error) => toast(error.message, true));
@@ -430,9 +467,8 @@ function renderSessions() {
 }
 
 async function deleteSession(session) {
-  const ok = window.confirm(
-    `确定删除对话「${session.title}」吗？\n\n该对话中的聊天记录会被移除，仅来源于此对话的记忆卡片也会同步清理；由其他对话共同支撑的记忆会保留。`,
-  );
+  const displayTitle = formatSessionTitle(session.title);
+  const ok = window.confirm(tr('del_sess_confirm', { title: displayTitle }));
   if (!ok) return;
   const deletingCurrent = state.session && state.session.id === session.id;
   lock(true);
@@ -452,8 +488,8 @@ async function deleteSession(session) {
   if ($('#researchView') && !$('#researchView').hidden) {
     await loadResearch();
   }
-  const extra = res.removed_orphan_memories > 0 ? `（同步清理 ${res.removed_orphan_memories} 条仅源于此对话的记忆）` : '';
-  toast(`已删除对话「${session.title}」${extra}`);
+  const extra = res.removed_orphan_memories > 0 ? tr('del_sess_extra', { n: res.removed_orphan_memories }) : '';
+  toast(tr('del_sess_done', { title: displayTitle, extra }));
 }
 
 function messageNode(message, options = {}) {
@@ -461,11 +497,11 @@ function messageNode(message, options = {}) {
   const node = el('article', '', `message ${message.role}${pending ? ' pending' : ''}`);
   if (message.id) node.dataset.messageId = message.id;
   if (message.role === 'assistant') {
-    node.append(el('div', '余', 'avatar'));
+    node.append(el('div', tr('brand_mark'), 'avatar'));
   }
   const body = el('div', '', 'message-body');
   if (message.role === 'assistant') {
-    body.append(el('div', '余忆', 'message-name'));
+    body.append(el('div', tr('brand_name'), 'message-name'));
   }
   const contentBox = el('div', '', 'message-content');
   if (pending) {
@@ -478,11 +514,12 @@ function messageNode(message, options = {}) {
     renderAssistantContent(contentBox, message.content);
     body.append(contentBox);
     if ((message.request_id || '').startsWith('proactive:')) {
-      body.append(el('span', '◇ 主动念头 · Mind Buffer', 'proactive-tag dev-only'));
+      body.append(el('span', tr('proactive_tag'), 'proactive-tag dev-only'));
     }
     if (usedMemoriesCount > 0) {
-      const chip = el('button', `◇ 本轮参考了 ${usedMemoriesCount} 条跨会话记忆 · 查看`, 'memory-trace-chip dev-only');
+      const chip = el('button', tr('trace_chip', { n: usedMemoriesCount }), 'memory-trace-chip dev-only');
       chip.type = 'button';
+      chip.dataset.memCount = String(usedMemoriesCount);
       chip.addEventListener('click', () => showView('research'));
       body.append(chip);
     }
@@ -543,7 +580,7 @@ async function checkProactive(manual = false) {
   if (state.workspace?.id !== wid) return;
   state.lastProactive = res;
   if ($('#proactiveStatus')) {
-    $('#proactiveStatus').textContent = `最近门控：${res.action} — ${res.reason}`;
+    $('#proactiveStatus').textContent = tr('proactive_status_fmt', { action: res.action, reason: res.reason });
   }
   if (res.action === 'SPEAK' && res.message) {
     if (state.session?.id === sid && !$(`[data-message-id="${res.message.id}"]`)) {
@@ -553,9 +590,9 @@ async function checkProactive(manual = false) {
     }
     state.sessions = await api(path('/sessions'));
     renderSessions();
-    if (manual) toast('Mind Buffer 已向当前对话发出一条主动轻追问。');
+    if (manual) toast(tr('proactive_toast_speak'));
   } else if (manual) {
-    toast(`门控结果：NO_REPLY（${res.reason}）`);
+    toast(tr('proactive_toast_silent', { reason: res.reason }));
   }
   if (manual || ($('#researchView') && !$('#researchView').hidden)) {
     await loadResearch();
@@ -568,13 +605,13 @@ function renderTurnNote() {
     return;
   }
   if (state.debug.provider === 'demo') {
-    $('#turnNote').textContent = '模式：规则演示';
+    $('#turnNote').textContent = tr('turn_note_demo');
     return;
   }
-  const persona = personaLabels[state.debug.persona_mode] || '固定人格';
+  const persona = trMap('persona', state.debug.persona_mode, tr('turn_note_fixed'));
   const modeTag = state.debug.scene_label ? `${persona} [${state.debug.scene_label}]` : persona;
-  const rewriteTag = state.debug.rewritten ? ' · 已去AI腔改写' : '';
-  $('#turnNote').textContent = `模型：${state.debug.model} · ${modeTag}${rewriteTag}`;
+  const rewriteTag = state.debug.rewritten ? tr('turn_note_rewritten') : '';
+  $('#turnNote').textContent = tr('turn_note_fmt', { model: state.debug.model, mode: modeTag, rewrite: rewriteTag });
 }
 
 async function newSession() {
@@ -599,7 +636,6 @@ async function send() {
   const currentWorkspace = state.workspace.id;
   const currentSession = state.session.id;
 
-  // 发送瞬间立即清空输入框并隐藏空白引导页，杜绝提问残留与提示卡片重叠
   clearComposerInput();
   state.retry = { content, requestId };
   lock(true);
@@ -608,10 +644,10 @@ async function send() {
   const userNode = messageNode({ role: 'user', content });
   const pendingText =
     state.mode === 'user'
-      ? '正在思考…'
+      ? tr('pending_user')
       : state.settings.provider === 'demo'
-        ? '正在检索记忆…'
-        : '余忆正在组织回应…';
+        ? tr('pending_demo')
+        : tr('pending_api');
   const pendingNode = messageNode(
     {
       role: 'assistant',
@@ -639,7 +675,6 @@ async function send() {
     updateHeaderTitle('chat');
     await loadMemories();
   } catch (error) {
-    // 失败时撤下未完成的临时气泡，并将原文字退回输入框以便一键重发（保留相同 requestId 保证幂等）
     userNode.remove();
     pendingNode.remove();
     syncChatEmptyState($('#messages').children.length > 0);
@@ -647,7 +682,7 @@ async function send() {
       $('#messageInput').value = content;
       autoResizeInput();
     }
-    toast(`${error.message} 原消息已退回输入框，可直接再次发送重试。`, true);
+    toast(tr('send_failed', { msg: error.message }), true);
   } finally {
     lock(false);
     $('#messageInput').focus();
@@ -683,7 +718,7 @@ function renderMemories() {
     else if (memory.kind === 'habit' && memory.habit_mode === 'tentative') badgeClass += ' kind-habit-tentative';
 
     const top = el('div', '', 'card-top');
-    top.append(el('span', kinds[memory.kind] || memory.kind, badgeClass), el('span', date(memory.created_at)));
+    top.append(el('span', trMap('kind', memory.kind, memory.kind), badgeClass), el('span', date(memory.created_at)));
 
     const pct = Math.round(Math.max(0, Math.min(1, memory.strength || 0)) * 100);
     const strengthRow = el('div', '', 'strength-row');
@@ -691,11 +726,12 @@ function renderMemories() {
     const fill = el('div', '', `strength-fill${memory.status !== 'active' ? ' archived' : ''}`);
     fill.style.width = `${pct}%`;
     track.append(fill);
-    strengthRow.append(track, el('span', `保持 ${pct}% · 半衰期 ${memory.half_life_days.toFixed(0)}d`, 'strength-val'));
+    strengthRow.append(track, el('span', tr('card_strength', { pct, days: memory.half_life_days.toFixed(0) }), 'strength-val'));
 
-    const tagText = habitModes[memory.habit_mode] || memory.emotion || memory.scope || statuses[memory.status];
+    const habitLabel = memory.habit_mode ? trMap('habitMode', memory.habit_mode, '') : '';
+    const tagText = habitLabel || memory.emotion || memory.scope || trMap('status', memory.status, memory.status);
     const footer = el('div', '', 'card-bottom');
-    footer.append(el('span', tagText), el('span', '溯源与编辑 →'));
+    footer.append(el('span', tagText), el('span', tr('card_edit_link')));
 
     card.append(top, el('p', memory.content), strengthRow, footer);
     card.addEventListener('click', () => openMemory(memory.id).catch((error) => toast(error.message, true)));
@@ -706,7 +742,7 @@ function renderMemories() {
 async function openMemory(id) {
   state.detail = await api(path(`/memories/${id}`));
   const { memory, sources, changes } = state.detail;
-  $('#detailKind').textContent = kinds[memory.kind] || memory.kind;
+  $('#detailKind').textContent = trMap('kind', memory.kind, memory.kind);
   $('#detailContent').value = memory.content;
   $('#detailImportance').value = memory.importance;
   $('#importanceValue').textContent = memory.importance.toFixed(2);
@@ -714,9 +750,18 @@ async function openMemory(id) {
   $('#saveMemory').disabled = memory.status === 'superseded';
 
   const extras = [];
-  if (memory.habit_mode && habitModes[memory.habit_mode]) extras.push(`模式：${habitModes[memory.habit_mode]}`);
-  if (memory.interaction_note) extras.push(`互动语境：${memory.interaction_note}`);
-  $('#detailMeta').textContent = `当前保持值 ${memory.strength.toFixed(3)} · 半衰期 ${memory.half_life_days.toFixed(1)} 天 · 证据可信度 ${memory.confidence.toFixed(2)} · 累计被检索 ${memory.retrieval_count} 次（检索不自动强化）${extras.length ? ' · ' + extras.join(' · ') : ''}`;
+  if (memory.habit_mode) {
+    const hm = trMap('habitMode', memory.habit_mode, '');
+    if (hm) extras.push(tr('meta_mode', { mode: hm }));
+  }
+  if (memory.interaction_note) extras.push(tr('meta_note', { note: memory.interaction_note }));
+  $('#detailMeta').textContent = tr('meta_full', {
+    strength: memory.strength.toFixed(3),
+    days: memory.half_life_days.toFixed(1),
+    conf: memory.confidence.toFixed(2),
+    count: memory.retrieval_count,
+    extra: extras.length ? ' · ' + extras.join(' · ') : '',
+  });
 
   const sourceBox = $('#detailSources');
   sourceBox.replaceChildren();
@@ -724,26 +769,29 @@ async function openMemory(id) {
   tools.replaceChildren();
 
   for (const source of sources) {
-    const roleLabel = source.source_role === 'assistant' ? '余忆原话' : '用户原话';
+    const roleLabel = source.source_role === 'assistant' ? tr('source_role_ai') : tr('source_role_user');
     const card = el('div', '', 'source');
     card.append(
       el('small', `${date(source.created_at)} · ${roleLabel}`),
       el('p', source.original_content),
-      el('small', `绑定引文：${source.quote}`),
+      el('small', tr('source_quote', { quote: source.quote })),
     );
     sourceBox.append(card);
 
     const row = el('div', '', 'evidence-row');
     const input = el('input');
-    input.placeholder = '独立事件标识，例如 exam-1';
+    input.placeholder = tr('evidence_ph');
     input.maxLength = 100;
-    input.setAttribute('aria-label', '独立事件标识');
-    const button = el('button', source.independent ? `已确认：${source.event_id}` : '手动确认为独立经历');
+    input.setAttribute('aria-label', tr('evidence_aria'));
+    const button = el(
+      'button',
+      source.independent ? tr('evidence_confirmed_btn', { id: source.event_id }) : tr('evidence_confirm_btn'),
+    );
     button.type = 'button';
     button.disabled = !!source.independent;
     button.addEventListener('click', async () => {
       if (!input.value.trim()) {
-        toast('请填写事件标识；同一事件的复述请使用相同标识。', true);
+        toast(tr('evidence_missing'), true);
         return;
       }
       try {
@@ -753,7 +801,7 @@ async function openMemory(id) {
         });
         await openMemory(id);
         await loadMemories();
-        toast('已记录独立证据确认。');
+        toast(tr('evidence_saved'));
       } catch (error) {
         toast(error.message, true);
       }
@@ -769,7 +817,7 @@ function changeNode(change) {
   const node = el('div', '', 'change-item');
   node.append(
     el('small', date(change.created_at)),
-    el('strong', actions[change.action] || change.action),
+    el('strong', trMap('action', change.action, change.action)),
     el('span', change.reason),
   );
   return node;
@@ -778,21 +826,27 @@ function changeNode(change) {
 function bufferCardNode(item) {
   const card = el('div', '', 'buffer-card');
   const head = el('div', '', 'buffer-head');
-  const badge = el('span', bufferStates[item.window_state] || item.window_state, `buffer-pill state-${item.window_state}`);
+  const badge = el('span', trMap('bufferState', item.window_state, item.window_state), `buffer-pill state-${item.window_state}`);
   head.append(el('strong', item.topic || item.loop_key), badge);
   card.append(head, el('p', item.summary, 'buffer-summary'));
-  card.append(el('small', `原文依据：${item.evidence_quote}`, 'buffer-meta'));
-  card.append(el('small', `重要度 ${Number(item.salience).toFixed(2)} · 成熟时间 ${date(item.earliest_at)} · 过期 ${date(item.expires_at)}`, 'buffer-meta'));
+  card.append(el('small', tr('buf_quote', { quote: item.evidence_quote }), 'buffer-meta'));
+  card.append(
+    el(
+      'small',
+      tr('buf_meta', { sal: Number(item.salience).toFixed(2), earliest: date(item.earliest_at), expires: date(item.expires_at) }),
+      'buffer-meta',
+    ),
+  );
   if (item.decision_reason) {
-    card.append(el('small', `状态说明：${item.decision_reason}`, 'buffer-meta'));
+    card.append(el('small', tr('buf_reason', { reason: item.decision_reason }), 'buffer-meta'));
   }
   if (item.status === 'pending') {
-    const btn = el('button', '暂不提起', 'subtle-button buffer-dismiss');
+    const btn = el('button', tr('buf_dismiss'), 'subtle-button buffer-dismiss');
     btn.type = 'button';
     btn.addEventListener('click', async () => {
       await api(path(`/mind-buffer/${item.id}/dismiss`), { method: 'POST' });
       await loadResearch();
-      toast('已抑制该条主动提及。');
+      toast(tr('buf_dismissed'));
     });
     card.append(btn);
   }
@@ -808,10 +862,10 @@ async function loadResearch() {
   ]);
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
   const values = [
-    ['正在使用（活跃）', counts.active || 0],
-    ['已归档（日常淡出）', counts.archived || 0],
-    ['原始聊天消息', stats.messages.count],
-    ['真实模型调用', stats.llm.calls],
+    [tr('stat_active'), counts.active || 0],
+    [tr('stat_archived'), counts.archived || 0],
+    [tr('stat_messages'), stats.messages.count],
+    [tr('stat_calls'), stats.llm.calls],
   ];
   $('#statsGrid').replaceChildren(
     ...values.map(([label, value]) => {
@@ -821,55 +875,84 @@ async function loadResearch() {
     }),
   );
   state.debug = debug;
-  $('#contextText').textContent = debug?.memory_context || '本轮未注入跨会话记忆。';
+  $('#contextText').textContent = debug?.memory_context || tr('ctx_none');
   $('#contextMeta').textContent = debug
-    ? `${strategies[debug.strategy]} · ${debug.memory_bytes} / ${debug.budget_bytes} 字节`
-    : '暂无已完成对话';
+    ? tr('ctx_meta_fmt', {
+        strategy: trMap('strategy', debug.strategy, debug.strategy),
+        used: debug.memory_bytes,
+        budget: debug.budget_bytes,
+      })
+    : tr('ctx_no_turn');
   if (debug) {
-    const pMode = personaLabels[debug.persona_mode] || '固定人格';
-    const hits = debug.ai_ism_hits?.length ? `${debug.ai_ism_hits.join('、')}（${debug.rewritten ? '已触发改写' : '未改写'}）` : '未命中套话护栏';
+    const pMode = trMap('persona', debug.persona_mode, tr('turn_note_fixed'));
+    const hits = debug.ai_ism_hits?.length
+      ? `${debug.ai_ism_hits.join('、')}（${debug.rewritten ? tr('th_ai_rewritten') : tr('th_ai_kept')}）`
+      : tr('th_ai_none');
     const fam = debug.familiarity;
     const sc = debug.retrieval_report?.suppressed_counts;
     const sampleNotes = (debug.retrieval_report?.suppressed_samples || [])
       .slice(0, 3)
-      .map((s) => `${s.gate}: ${s.content}（${s.detail}）`)
-      .join('；');
+      .map((s) => `${s.gate}: ${s.content} (${s.detail})`)
+      .join('; ');
     const tl = debug.timeline_summary;
     const fpList = debug.timeline_footprints || [];
     const fpNotes = fpList
       .slice(-4)
-      .map((fp) => `${fp.day_key}（${fp.vibe}）：${fp.summary}`)
-      .join('；');
+      .map((fp) => `${fp.day_key} (${fp.vibe}): ${fp.summary}`)
+      .join('; ');
     const thoughtParts = [
-      `管线模式：${pMode}`,
-      debug.provider === 'api' ? `采样温度：${debug.temperature === null || debug.temperature === undefined ? '服务端默认' : debug.temperature}` : '',
-      fam ? `相处阶段：${stageLabels[fam.stage] || fam.stage}（第 ${fam.distinct_active_days} 天 · 已完成 ${fam.completed_turns} 轮 · 默契 ${fam.confirmed_habits} / 观点 ${fam.agent_stances ?? 0}）` : '',
-      debug.scene_label ? `特殊处理：${debug.scene_label} (${debug.scene})` : '',
-      tl ? `三层时间轴：近窗跨会话 ${tl.near_messages || 0} 条（24h）｜ 中期每日脚印 ${tl.mid_days || 0} 天（1–14天）｜ 长期记忆 ${tl.long_memories || 0} 条` : (
-        debug.cross_session_tail_ids?.length ? `跨窗短期衔接：已延续最近 ${debug.cross_session_tail_ids.length} 条同日对话` : ''
-      ),
-      fpNotes ? `中期画风脚印：${fpNotes}` : '',
-      debug.agent_stance_ids?.length ? `余忆自身观点记录：本轮更新 ${debug.agent_stance_ids.length} 条` : '',
-      sc ? `压制统计：低相关 ${sc.low_relevance || 0} ｜ 概率淡出 ${sc.episode_fade || 0} ｜ 会话冷却 ${sc.session_cooldown || 0} ｜ 预算裁剪 ${sc.budget_trimmed || 0}` : '',
-      sampleNotes ? `本轮拦截示例：${sampleNotes}` : '',
-      debug.provider === 'api' && debug.persona_mode === 'v2_banter' ? `AI味监测：${hits}` : '',
+      tr('th_pipeline', { mode: pMode }),
+      debug.provider === 'api'
+        ? tr('th_temp', { temp: debug.temperature === null || debug.temperature === undefined ? tr('th_temp_default') : debug.temperature })
+        : '',
+      fam
+        ? tr('th_stage', {
+            stage: trMap('stage', fam.stage, fam.stage),
+            days: fam.distinct_active_days,
+            turns: fam.completed_turns,
+            habits: fam.confirmed_habits,
+            stances: fam.agent_stances ?? 0,
+          })
+        : '',
+      debug.scene_label ? tr('th_scene', { label: debug.scene_label, scene: debug.scene }) : '',
+      tl
+        ? tr('th_timeline', { near: tl.near_messages || 0, mid: tl.mid_days || 0, long: tl.long_memories || 0 })
+        : debug.cross_session_tail_ids?.length
+          ? tr('th_tail', { n: debug.cross_session_tail_ids.length })
+          : '',
+      fpNotes ? tr('th_footprints', { notes: fpNotes }) : '',
+      debug.agent_stance_ids?.length ? tr('th_stances', { n: debug.agent_stance_ids.length }) : '',
+      sc
+        ? tr('th_suppressed', {
+            low: sc.low_relevance || 0,
+            fade: sc.episode_fade || 0,
+            cool: sc.session_cooldown || 0,
+            trim: sc.budget_trimmed || 0,
+          })
+        : '',
+      sampleNotes ? tr('th_samples', { notes: sampleNotes }) : '',
+      debug.provider === 'api' && debug.persona_mode === 'v2_banter' ? tr('th_ai_monitor', { hits }) : '',
     ].filter(Boolean);
     $('#thoughtText').textContent = thoughtParts.join('\n');
   } else {
-    $('#thoughtText').textContent = '暂无已完成对话';
+    $('#thoughtText').textContent = tr('ctx_no_turn');
   }
   $('#debugText').textContent = JSON.stringify(debug, null, 2);
-  $('#clockStatus').textContent = `当前空间累计推进 ${stats.clock_days} 个模拟日 · 输入 Token：${stats.llm.input_tokens ?? 0} · 输出 Token：${stats.llm.output_tokens ?? 0}`;
+  $('#clockStatus').textContent = tr('clock_status', {
+    days: stats.clock_days,
+    inTok: stats.llm.input_tokens ?? 0,
+    outTok: stats.llm.output_tokens ?? 0,
+  });
   $('#mindBufferList').replaceChildren(...buffer.map((item) => bufferCardNode(item)));
-  if (!buffer.length) $('#mindBufferList').append(el('p', '当前空间还没有记录到待跟进的未闭环事项。', 'muted'));
+  if (!buffer.length) $('#mindBufferList').append(el('p', tr('empty_buffer'), 'muted'));
   $('#changeList').replaceChildren(...changes.map((change) => changeNode(change)));
-  if (!changes.length) $('#changeList').append(el('p', '当前空间还没有产生记忆变化记录。', 'muted'));
+  if (!changes.length) $('#changeList').append(el('p', tr('empty_changes'), 'muted'));
 }
 
 async function openSettings() {
   state.settings = await api('/api/settings');
   $('#providerInput').value = state.settings.provider;
-  $('#personaModeInput').value = personaLabels[state.settings.persona_mode] ? state.settings.persona_mode : 'v2_banter';
+  $('#personaModeInput').value = state.settings.persona_mode === 'v1_calm' ? 'v1_calm' : 'v2_banter';
   $('#proactiveEnabledInput').checked = state.settings.proactive_enabled !== false;
   $('#baseUrlInput').value = state.settings.base_url;
   $('#modelInput').value = state.settings.model;
@@ -878,11 +961,11 @@ async function openSettings() {
       ? ''
       : String(state.settings.temperature);
   $('#apiKeyInput').value = '';
-  $('#apiKeyInput').placeholder = state.settings.has_key ? '已保存密钥（留空保持不变）' : '填写 API 密钥；本地免密服务可留空';
+  $('#apiKeyInput').placeholder = state.settings.has_key ? tr('ph_apikey_saved') : tr('ph_apikey_new');
   $('#embeddingBaseUrlInput').value = state.settings.embedding_base_url || '';
   $('#embeddingModelInput').value = state.settings.embedding_model || '';
   $('#embeddingApiKeyInput').value = '';
-  $('#embeddingApiKeyInput').placeholder = state.settings.has_embedding_key ? '已保存专用密钥（留空保持不变）' : '留空则默认复用上方主密钥';
+  $('#embeddingApiKeyInput').placeholder = state.settings.has_embedding_key ? tr('ph_embed_key_saved') : tr('ph_embed_key_new');
   $('#rememberKeyInput').checked = state.settings.remember_key;
   $('#jsonModeInput').checked = state.settings.json_mode;
   $('#apiFields').hidden = state.settings.provider !== 'api';
@@ -915,12 +998,12 @@ async function saveSettings(test = false) {
   $('#apiKeyInput').value = '';
   $('#embeddingApiKeyInput').value = '';
   if (test) {
-    $('#settingsFeedback').textContent = '配置已保存，正在测试模型接口连通性…';
+    $('#settingsFeedback').textContent = tr('settings_testing');
     const result = await api('/api/settings/test', { method: 'POST' });
     $('#settingsFeedback').textContent = result.message;
   } else {
     $('#settingsDialog').close();
-    toast('模型配置已保存。');
+    toast(tr('settings_saved'));
   }
 }
 
@@ -946,6 +1029,9 @@ for (const button of document.querySelectorAll('[data-prompt]')) {
     autoResizeInput();
     $('#messageInput').focus();
   });
+}
+for (const button of document.querySelectorAll('.lang-btn')) {
+  button.addEventListener('click', () => setLang(button.dataset.lang));
 }
 
 handle('#workspaceTrigger', 'click', (e) => {
@@ -1029,17 +1115,17 @@ handle('#memoryEditForm', 'submit', async (e) => {
   });
   $('#memoryDialog').close();
   await loadMemories();
-  toast('记忆卡片已修订，后续对话将采用更新后的内容。');
+  toast(tr('mem_saved'));
 });
 handle('#detailImportance', 'input', () => {
   $('#importanceValue').textContent = Number($('#detailImportance').value).toFixed(2);
 });
 handle('#deleteMemory', 'click', async () => {
-  if (!confirm('删除这张记忆卡片及其关联和变化记录？原始聊天、历史回复与调试快照仍会保留。')) return;
+  if (!confirm(tr('mem_del_confirm'))) return;
   await api(path(`/memories/${state.detail.memory.id}`), { method: 'DELETE' });
   $('#memoryDialog').close();
   await loadMemories();
-  toast('记忆卡片已删除。');
+  toast(tr('mem_deleted'));
 });
 handle('#maintenanceButton', 'click', async () => {
   const result = await api(path('/maintenance'), {
@@ -1049,7 +1135,7 @@ handle('#maintenanceButton', 'click', async () => {
   state.workspace.clock_days = result.clock_days;
   await loadResearch();
   await loadMemories();
-  toast(`生命周期维护完成，新增归档 ${result.archived.length} 条记忆。`);
+  toast(tr('maintain_done', { n: result.archived.length }));
 });
 handle('#proactiveCheckButton', 'click', () => checkProactive(true));
 handle('#demoButton', 'click', async () => {
@@ -1071,6 +1157,14 @@ handle('#demoButton', 'click', async () => {
 (async function init() {
   try {
     const location = new URL(window.location.href);
+    let storedLang = null;
+    try {
+      storedLang = localStorage.getItem(LANG_STORAGE_KEY);
+    } catch {
+      storedLang = null;
+    }
+    const initialLang = location.searchParams.get('lang') || storedLang || 'zh';
+    setLang(initialLang, false);
     const initialMode = location.searchParams.get('mode') === 'dev' ? 'dev' : 'user';
     setMode(initialMode, false);
     [state.workspaces, state.settings] = await Promise.all([api('/api/workspaces'), api('/api/settings')]);
@@ -1082,6 +1176,6 @@ handle('#demoButton', 'click', async () => {
         : state.workspaces[0].id);
     await selectWorkspace(defaultSpace, location.searchParams.get('chat'));
   } catch (error) {
-    toast(`本地服务未能加载：${error.message}`, true);
+    toast(tr('init_failed', { msg: error.message }), true);
   }
 })();

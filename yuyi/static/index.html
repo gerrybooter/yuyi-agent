@@ -7,86 +7,87 @@
   <title>余忆 · 把相处接着聊下去</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/i18n.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body data-mode="user">
   <aside class="sidebar">
     <div class="sidebar-top">
-      <a class="brand" href="/" aria-label="余忆首页">
-        <span class="brand-mark">余</span>
+      <a class="brand" href="/" aria-label="余忆首页" data-i18n-aria="brand_aria">
+        <span class="brand-mark" data-i18n="brand_mark">余</span>
         <span class="brand-text">
-          <strong>余忆</strong>
+          <strong data-i18n="brand_name">余忆</strong>
           <small id="brandSubtitle">YU YI · 日常对话</small>
         </span>
       </a>
 
       <button type="button" class="user-new-chat-btn user-only" id="userNewSession">
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/></svg>
-        <span>开启新对话</span>
+        <span data-i18n="user_new_chat">开启新对话</span>
       </button>
 
       <div class="workspace-switcher dev-only">
-        <select id="workspaceSelect" aria-label="记忆空间" hidden></select>
+        <select id="workspaceSelect" aria-label="记忆空间" data-i18n-aria="ws_label" hidden></select>
         <button type="button" class="workspace-trigger" id="workspaceTrigger" aria-haspopup="listbox" aria-expanded="false">
           <span class="ws-trigger-main">
-            <span class="ws-trigger-label">当前记忆空间</span>
-            <span class="ws-trigger-name" id="workspaceCurrentName">加载中…</span>
+            <span class="ws-trigger-label" data-i18n="ws_label">当前记忆空间</span>
+            <span class="ws-trigger-name" id="workspaceCurrentName" data-i18n="ws_loading">加载中…</span>
           </span>
           <svg class="icon-chevron" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M5.5 6L8 3.5L10.5 6M5.5 10L8 12.5L10.5 10" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
         </button>
         <div class="workspace-popover" id="workspacePopover" role="listbox" hidden>
-          <div class="popover-caption">切换或管理独立空间</div>
+          <div class="popover-caption" data-i18n="ws_popover_caption">切换或管理独立空间</div>
           <div class="workspace-options" id="workspaceOptions"></div>
           <div class="popover-footer">
             <button type="button" class="popover-add-btn" id="addWorkspace">
               <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-              <span>新建独立记忆空间</span>
+              <span data-i18n="ws_add_btn">新建独立记忆空间</span>
             </button>
           </div>
         </div>
       </div>
 
-      <nav class="navigation dev-only" aria-label="主导航">
+      <nav class="navigation dev-only" aria-label="主导航" data-i18n-aria="nav_aria">
         <button type="button" class="nav-button active" data-view="chat">
           <svg class="nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <path d="M3.2 4.8C3.2 3.80589 4.00589 3 5 3H13C13.9941 3 14.8 3.80589 14.8 4.8V10.6C14.8 11.5941 13.9941 12.4 13 12.4H7.6L4.3 14.9V12.4H5C4.00589 12.4 3.2 11.5941 3.2 10.6V4.8Z" stroke="currentColor" stroke-width="1.55" stroke-linejoin="round"/>
           </svg>
-          <span class="nav-label">对话</span>
+          <span class="nav-label" data-i18n="nav_chat">对话</span>
         </button>
         <button type="button" class="nav-button" data-view="memories">
           <svg class="nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <path d="M9 2.6L10.7 6.8L15.2 7.3L11.8 10.3L12.8 14.8L9 12.4L5.2 14.8L6.2 10.3L2.8 7.3L7.3 6.8L9 2.6Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
           </svg>
-          <span class="nav-label">留下的记忆</span>
+          <span class="nav-label" data-i18n="nav_memories">留下的记忆</span>
           <span id="memoryCount" class="count">0</span>
         </button>
         <button type="button" class="nav-button" data-view="research">
           <svg class="nav-icon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <path d="M3 5.2H15M3 12.8H15M6.5 3.2V7.2M11.5 10.8V14.8" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/>
           </svg>
-          <span class="nav-label">记忆研究台</span>
+          <span class="nav-label" data-i18n="nav_research">记忆研究台</span>
         </button>
       </nav>
     </div>
 
     <div class="section-caption">
-      <span>最近的聊天</span>
-      <button type="button" class="new-chat-icon-btn dev-only" id="newSession" title="新开聊天（延续当前空间记忆）" aria-label="新开聊天">
+      <span data-i18n="recent_chats">最近的聊天</span>
+      <button type="button" class="new-chat-icon-btn dev-only" id="newSession" title="新开聊天（延续当前空间记忆）" aria-label="新开聊天" data-i18n-title="new_chat_title" data-i18n-aria="new_chat_short">
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
-        <span>新对话</span>
+        <span data-i18n="new_chat_short">新对话</span>
       </button>
     </div>
 
-    <div id="sessionList" class="session-list" role="navigation" aria-label="历史会话"></div>
+    <div id="sessionList" class="session-list" role="navigation" aria-label="历史会话" data-i18n-aria="sessions_aria"></div>
 
     <div class="sidebar-bottom">
       <button type="button" class="settings-button" id="openSettings">
         <span class="status-dot"></span>
         <span class="settings-meta">
-          <strong id="providerStatus">正在连接服务</strong>
-          <small id="providerSubLabel" class="local-label">对话配置</small>
+          <strong id="providerStatus" data-i18n="provider_connecting">正在连接服务</strong>
+          <small id="providerSubLabel" class="local-label" data-i18n="provider_sub_default">对话配置</small>
         </span>
         <svg class="settings-gear" viewBox="0 0 18 18" fill="none" aria-hidden="true">
           <circle cx="9" cy="9" r="2.3" stroke="currentColor" stroke-width="1.5"/>
@@ -99,16 +100,21 @@
   <main>
     <header class="main-header">
       <div class="header-left">
-        <span class="dev-mode-pill dev-only">开发者版</span>
+        <span class="dev-mode-pill dev-only" data-i18n="dev_mode_pill">开发者版</span>
         <h1 id="pageTitle">和余忆聊聊</h1>
         <span id="strategyBadge" class="pill dev-only">情景与生命周期</span>
       </div>
       <div class="header-right">
-        <button type="button" id="demoButton" class="subtle-button dev-only" title="生成一段带预设记忆的合成对话示例">
-          <span>体验示例</span>
+        <div class="lang-switcher" role="group" aria-label="界面语言切换" data-i18n-aria="lang_group_aria">
+          <button type="button" class="lang-btn active" data-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+          <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
+        </div>
+        <button type="button" id="demoButton" class="subtle-button dev-only" title="生成一段带预设记忆的合成对话示例" data-i18n-title="demo_btn_title">
+          <span data-i18n="demo_btn">体验示例</span>
           <svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M4 10L10 4M10 4H5.2M10 4V8.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯粹陪伴界面与开发者研究台之间切换">
+        <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯净用户界面与开发者研究台之间切换" data-i18n-title="mode_toggle_title">
           <svg class="mode-icon user-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M5.2 5.2L2.4 8L5.2 10.8M10.8 5.2L13.6 8L10.8 10.8M9.1 3.4L6.9 12.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
           </svg>
@@ -132,26 +138,26 @@
 
       <div id="emptyChat" class="empty-chat">
         <div class="empty-chat-inner">
-          <div class="intro-emblem" aria-hidden="true">余</div>
-          <p class="eyebrow">A LITTLE CONTINUITY</p>
-          <h2>今天，想从哪里聊起？</h2>
-          <p class="empty-subtitle user-only">余忆是一个 AI。日常的小事、突然想到的问题，都可以从一句话聊起。</p>
-          <p class="empty-subtitle dev-only">开发者实验模式：可在此直接测试日常琐事巩固、试探性习惯演化与高重要度经历保持。</p>
+          <div class="intro-emblem" aria-hidden="true" data-i18n="brand_mark">余</div>
+          <p class="eyebrow" data-i18n="empty_eyebrow">A LITTLE CONTINUITY</p>
+          <h2 data-i18n="empty_heading">今天，想从哪里聊起？</h2>
+          <p class="empty-subtitle user-only" data-i18n="empty_sub_user">余忆是一个 AI。日常的小事、突然想到的问题，都可以从一句话聊起。</p>
+          <p class="empty-subtitle dev-only" data-i18n="empty_sub_dev">开发者实验模式：可在此直接测试日常琐事巩固、试探性习惯演化与高重要度经历保持。</p>
           <div class="starter-grid">
-            <button type="button" data-prompt="今天午饭在巷子里一家有实力的线下店吃了白切鸡，比普通外卖强多了。">
-              <span class="starter-title">聊聊今天的小事</span>
-              <small class="user-only">随便分享一顿好吃的饭或路上的见闻</small>
-              <small class="dev-only">测试日常琐事抽取，后续观察巩固或归档淡出</small>
+            <button type="button" data-prompt="今天午饭在巷子里一家有实力的线下店吃了白切鸡，比普通外卖强多了。" data-i18n-prompt="starter1_prompt">
+              <span class="starter-title" data-i18n="starter1_title">聊聊今天的小事</span>
+              <small class="user-only" data-i18n="starter1_user">随便分享一顿好吃的饭或路上的见闻</small>
+              <small class="dev-only" data-i18n="starter1_dev">测试日常琐事抽取，后续观察巩固或归档淡出</small>
             </button>
-            <button type="button" data-prompt="最近事情堆在一起好烦，你别一上来给我列一二三建议，先听我吐个槽。">
-              <span class="starter-title">吐个槽</span>
-              <small class="user-only">烦心的时候不必硬撑，先倒倒苦水</small>
-              <small class="dev-only">测试非当次沟通吐槽建立 5 天试探性相处习惯</small>
+            <button type="button" data-prompt="最近事情堆在一起好烦，你别一上来给我列一二三建议，先听我吐个槽。" data-i18n-prompt="starter2_prompt">
+              <span class="starter-title" data-i18n="starter2_title">吐个槽</span>
+              <small class="user-only" data-i18n="starter2_user">烦心的时候不必硬撑，先倒倒苦水</small>
+              <small class="dev-only" data-i18n="starter2_dev">测试非当次沟通吐槽建立 5 天试探性相处习惯</small>
             </button>
-            <button type="button" data-prompt="跟你说个好消息，我终于拿到了心仪研究室的录取通知！">
-              <span class="starter-title">分享一个好消息</span>
-              <small class="user-only">把最近值得开心的时刻记下来</small>
-              <small class="dev-only">测试高重要度节点的初始保持强度与长半衰期</small>
+            <button type="button" data-prompt="跟你说个好消息，我终于拿到了心仪研究室的录取通知！" data-i18n-prompt="starter3_prompt">
+              <span class="starter-title" data-i18n="starter3_title">分享一个好消息</span>
+              <small class="user-only" data-i18n="starter3_user">把最近值得开心的时刻记下来</small>
+              <small class="dev-only" data-i18n="starter3_dev">测试高重要度节点的初始保持强度与长半衰期</small>
             </button>
           </div>
         </div>
@@ -160,10 +166,10 @@
       <div class="composer-wrap">
         <div class="composer-box">
           <div class="composer">
-            <textarea id="messageInput" rows="1" placeholder="给余忆发消息…（Enter 发送，Shift + Enter 换行）" aria-label="聊天消息"></textarea>
+            <textarea id="messageInput" rows="1" placeholder="给余忆发消息…（Enter 发送，Shift + Enter 换行）" aria-label="聊天消息" data-i18n-placeholder="input_placeholder" data-i18n-aria="input_aria"></textarea>
             <div class="composer-bottom">
               <span id="composerHint" class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
-              <button type="button" id="sendButton" class="send-button" aria-label="发送消息">
+              <button type="button" id="sendButton" class="send-button" aria-label="发送消息" data-i18n-aria="send_aria">
                 <svg class="send-icon" viewBox="0 0 16 16" fill="none" aria-hidden="true">
                   <path d="M8 12.8V3.5M8 3.5L4.2 7.3M8 3.5L11.8 7.3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
                 </svg>
@@ -182,34 +188,34 @@
       <div class="content-container">
         <div class="page-intro">
           <div>
-            <h2>留下的记忆</h2>
-            <p>每一张卡片均关联原始对话依据。你可以随时核查来源、修正误解，或让某段经历归档淡出。</p>
+            <h2 data-i18n="memories_heading">留下的记忆</h2>
+            <p data-i18n="memories_desc">每一张卡片均关联原始对话依据。你可以随时核查来源、修正误解，或让某段经历归档淡出。</p>
           </div>
           <a id="exportLink" class="export-btn" href="#">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.8V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
-            <span>导出 Markdown</span>
+            <span data-i18n="export_md">导出 Markdown</span>
           </a>
         </div>
 
         <div class="toolbar">
           <div class="search-wrap">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4" stroke="currentColor" stroke-width="1.5"/><path d="M10.6 10.6L13.4 13.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
-            <input id="memorySearch" class="search" placeholder="搜索经历、相处方式或印象牵挂…" aria-label="搜索记忆">
+            <input id="memorySearch" class="search" placeholder="搜索经历、相处方式或印象牵挂…" aria-label="搜索记忆" data-i18n-placeholder="search_placeholder" data-i18n-aria="search_aria">
           </div>
-          <select id="memoryFilter" aria-label="筛选记忆状态">
-            <option value="active">正在使用（活跃）</option>
-            <option value="all">全部状态</option>
-            <option value="archived">已归档（日常淡出）</option>
-            <option value="superseded">已更正替换</option>
-            <option value="retracted">已撤回</option>
+          <select id="memoryFilter" aria-label="筛选记忆状态" data-i18n-aria="filter_aria">
+            <option value="active" data-i18n="filter_active">正在使用（活跃）</option>
+            <option value="all" data-i18n="filter_all">全部状态</option>
+            <option value="archived" data-i18n="filter_archived">已归档（日常淡出）</option>
+            <option value="superseded" data-i18n="filter_superseded">已更正替换</option>
+            <option value="retracted" data-i18n="filter_retracted">已撤回</option>
           </select>
         </div>
 
         <div id="memoryGrid" class="memory-grid"></div>
         <div id="emptyMemory" class="empty-state" hidden>
           <div class="empty-state-icon">◇</div>
-          <h3>这里还没有符合条件的记忆</h3>
-          <p>在对话中分享的经历、明确偏好与沉淀出的日常牵挂会呈现在这里。</p>
+          <h3 data-i18n="empty_mem_title">这里还没有符合条件的记忆</h3>
+          <p data-i18n="empty_mem_desc">在对话中分享的经历、明确偏好与沉淀出的日常牵挂会呈现在这里。</p>
         </div>
       </div>
     </section>
@@ -218,8 +224,8 @@
       <div class="content-container">
         <div class="page-intro">
           <div>
-            <h2>记忆生命周期研究台</h2>
-            <p>透明展示本轮实际注入的双栏上下文、字节预算占用、模拟时间衰减及生命周期状态变更记录。</p>
+            <h2 data-i18n="research_heading">记忆生命周期研究台</h2>
+            <p data-i18n="research_desc">透明展示本轮实际注入的双栏上下文、字节预算占用、模拟时间衰减及生命周期状态变更记录。</p>
           </div>
         </div>
 
@@ -228,56 +234,56 @@
         <div class="research-grid">
           <article class="panel">
             <div class="panel-head">
-              <h3>本轮提供给模型的记忆上下文</h3>
+              <h3 data-i18n="panel_context_title">本轮提供给模型的记忆上下文</h3>
               <span id="contextMeta" class="muted"></span>
             </div>
-            <pre id="contextText" class="context-box">先发送一条消息，即可在此查看双栏注入结果。</pre>
+            <pre id="contextText" class="context-box" data-i18n="panel_context_empty">先发送一条消息，即可在此查看双栏注入结果。</pre>
             <details>
-              <summary>展开查看管线状态、跨窗衔接与完整调试 JSON</summary>
-              <pre id="thoughtText" class="context-box">暂无内省思考记录。</pre>
+              <summary data-i18n="panel_debug_summary">展开查看管线状态、跨窗衔接与完整调试 JSON</summary>
+              <pre id="thoughtText" class="context-box" data-i18n="panel_thought_empty">暂无内省思考记录。</pre>
               <pre id="debugText"></pre>
             </details>
           </article>
 
           <article class="panel">
             <div class="panel-head">
-              <h3>时间推进与淡化模拟</h3>
+              <h3 data-i18n="panel_clock_title">时间推进与淡化模拟</h3>
             </div>
-            <p class="panel-desc">仅推进当前记忆空间的模拟时钟，不修改系统时间。保持值低于阈值（0.18）的记录将转为归档，退出日常检索但保留原文依据；重复执行维护幂等不重复扣减。</p>
+            <p class="panel-desc" data-i18n="panel_clock_desc">仅推进当前记忆空间的模拟时钟，不修改系统时间。保持值低于阈值（0.18）的记录将转为归档，退出日常检索但保留原文依据；重复执行维护幂等不重复扣减。</p>
             <p id="clockStatus" class="clock-badge"></p>
             <div class="inline-controls">
-              <select id="advanceDays" aria-label="推进天数">
-                <option value="0">仅执行归档检查（+0 天）</option>
-                <option value="1">推进模拟时钟 +1 天</option>
-                <option value="3">推进模拟时钟 +3 天</option>
-                <option value="7">推进模拟时钟 +7 天</option>
-                <option value="30">推进模拟时钟 +30 天</option>
-                <option value="90">推进模拟时钟 +90 天</option>
+              <select id="advanceDays" aria-label="推进天数" data-i18n-aria="advance_aria">
+                <option value="0" data-i18n="adv_0">仅执行归档检查（+0 天）</option>
+                <option value="1" data-i18n="adv_1">推进模拟时钟 +1 天</option>
+                <option value="3" data-i18n="adv_3">推进模拟时钟 +3 天</option>
+                <option value="7" data-i18n="adv_7">推进模拟时钟 +7 天</option>
+                <option value="30" data-i18n="adv_30">推进模拟时钟 +30 天</option>
+                <option value="90" data-i18n="adv_90">推进模拟时钟 +90 天</option>
               </select>
-              <button type="button" id="maintenanceButton" class="primary-button">执行维护</button>
+              <button type="button" id="maintenanceButton" class="primary-button" data-i18n="btn_maintain">执行维护</button>
             </div>
             <details open>
-              <summary>当前候选生命周期策略（v0.3）</summary>
-              <p class="strategy-note">
-                1. 重要性决定初始保持值与半衰期；日常单次经历采用概率准入淡出，软性沟通反馈先建 5 天试探习惯，跨事件二次印证升级长期默契。<br>
-                2. 同主题累积 ≥3 次独立经历触发印象巩固；余忆自身观点与改口轨迹记为 <code>agent_stance</code>（活跃硬上限 12 条）。<br>
-                3. 注入 Recall Ledger 同会话防复读冷却、拒绝防回流账本与基于真实交互史的陌生到熟络背景；上下文仍共享 6000 UTF-8 字节上限。
-              </p>
+              <summary data-i18n="strategy_summary">当前候选生命周期策略（v0.3）</summary>
+              <div class="strategy-note">
+                <div data-i18n="strategy_note_1">1. 重要性决定初始保持值与半衰期；日常单次经历采用概率准入淡出，软性沟通反馈先建 5 天试探习惯，跨事件二次印证升级长期默契。</div>
+                <div data-i18n="strategy_note_2">2. 同主题累积 ≥3 次独立经历触发印象巩固；余忆自身观点与改口轨迹记为 agent_stance（活跃硬上限 12 条）。</div>
+                <div data-i18n="strategy_note_3">3. 注入 Recall Ledger 同会话防复读冷却、拒绝防回流账本与基于真实交互史的陌生到熟络背景；上下文仍共享 6000 UTF-8 字节上限。</div>
+              </div>
             </details>
           </article>
         </div>
 
         <article class="panel mind-buffer-panel">
           <div class="panel-head">
-            <h3>思维缓冲区与主动门控（Mind Buffer / NO_REPLY）</h3>
-            <button type="button" id="proactiveCheckButton" class="subtle-button">立即评估主动门控</button>
+            <h3 data-i18n="panel_buffer_title">思维缓冲区与主动门控（Mind Buffer / NO_REPLY）</h3>
+            <button type="button" id="proactiveCheckButton" class="subtle-button" data-i18n="btn_proactive_check">立即评估主动门控</button>
           </div>
-          <p id="proactiveStatus" class="panel-desc">仅在未闭环事项进入成熟时间窗且通过防打扰冷却检查时才主动开口；否则保持 NO_REPLY 沉默。</p>
+          <p id="proactiveStatus" class="panel-desc" data-i18n="proactive_default_desc">仅在未闭环事项进入成熟时间窗且通过防打扰冷却检查时才主动开口；否则保持 NO_REPLY 沉默。</p>
           <div id="mindBufferList" class="mind-buffer-list"></div>
         </article>
 
         <article class="panel change-panel">
-          <h3>最近的生命周期操作记录</h3>
+          <h3 data-i18n="panel_changes_title">最近的生命周期操作记录</h3>
           <div id="changeList" class="change-list"></div>
         </article>
       </div>
@@ -289,58 +295,58 @@
       <div class="dialog-header">
         <div>
           <span class="eyebrow">MODEL &amp; RETRIEVAL</span>
-          <h2>模型与接口设置</h2>
+          <h2 data-i18n="dlg_settings_title">模型与接口设置</h2>
         </div>
-        <button type="button" class="close-button" data-close="settingsDialog" aria-label="关闭设置">×</button>
+        <button type="button" class="close-button" data-close="settingsDialog" aria-label="关闭设置" data-i18n-aria="dlg_settings_close">×</button>
       </div>
-      <label>运行方式
+      <label><span data-i18n="lbl_provider">运行方式</span>
         <select id="providerInput">
-          <option value="demo">规则演示 · 离线免密钥（仅验证流程）</option>
-          <option value="api">真实大模型 · OpenAI 兼容接口（推荐 DeepSeek 等）</option>
+          <option value="demo" data-i18n="opt_provider_demo">规则演示 · 离线免密钥（仅验证流程）</option>
+          <option value="api" data-i18n="opt_provider_api">真实大模型 · OpenAI 兼容接口（推荐 DeepSeek 等）</option>
         </select>
       </label>
-      <label>对话性格与回复管线
+      <label><span data-i18n="lbl_persona">对话性格与回复管线</span>
         <select id="personaModeInput">
-          <option value="v2_banter">V2 · 电子存在者与三层时间轴（推荐）</option>
-          <option value="v1_calm">V1 · 原版平和克制基线（用于实验对照）</option>
+          <option value="v2_banter" data-i18n="opt_persona_v2">V2 · 电子存在者与三层时间轴（推荐）</option>
+          <option value="v1_calm" data-i18n="opt_persona_v1">V1 · 原版平和克制基线（用于实验对照）</option>
         </select>
       </label>
-      <label class="checkbox-label"><input id="proactiveEnabledInput" type="checkbox" checked>允许跨时段主动轻追问未完结事项（不合适时自动保持 NO_REPLY 沉默）</label>
+      <label class="checkbox-label"><input id="proactiveEnabledInput" type="checkbox" checked><span data-i18n="lbl_proactive">允许跨时段主动轻追问未完结事项（不合适时自动保持 NO_REPLY 沉默）</span></label>
       <div id="apiFields">
-        <label>接口基础地址
-          <input id="baseUrlInput" type="url" placeholder="例如 https://api.deepseek.com">
+        <label><span data-i18n="lbl_base_url">接口基础地址</span>
+          <input id="baseUrlInput" type="url" placeholder="例如 https://api.deepseek.com" data-i18n-placeholder="ph_base_url">
         </label>
-        <label>对话模型名称
-          <input id="modelInput" placeholder="例如 deepseek-chat 或 deepseek-flash" autocomplete="off">
+        <label><span data-i18n="lbl_model">对话模型名称</span>
+          <input id="modelInput" placeholder="例如 deepseek-chat 或 deepseek-flash" data-i18n-placeholder="ph_model" autocomplete="off">
         </label>
-        <label>对话采样温度（Temperature，留空则跟随服务端默认）
-          <input id="temperatureInput" type="number" min="0" max="2" step="0.1" placeholder="推荐 0.7；留空不传参">
-          <small class="field-hint">仅作用于对话回复与改写，不改动 top_p；推荐 0.7 压低客服散文腔。</small>
+        <label><span data-i18n="lbl_temp">对话采样温度（Temperature，留空则跟随服务端默认）</span>
+          <input id="temperatureInput" type="number" min="0" max="2" step="0.1" placeholder="推荐 0.7；留空不传参" data-i18n-placeholder="ph_temp">
+          <small class="field-hint" data-i18n="hint_temp">仅作用于对话回复与改写，不改动 top_p；推荐 0.7 压低客服散文腔。</small>
         </label>
-        <label>API 密钥
-          <input id="apiKeyInput" type="password" placeholder="尚未设置" autocomplete="new-password">
+        <label><span data-i18n="lbl_apikey">API 密钥</span>
+          <input id="apiKeyInput" type="password" placeholder="尚未设置" data-i18n-placeholder="ph_apikey_empty" autocomplete="new-password">
         </label>
         <div class="checkbox-group">
-          <label class="checkbox-label"><input id="rememberKeyInput" type="checkbox">将密钥保存在本机（data/settings.json）</label>
-          <label class="checkbox-label"><input id="jsonModeInput" type="checkbox" checked>服务端支持 JSON 模式（用于结构化记忆抽取）</label>
+          <label class="checkbox-label"><input id="rememberKeyInput" type="checkbox"><span data-i18n="lbl_remember_key">将密钥保存在本机（data/settings.json）</span></label>
+          <label class="checkbox-label"><input id="jsonModeInput" type="checkbox" checked><span data-i18n="lbl_json_mode">服务端支持 JSON 模式（用于结构化记忆抽取）</span></label>
         </div>
         <details class="optional-embed-box">
-          <summary>可选：独立 Embedding 向量检索（留空则自动用本地匹配兜底）</summary>
-          <label>Embedding 接口地址（留空则复用上方基础地址）
-            <input id="embeddingBaseUrlInput" type="url" placeholder="例如 https://api.siliconflow.cn/v1">
+          <summary data-i18n="embed_summary">可选：独立 Embedding 向量检索（留空则自动用本地匹配兜底）</summary>
+          <label><span data-i18n="lbl_embed_url">Embedding 接口地址（留空则复用上方基础地址）</span>
+            <input id="embeddingBaseUrlInput" type="url" placeholder="例如 https://api.siliconflow.cn/v1" data-i18n-placeholder="ph_embed_url">
           </label>
-          <label>Embedding 模型名称
-            <input id="embeddingModelInput" placeholder="例如 BAAI/bge-m3（留空不启用）" autocomplete="off">
+          <label><span data-i18n="lbl_embed_model">Embedding 模型名称</span>
+            <input id="embeddingModelInput" placeholder="例如 BAAI/bge-m3（留空不启用）" data-i18n-placeholder="ph_embed_model" autocomplete="off">
           </label>
-          <label>Embedding 专用密钥（留空则复用主密钥）
-            <input id="embeddingApiKeyInput" type="password" placeholder="留空复用上方主密钥" autocomplete="new-password">
+          <label><span data-i18n="lbl_embed_key">Embedding 专用密钥（留空则复用主密钥）</span>
+            <input id="embeddingApiKeyInput" type="password" placeholder="留空复用上方主密钥" data-i18n-placeholder="ph_embed_key_new" autocomplete="new-password">
           </label>
         </details>
       </div>
       <p id="settingsFeedback" class="feedback" role="status"></p>
       <div class="dialog-actions">
-        <button type="button" id="testConnection" class="subtle-button">保存并测试连接</button>
-        <button type="submit" class="primary-button">保存设置</button>
+        <button type="button" id="testConnection" class="subtle-button" data-i18n="btn_test_conn">保存并测试连接</button>
+        <button type="submit" class="primary-button" data-i18n="btn_save_settings">保存设置</button>
       </div>
     </form>
   </dialog>
@@ -350,24 +356,24 @@
       <div class="dialog-header">
         <div>
           <span class="eyebrow">ISOLATED WORKSPACE</span>
-          <h2>新建独立记忆空间</h2>
+          <h2 data-i18n="dlg_ws_title">新建独立记忆空间</h2>
         </div>
-        <button type="button" class="close-button" data-close="workspaceDialog" aria-label="关闭新建空间">×</button>
+        <button type="button" class="close-button" data-close="workspaceDialog" aria-label="关闭新建空间" data-i18n-aria="dlg_ws_close">×</button>
       </div>
-      <p class="muted">不同空间的对话、记忆与模拟时钟完全隔离，方便对比不同记忆管理策略或开启全新的相处。</p>
-      <label>空间名称
-        <input id="workspaceName" required maxlength="60" placeholder="例如：日常陪伴 / 摘要对照组">
+      <p class="muted" data-i18n="dlg_ws_desc">不同空间的对话、记忆与模拟时钟完全隔离，方便对比不同记忆管理策略或开启全新的相处。</p>
+      <label><span data-i18n="lbl_ws_name">空间名称</span>
+        <input id="workspaceName" required maxlength="60" placeholder="例如：日常对话 / 摘要对照组" data-i18n-placeholder="ph_ws_name">
       </label>
-      <label>跨会话记忆策略
+      <label><span data-i18n="lbl_ws_strategy">跨会话记忆策略</span>
         <select id="strategyInput">
-          <option value="lifecycle">情景与生命周期 · 差异化淡化、试探习惯与累积印象</option>
-          <option value="summary">整理摘要 · 维护滚动摘要快照，不按时间归档</option>
-          <option value="none">关闭跨会话记忆 · 仅使用当前会话近期窗口</option>
+          <option value="lifecycle" data-i18n="opt_strat_lifecycle">情景与生命周期 · 差异化淡化、试探习惯与累积印象</option>
+          <option value="summary" data-i18n="opt_strat_summary">整理摘要 · 维护滚动摘要快照，不按时间归档</option>
+          <option value="none" data-i18n="opt_strat_none">关闭跨会话记忆 · 仅使用当前会话近期窗口</option>
         </select>
       </label>
       <div class="dialog-actions">
-        <button type="button" class="subtle-button" data-close="workspaceDialog">取消</button>
-        <button type="submit" class="primary-button">创建空间</button>
+        <button type="button" class="subtle-button" data-close="workspaceDialog" data-i18n="btn_cancel">取消</button>
+        <button type="submit" class="primary-button" data-i18n="btn_create_ws">创建空间</button>
       </div>
     </form>
   </dialog>
@@ -376,38 +382,38 @@
     <div class="dialog-header">
       <div>
         <span id="detailKind" class="eyebrow"></span>
-        <h2>记忆详情与原文溯源</h2>
+        <h2 data-i18n="dlg_mem_title">记忆详情与原文溯源</h2>
       </div>
-      <button type="button" class="close-button" data-close="memoryDialog" aria-label="关闭记忆详情">×</button>
+      <button type="button" class="close-button" data-close="memoryDialog" aria-label="关闭记忆详情" data-i18n-aria="dlg_mem_close">×</button>
     </div>
     <form id="memoryEditForm">
-      <label>记忆内容
+      <label><span data-i18n="lbl_mem_content">记忆内容</span>
         <textarea id="detailContent" rows="3" maxlength="600"></textarea>
       </label>
       <div class="two-columns">
-        <label>保留重要度：<span id="importanceValue" class="muted"></span>
+        <label><span data-i18n="lbl_mem_importance">保留重要度：</span><span id="importanceValue" class="muted"></span>
           <input id="detailImportance" type="range" min="0" max="1" step="0.05">
         </label>
-        <label>当前状态
+        <label><span data-i18n="lbl_mem_status">当前状态</span>
           <select id="detailStatus">
-            <option value="active">正在使用（活跃）</option>
-            <option value="archived">已归档（日常淡出）</option>
-            <option value="retracted">撤回（不再用于生成）</option>
-            <option value="superseded" disabled>已被新记录更正</option>
+            <option value="active" data-i18n="opt_status_active">正在使用（活跃）</option>
+            <option value="archived" data-i18n="opt_status_archived">已归档（日常淡出）</option>
+            <option value="retracted" data-i18n="opt_status_retracted">撤回（不再用于生成）</option>
+            <option value="superseded" disabled data-i18n="opt_status_superseded">已被新记录更正</option>
           </select>
         </label>
       </div>
       <p id="detailMeta" class="detail-meta-box"></p>
       <div class="dialog-actions">
-        <button type="button" id="deleteMemory" class="danger-button">删除此记忆卡片</button>
-        <button type="submit" id="saveMemory" class="primary-button">保存修订</button>
+        <button type="button" id="deleteMemory" class="danger-button" data-i18n="btn_del_mem">删除此记忆卡片</button>
+        <button type="submit" id="saveMemory" class="primary-button" data-i18n="btn_save_mem">保存修订</button>
       </div>
     </form>
-    <h3 class="sources-title">关联的原始对话依据</h3>
+    <h3 class="sources-title" data-i18n="sources_heading">关联的原始对话依据</h3>
     <div id="detailSources"></div>
     <details>
-      <summary>生命周期变化日志与研究者手动证据确认</summary>
-      <p class="muted">跨会话或跨日的新事件会自动识别强化；研究者也可在此手动指定独立事件标识（同一事件复述请填相同标识）。</p>
+      <summary data-i18n="changes_summary">生命周期变化日志与研究者手动证据确认</summary>
+      <p class="muted" data-i18n="changes_hint">跨会话或跨日的新事件会自动识别强化；研究者也可在此手动指定独立事件标识（同一事件复述请填相同标识）。</p>
       <div id="evidenceTools"></div>
       <div id="detailChanges"></div>
     </details>
