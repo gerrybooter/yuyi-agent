@@ -10,6 +10,7 @@ from .models import WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, Setti
 from .store import Store, uid
 from .provider import Provider, ProviderError
 from .service import ChatService
+from .timeline import format_near_timeline, format_mid_timeline
 
 STATIC = Path(__file__).resolve().parent / "static"
 
@@ -141,8 +142,30 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/sessions/{sid}/debug")
     def debug(wid: str, sid: str):
         store.session(wid, sid)
-        last = store.one("SELECT debug_json FROM turns WHERE workspace_id=? AND session_id=? AND status='completed' ORDER BY rowid DESC LIMIT 1", (wid, sid))
-        return json.loads(last["debug_json"]) if last else None
+        last = store.one("SELECT debug_json, created_at FROM turns WHERE workspace_id=? AND session_id=? AND status='completed' ORDER BY rowid DESC LIMIT 1", (wid, sid))
+        if not last:
+            return None
+        data = json.loads(last["debug_json"])
+        tail_ids = data.get("cross_session_tail_ids") or []
+        if tail_ids and (not data.get("cross_session_tail_preview") or not data.get("near_timeline_context")):
+            placeholders = ",".join("?" for _ in tail_ids)
+            rows = store.rows(
+                f"SELECT id, role, content, created_at FROM messages WHERE workspace_id=? AND id IN ({placeholders})",
+                (wid, *tail_ids),
+            )
+            by_id = {r["id"]: r for r in rows}
+            ordered = [by_id[mid] for mid in tail_ids if mid in by_id]
+            if ordered:
+                data.setdefault(
+                    "cross_session_tail_preview",
+                    [{"role": m["role"], "content": m["content"][:120], "created_at": m["created_at"]} for m in ordered],
+                )
+                if not data.get("near_timeline_context"):
+                    data["near_timeline_context"] = format_near_timeline(ordered, now_iso=last["created_at"])
+        fps = data.get("timeline_footprints") or []
+        if fps and not data.get("mid_timeline_context"):
+            data["mid_timeline_context"] = format_mid_timeline(fps, now_iso=last["created_at"])
+        return data
 
     @app.get("/api/workspaces/{wid}/memories")
     def list_memories(wid: str):

@@ -6,7 +6,7 @@ from .memory import MemoryEngine, CONTEXT_BYTES, pack, format_memory_for_reply, 
 from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .proactive import MindBuffer
-from .timeline import TimelineEngine
+from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
 
 
 def fit_text(text, budget=CONTEXT_BYTES):
@@ -282,6 +282,8 @@ class ChatService:
                         {"role": m["role"], "content": m["content"][:120], "created_at": m["created_at"]}
                         for m in cross_session_tail
                     ],
+                    "near_timeline_context": format_near_timeline(cross_session_tail, now_iso=at) if cross_session_tail else "",
+                    "mid_timeline_context": format_mid_timeline(timeline_footprints, now_iso=at) if timeline_footprints else "",
                     "timeline_footprints": [
                         {k: fp[k] for k in ["day_key", "vibe", "summary", "message_count", "source_kind"]}
                         for fp in timeline_footprints

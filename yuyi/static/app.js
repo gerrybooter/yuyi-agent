@@ -886,7 +886,11 @@ async function loadResearch() {
     }),
   );
   state.debug = debug;
-  $('#contextText').textContent = debug?.memory_context || tr('ctx_none');
+  const ctxSections = [];
+  if (debug?.memory_context) ctxSections.push(debug.memory_context);
+  if (debug?.near_timeline_context) ctxSections.push(`${tr('ctx_block_near')}\n${debug.near_timeline_context}`);
+  if (debug?.mid_timeline_context) ctxSections.push(`${tr('ctx_block_mid')}\n${debug.mid_timeline_context}`);
+  $('#contextText').textContent = ctxSections.length ? ctxSections.join('\n\n') : tr('ctx_none');
   $('#contextMeta').textContent = debug
     ? tr('ctx_meta_fmt', {
         strategy: trMap('strategy', debug.strategy, debug.strategy),
