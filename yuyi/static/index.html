@@ -391,9 +391,13 @@
         <textarea id="detailContent" rows="3" maxlength="600"></textarea>
       </label>
       <div class="two-columns">
-        <label><span data-i18n="lbl_mem_importance">保留重要度：</span><span id="importanceValue" class="muted"></span>
-          <input id="detailImportance" type="range" min="0" max="1" step="0.05">
-        </label>
+        <div class="importance-field">
+          <div class="importance-head">
+            <label for="detailImportance"><span data-i18n="lbl_mem_importance">保留重要度：</span></label>
+            <input id="detailImportanceNumber" class="importance-number" type="number" min="0" max="1" step="0.01" inputmode="decimal" aria-label="保留重要度数值" data-i18n-aria="lbl_mem_importance">
+          </div>
+          <input id="detailImportance" type="range" min="0" max="1" step="0.01">
+        </div>
         <label><span data-i18n="lbl_mem_status">当前状态</span>
           <select id="detailStatus">
             <option value="active" data-i18n="opt_status_active">正在使用（活跃）</option>

@@ -278,6 +278,10 @@ class ChatService:
                     "calls": calls,
                     "recent_message_ids": [m["id"] for m in recent[-12:]],
                     "cross_session_tail_ids": [m["id"] for m in cross_session_tail],
+                    "cross_session_tail_preview": [
+                        {"role": m["role"], "content": m["content"][:120], "created_at": m["created_at"]}
+                        for m in cross_session_tail
+                    ],
                     "timeline_footprints": [
                         {k: fp[k] for k in ["day_key", "vibe", "summary", "message_count", "source_kind"]}
                         for fp in timeline_footprints

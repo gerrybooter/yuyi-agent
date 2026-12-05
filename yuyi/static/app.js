@@ -739,13 +739,24 @@ function renderMemories() {
   }
 }
 
+function clampImportance(raw) {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 0.5;
+  return Math.round(Math.min(1, Math.max(0, num)) * 100) / 100;
+}
+
+function setImportanceControls(value) {
+  const clamped = clampImportance(value);
+  $('#detailImportance').value = clamped.toFixed(2);
+  $('#detailImportanceNumber').value = clamped.toFixed(2);
+}
+
 async function openMemory(id) {
   state.detail = await api(path(`/memories/${id}`));
   const { memory, sources, changes } = state.detail;
   $('#detailKind').textContent = trMap('kind', memory.kind, memory.kind);
   $('#detailContent').value = memory.content;
-  $('#detailImportance').value = memory.importance;
-  $('#importanceValue').textContent = memory.importance.toFixed(2);
+  setImportanceControls(memory.importance);
   $('#detailStatus').value = memory.status;
   $('#saveMemory').disabled = memory.status === 'superseded';
 
@@ -895,6 +906,10 @@ async function loadResearch() {
       .map((s) => `${s.gate}: ${s.content} (${s.detail})`)
       .join('; ');
     const tl = debug.timeline_summary;
+    const nearPreview = (debug.cross_session_tail_preview || [])
+      .slice(-4)
+      .map((m) => `[${m.role === 'assistant' ? tr('brand_name') : tr('source_role_user')}] ${m.content}`)
+      .join(' ｜ ');
     const fpList = debug.timeline_footprints || [];
     const fpNotes = fpList
       .slice(-4)
@@ -920,6 +935,7 @@ async function loadResearch() {
         : debug.cross_session_tail_ids?.length
           ? tr('th_tail', { n: debug.cross_session_tail_ids.length })
           : '',
+      nearPreview ? tr('th_near_preview', { notes: nearPreview }) : '',
       fpNotes ? tr('th_footprints', { notes: fpNotes }) : '',
       debug.agent_stance_ids?.length ? tr('th_stances', { n: debug.agent_stance_ids.length }) : '',
       sc
@@ -1105,11 +1121,13 @@ handle('#workspaceForm', 'submit', async (e) => {
 });
 handle('#memoryEditForm', 'submit', async (e) => {
   e.preventDefault();
+  const importanceVal = clampImportance($('#detailImportanceNumber').value || $('#detailImportance').value);
+  setImportanceControls(importanceVal);
   await api(path(`/memories/${state.detail.memory.id}`), {
     method: 'PATCH',
     body: JSON.stringify({
       content: $('#detailContent').value.trim(),
-      importance: Number($('#detailImportance').value),
+      importance: importanceVal,
       status: $('#detailStatus').value,
     }),
   });
@@ -1118,7 +1136,18 @@ handle('#memoryEditForm', 'submit', async (e) => {
   toast(tr('mem_saved'));
 });
 handle('#detailImportance', 'input', () => {
-  $('#importanceValue').textContent = Number($('#detailImportance').value).toFixed(2);
+  $('#detailImportanceNumber').value = clampImportance($('#detailImportance').value).toFixed(2);
+});
+handle('#detailImportanceNumber', 'input', () => {
+  const raw = $('#detailImportanceNumber').value.trim();
+  if (raw === '' || raw === '.') return;
+  const num = Number(raw);
+  if (Number.isFinite(num)) {
+    $('#detailImportance').value = Math.min(1, Math.max(0, num)).toFixed(2);
+  }
+});
+handle('#detailImportanceNumber', 'blur', () => {
+  setImportanceControls($('#detailImportanceNumber').value);
 });
 handle('#deleteMemory', 'click', async () => {
   if (!confirm(tr('mem_del_confirm'))) return;

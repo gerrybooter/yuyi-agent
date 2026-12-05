@@ -1758,10 +1758,42 @@ dialog .checkbox-label input {
   gap: 16px;
 }
 
+.importance-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.importance-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.importance-head label {
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: var(--ink-secondary);
+}
+
+.importance-number {
+  width: 82px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-surface);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
 .two-columns input[type="range"] {
   accent-color: var(--accent);
   padding: 0;
   border: none;
+  width: 100%;
 }
 
 .detail-meta-box {
