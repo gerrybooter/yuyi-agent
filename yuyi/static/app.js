@@ -898,6 +898,22 @@ async function loadResearch() {
         budget: debug.budget_bytes,
       })
     : tr('ctx_no_turn');
+  const suppressionEl = $('#contextSuppressionSummary');
+  if (suppressionEl) {
+    const sc = debug?.retrieval_report?.suppressed_counts;
+    if (sc) {
+      suppressionEl.textContent = tr('th_suppressed', {
+        low: sc.low_relevance || 0,
+        fade: sc.episode_fade || 0,
+        cool: sc.session_cooldown || 0,
+        trim: sc.budget_trimmed || 0,
+      });
+      suppressionEl.hidden = false;
+    } else {
+      suppressionEl.textContent = '';
+      suppressionEl.hidden = true;
+    }
+  }
   if (debug) {
     const pMode = trMap('persona', debug.persona_mode, tr('turn_note_fixed'));
     const hits = debug.ai_ism_hits?.length

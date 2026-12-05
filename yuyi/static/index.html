@@ -225,7 +225,7 @@
         <div class="page-intro">
           <div>
             <h2 data-i18n="research_heading">记忆生命周期研究台</h2>
-            <p data-i18n="research_desc">透明展示本轮实际注入的双栏上下文、字节预算占用、模拟时间衰减及生命周期状态变更记录。</p>
+            <p data-i18n="research_desc">聚焦本轮注入模型的跨会话上下文、门控拦截摘要与模拟时间推进。</p>
           </div>
         </div>
 
@@ -237,12 +237,8 @@
               <h3 data-i18n="panel_context_title">本轮提供给模型的记忆上下文</h3>
               <span id="contextMeta" class="muted"></span>
             </div>
-            <pre id="contextText" class="context-box" data-i18n="panel_context_empty">先发送一条消息，即可在此查看双栏注入结果。</pre>
-            <details>
-              <summary data-i18n="panel_debug_summary">展开查看管线状态、跨窗衔接与完整调试 JSON</summary>
-              <pre id="thoughtText" class="context-box" data-i18n="panel_thought_empty">暂无内省思考记录。</pre>
-              <pre id="debugText"></pre>
-            </details>
+            <pre id="contextText" class="context-box" data-i18n="panel_context_empty">先发送一条消息，即可在此查看本轮注入模型的跨会话上下文。</pre>
+            <p id="contextSuppressionSummary" class="context-suppression" hidden></p>
           </article>
 
           <article class="panel">
@@ -262,30 +258,51 @@
               </select>
               <button type="button" id="maintenanceButton" class="primary-button" data-i18n="btn_maintain">执行维护</button>
             </div>
-            <details open>
-              <summary data-i18n="strategy_summary">当前候选生命周期策略（v0.3）</summary>
+            <details class="strategy-details">
+              <summary data-i18n="strategy_summary">查看当前生命周期策略说明</summary>
               <div class="strategy-note">
-                <div data-i18n="strategy_note_1">1. 重要性决定初始保持值与半衰期；日常单次经历采用概率准入淡出，软性沟通反馈先建 5 天试探习惯，跨事件二次印证升级长期默契。</div>
-                <div data-i18n="strategy_note_2">2. 同主题累积 ≥3 次独立经历触发印象巩固；余忆自身观点与改口轨迹记为 agent_stance（活跃硬上限 12 条）。</div>
-                <div data-i18n="strategy_note_3">3. 注入 Recall Ledger 同会话防复读冷却、拒绝防回流账本与基于真实交互史的陌生到熟络背景；上下文仍共享 6000 UTF-8 字节上限。</div>
+                <div data-i18n="strategy_note_1">1. 重要性决定初始保持值与半衰期；低于 0.18 自动软归档（保留原文），0.18–0.45 过渡带按哈希种子平滑概率淡出。</div>
+                <div data-i18n="strategy_note_2">2. 系统检索永不自强化；仅跨不同会话或间隔 ≥12 小时的独立提及才强化，同主题累积 ≥3 次独立经历巩固为长期印象。</div>
+                <div data-i18n="strategy_note_3">3. 隐式习惯与显式经历双栏注入，配合会话防复读冷却（Recall Ledger）与删除防回流账本；长期记忆共享 6000 UTF-8 字节预算。</div>
               </div>
             </details>
           </article>
         </div>
 
-        <article class="panel mind-buffer-panel">
-          <div class="panel-head">
-            <h3 data-i18n="panel_buffer_title">思维缓冲区与主动门控（Mind Buffer / NO_REPLY）</h3>
-            <button type="button" id="proactiveCheckButton" class="subtle-button" data-i18n="btn_proactive_check">立即评估主动门控</button>
-          </div>
-          <p id="proactiveStatus" class="panel-desc" data-i18n="proactive_default_desc">仅在未闭环事项进入成熟时间窗且通过防打扰冷却检查时才主动开口；否则保持 NO_REPLY 沉默。</p>
-          <div id="mindBufferList" class="mind-buffer-list"></div>
-        </article>
+        <details id="advancedResearchDrawer" class="panel advanced-drawer">
+          <summary class="advanced-drawer-summary" data-i18n="advanced_drawer_summary">展开高级诊断与可选扩展模块（管线摘要、完整调试 JSON、操作流水与主动门控）</summary>
+          <div class="advanced-drawer-body">
+            <section class="advanced-section">
+              <div class="panel-head">
+                <h3 data-i18n="panel_pipeline_title">本轮管线摘要与底层调试</h3>
+              </div>
+              <pre id="thoughtText" class="context-box" data-i18n="panel_thought_empty">暂无诊断记录。</pre>
+              <details class="raw-json-details">
+                <summary data-i18n="raw_json_summary">展开完整调试 JSON</summary>
+                <pre id="debugText"></pre>
+              </details>
+            </section>
 
-        <article class="panel change-panel">
-          <h3 data-i18n="panel_changes_title">最近的生命周期操作记录</h3>
-          <div id="changeList" class="change-list"></div>
-        </article>
+            <section class="advanced-section">
+              <div class="panel-head">
+                <h3 data-i18n="panel_changes_title">最近的生命周期操作记录</h3>
+              </div>
+              <div id="changeList" class="change-list"></div>
+            </section>
+
+            <section class="advanced-section">
+              <div class="panel-head">
+                <div class="advanced-title-wrap">
+                  <h3 data-i18n="panel_buffer_title">思维缓冲区与主动门控（Mind Buffer / NO_REPLY）</h3>
+                  <span class="extension-badge" data-i18n="ext_badge_optional">可选扩展 · 可在设置中关闭</span>
+                </div>
+                <button type="button" id="proactiveCheckButton" class="subtle-button" data-i18n="btn_proactive_check">立即评估主动门控</button>
+              </div>
+              <p id="proactiveStatus" class="panel-desc" data-i18n="proactive_default_desc">仅在未闭环事项进入成熟时间窗且通过防打扰冷却检查时才主动开口；否则保持 NO_REPLY 沉默。</p>
+              <div id="mindBufferList" class="mind-buffer-list"></div>
+            </section>
+          </div>
+        </details>
       </div>
     </section>
   </main>

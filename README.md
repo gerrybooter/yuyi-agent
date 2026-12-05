@@ -8,19 +8,27 @@ Without fine-tuning base model weights or introducing artificial affection score
 
 ---
 
-## Key Mechanisms
+## Core Architecture
 
-- **Provenance-Grounded Storage (SQLite3):** Immutable raw messages (`messages`) are strictly separated from structured memory items (`memories`: `episode`, `fact`, `habit`, `impression`, `agent_stance`). Candidate extractions pass Pydantic schema validation and verbatim user-quote verification (`memory_sources`), preventing assistant replies from corrupting user facts.
-- **Selective Memory Lifecycle:**
-  - **Importance-Differentiated Decay & Soft Archiving:** Retention strength decays exponentially over elapsed time with importance-scaled half-lives. Memories below the archive threshold (`0.18`) leave routine retrieval without deleting raw history, and can still be recovered upon explicit user queries (*"Do you still remember...?"*).
-  - **Smooth Probabilistic Fading:** Single episodes in the transition band (`0.18–0.45`) enter routine retrieval with a smooth, hash-seeded reproducible probability rather than an abrupt binary cutoff.
-  - **Independent-Event Reinforcement & Consolidation:** System retrieval increments counters only and *never* self-reinforces. Strength grows only upon independent cross-session (or ≥12h separated) user evidence; repeated independent episodes on a concrete topic consolidate into a multi-source `impression` bound to original citations.
-- **Conversational Restraint & User Control:**
-  - **Three-Tier Temporal Timeline:** Combines recent cross-session verbatim exchanges (0–24h), cached daily footprints (1–14d), and long-term memory under a unified context budget.
-  - **Dual-Channel Prompting:** Separates *implicit communication habits/cues* (silently guiding tone without reciting preferences) from *explicit episodes/facts* (referenced gently only when relevant).
-  - **Session Cooldowns & Deletion Blocklists:** A session recall ledger (`recall_ledger`) avoids repeating the same memory across consecutive turns; user-deleted or retracted items enter a rejection blocklist (`memory_rejections`) to prevent resurfacing.
-  - **Mind Buffer & `NO_REPLY` Gate:** Tracks open loops separately and treats silence (`NO_REPLY`) as a first-class decision.
-- **Dual-Mode Interface:** One-click switch between a clean **User Chat View** (hiding internal scores for blind evaluation) and an isolated **Developer Workbench** (simulated clock progression, per-turn prompt/injection diagnostics, and strategy comparison spaces).
+Yuyi organizes external memory around three controllable pillars designed for reproducible multi-session evaluation:
+
+1. **Selective Memory Lifecycle**
+   - **Separated Raw Logs & Structured Memory (SQLite3):** Immutable raw utterances (`messages`) are stored strictly apart from structured memory items (`memories`: `episode`, `fact`, `habit`, `impression`).
+   - **Importance-Differentiated Decay & Soft Archiving:** Retention strength decays exponentially over elapsed time with importance-scaled half-lives. Items falling below the archive threshold (`0.18`) exit routine retrieval without deleting raw history, and remain recoverable upon explicit user queries (*"Do you still remember...?"*).
+   - **Smooth Probabilistic Fading:** Single episodes in the transition band (`0.18–0.45`) enter routine retrieval with a smooth, hash-seeded reproducible probability rather than an abrupt binary cutoff.
+   - **Independent-Event Reinforcement & Consolidation:** System retrieval increments counters only and *never* self-reinforces. Strength grows only upon independent cross-session (or ≥12h separated) user mentions; repeated independent episodes on a concrete topic consolidate into a multi-source `impression` bound to original quotes.
+
+2. **Conversational Restraint & User Control**
+   - **Recent Temporal Context:** Combines recent cross-session exchanges (0–24h) with long-term memory under a unified context budget (`6,000` UTF-8 bytes for long-term memory).
+   - **Dual-Channel Prompting:** Separates *implicit communication cues/habits* (silently guiding tone without reciting stored preferences) from *explicit past episodes/facts* (referenced gently only when contextually natural).
+   - **Session Cooldowns & Deletion Blocklists:** A session recall ledger (`recall_ledger`) suppresses repeating the same memory across consecutive turns, while user-deleted or retracted items enter a rejection blocklist (`memory_rejections`) so they do not resurface.
+
+3. **Provenance & Evaluation Workbench**
+   - **Schema & Verbatim Quote Verification:** Every candidate extraction passes strict Pydantic schema validation and verbatim user-quote verification (`memory_sources`), preventing hallucinated entries or assistant replies from corrupting user facts.
+   - **Dual-Mode Interface:** One-click switch between a clean **User Chat View** (hiding internal scores and parameters for blind human evaluation) and an isolated **Developer Workbench** (simulated clock progression, per-turn prompt/suppression auditing, and isolated strategy spaces).
+
+### Optional Prototype Extensions
+For exploratory everyday-chat prototyping, the codebase also includes optional modules—such as an open-loop proactive gate (`yuyi/proactive.py`, Mind Buffer / `NO_REPLY`), 1–14 day cached daily footprints (`yuyi/timeline.py`), and lightweight assistant stance notes (`agent_stance`). In controlled ablation studies, these extensions can be disabled via settings/baseline modes so core memory-lifecycle variables remain cleanly isolated.
 
 ---
 
@@ -81,11 +89,11 @@ Each workspace isolates its own messages, memories, simulated clock, and logs un
 
 | Path | Responsibility |
 | --- | --- |
-| `yuyi/models.py` | Strict Pydantic schemas for candidate memories, open loops, consolidations, and API payloads |
-| `yuyi/store.py` | SQLite3 persistence layer (12 tables: messages, memories, sources, changes, cooldowns, rejections, timeline, mind buffer) |
-| `yuyi/memory.py` | Verbatim provenance check, decay/fading math, reinforcement, consolidation, hybrid retrieval, cooldown & blocklist gates |
-| `yuyi/timeline.py` | Multi-resolution chronological timeline (0–24h verbatim + 1–14d daily footprints) |
-| `yuyi/proactive.py` | Mind Buffer open-loop lifecycle and `SPEAK` / `NO_REPLY` restraint gate |
+| `yuyi/models.py` | Strict Pydantic schemas for candidate memories, consolidations, and API payloads |
+| `yuyi/store.py` | SQLite3 persistence layer separating raw messages, memories, verbatim sources, cooldowns, blocklists, and audit logs |
+| `yuyi/memory.py` | Verbatim provenance check, decay/fading math, independent reinforcement, consolidation, hybrid retrieval, cooldown & blocklist gates |
+| `yuyi/timeline.py` | Recent cross-session temporal context (0–24h verbatim) and optional cached daily footprints (1–14d) |
+| `yuyi/proactive.py` | *(Optional extension)* Mind Buffer open-loop tracker and `SPEAK` / `NO_REPLY` restraint gate |
 | `yuyi/provider.py` | OpenAI-compatible LLM & Embedding clients, structured extraction/consolidation prompts, and offline rule demo |
 | `yuyi/service.py` | Turn orchestration, dual-channel context packing, audit logging, and safe per-session deletion |
 | `yuyi/app.py` & `yuyi/static/` | FastAPI HTTP API and zero-build vanilla HTML/CSS/JS frontend |
