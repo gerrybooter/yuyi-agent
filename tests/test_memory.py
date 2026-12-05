@@ -479,5 +479,23 @@ def test_delete_session_cleans_foreign_keys_orphans_and_auto_creates_fallback(cl
     assert client.get(f"/api/workspaces/{wid}/sessions/{deleted_last['next_session']['id']}/messages").json() == []
 
 
+def test_multilingual_recall_cues_and_language_mirroring_prompts():
+    from yuyi.memory import is_explicit_recall_query, topic_tags
+    from yuyi.persona import build_v2_messages
+    from yuyi.provider import PERSONA, EXTRACT_PROMPT
+
+    assert is_explicit_recall_query("Do you still remember what I had for lunch?") is True
+    assert is_explicit_recall_query("前に話したお店のこと覚えてる？") is True
+    assert is_explicit_recall_query("Hello, nice weather today.") is False
+    assert "饮食" in topic_tags("I had poached chicken for lunch today.")
+    assert "学习" in topic_tags("研究室の合格通知をもらえたよ")
+
+    v2_msgs = build_v2_messages("Do you like oranges?", [], "", None)
+    assert "same language as the user's latest message" in v2_msgs[0]["content"]
+    assert "same language as the user's latest message" in PERSONA
+    assert "same language as the user's utterance" in EXTRACT_PROMPT
+
+
+
 
 
