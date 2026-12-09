@@ -691,12 +691,42 @@ async function send() {
 }
 
 async function loadMemories() {
-  state.memories = await api(path('/memories'));
+  const fetches = [api(path('/memories'))];
+  if (state.workspace?.strategy === 'summary') fetches.push(api('/api/workspaces'));
+  const [memories, workspaces] = await Promise.all(fetches);
+  state.memories = memories;
+  if (workspaces) {
+    state.workspaces = workspaces;
+    state.workspace = workspaces.find((w) => w.id === state.workspace?.id) || state.workspace;
+  }
   $('#memoryCount').textContent = state.memories.filter((item) => item.status === 'active').length;
   renderMemories();
 }
 
+function utf8Bytes(text) {
+  return new TextEncoder().encode(text || '').length;
+}
+
 function renderMemories() {
+  const isSummary = state.workspace?.strategy === 'summary';
+  const summaryPanel = $('#summarySnapshotPanel');
+  const summaryCaption = $('#summaryCardsCaption');
+  if (summaryPanel) {
+    summaryPanel.hidden = !isSummary;
+    if (isSummary) {
+      const summaryText = (state.workspace?.summary || '').trim();
+      $('#summarySnapshotText').textContent = summaryText || tr('summary_empty');
+      $('#summaryStatusBadge').textContent = state.workspace?.summary_dirty
+        ? tr('summary_badge_dirty')
+        : tr('summary_badge_synced');
+      $('#summaryByteMeta').textContent = tr('summary_bytes_fmt', {
+        used: utf8Bytes(summaryText),
+        budget: 6000,
+      });
+    }
+  }
+  if (summaryCaption) summaryCaption.hidden = !isSummary;
+
   const search = $('#memorySearch').value.trim().toLowerCase();
   const filter = $('#memoryFilter').value;
   const records = state.memories.filter(
@@ -720,20 +750,29 @@ function renderMemories() {
     const top = el('div', '', 'card-top');
     top.append(el('span', trMap('kind', memory.kind, memory.kind), badgeClass), el('span', date(memory.created_at)));
 
-    const pct = Math.round(Math.max(0, Math.min(1, memory.strength || 0)) * 100);
-    const strengthRow = el('div', '', 'strength-row');
-    const track = el('div', '', 'strength-track');
-    const fill = el('div', '', `strength-fill${memory.status !== 'active' ? ' archived' : ''}`);
-    fill.style.width = `${pct}%`;
-    track.append(fill);
-    strengthRow.append(track, el('span', tr('card_strength', { pct, days: memory.half_life_days.toFixed(0) }), 'strength-val'));
+    let middleRow;
+    if (isSummary) {
+      middleRow = el(
+        'div',
+        memory.status === 'active' ? tr('card_summary_included') : tr('card_summary_excluded'),
+        'summary-card-note',
+      );
+    } else {
+      const pct = Math.round(Math.max(0, Math.min(1, memory.strength || 0)) * 100);
+      middleRow = el('div', '', 'strength-row');
+      const track = el('div', '', 'strength-track');
+      const fill = el('div', '', `strength-fill${memory.status !== 'active' ? ' archived' : ''}`);
+      fill.style.width = `${pct}%`;
+      track.append(fill);
+      middleRow.append(track, el('span', tr('card_strength', { pct, days: memory.half_life_days.toFixed(0) }), 'strength-val'));
+    }
 
     const habitLabel = memory.habit_mode ? trMap('habitMode', memory.habit_mode, '') : '';
     const tagText = habitLabel || memory.emotion || memory.scope || trMap('status', memory.status, memory.status);
     const footer = el('div', '', 'card-bottom');
     footer.append(el('span', tagText), el('span', tr('card_edit_link')));
 
-    card.append(top, el('p', memory.content), strengthRow, footer);
+    card.append(top, el('p', memory.content), middleRow, footer);
     card.addEventListener('click', () => openMemory(memory.id).catch((error) => toast(error.message, true)));
     grid.append(card);
   }
@@ -766,6 +805,7 @@ async function openMemory(id) {
     if (hm) extras.push(tr('meta_mode', { mode: hm }));
   }
   if (memory.interaction_note) extras.push(tr('meta_note', { note: memory.interaction_note }));
+  if (state.workspace?.strategy === 'summary') extras.unshift(tr('meta_summary_mode'));
   $('#detailMeta').textContent = tr('meta_full', {
     strength: memory.strength.toFixed(3),
     days: memory.half_life_days.toFixed(1),

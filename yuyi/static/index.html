@@ -197,6 +197,20 @@
           </a>
         </div>
 
+        <article id="summarySnapshotPanel" class="panel summary-snapshot-panel" hidden>
+          <div class="panel-head">
+            <div class="advanced-title-wrap">
+              <h3 data-i18n="summary_panel_title">当前滚动摘要快照（本组实际注入模型）</h3>
+              <span id="summaryStatusBadge" class="extension-badge"></span>
+            </div>
+            <span id="summaryByteMeta" class="muted"></span>
+          </div>
+          <p class="panel-desc" data-i18n="summary_panel_desc">摘要对照组不按时间衰减或自动归档，而是将下方存底的活跃条目浓缩为这一整篇滚动摘要，每轮对话全量注入模型。</p>
+          <pre id="summarySnapshotText" class="context-box"></pre>
+        </article>
+
+        <div id="summaryCardsCaption" class="summary-cards-caption" hidden data-i18n="summary_cards_caption">底层候选抽取存底（供与生命周期组公平对比；本组不参与时间衰减与归档）</div>
+
         <div class="toolbar">
           <div class="search-wrap">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4" stroke="currentColor" stroke-width="1.5"/><path d="M10.6 10.6L13.4 13.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
