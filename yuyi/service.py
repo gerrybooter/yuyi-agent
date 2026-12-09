@@ -51,7 +51,7 @@ class ChatService:
         self.timeline = TimelineEngine(store)
         self.locks = defaultdict(threading.RLock)
 
-    def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True):
+    def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True, skip_extract=False):
         with self.locks[workspace_id]:
             workspace = self.store.workspace(workspace_id)
             self.store.session(workspace_id, session_id)
@@ -64,7 +64,7 @@ class ChatService:
                     raise ValueError("同一个请求标识不能用于不同消息。")
                 if existing["status"] == "completed":
                     message = self.store.one("SELECT * FROM messages WHERE id=?", (existing["assistant_message_id"],))
-                    return {"message": message, "debug": json.loads(existing["debug_json"]), "cached": True}
+                    return {"message": message, "debug": json.loads(existing["debug_json"]), "turn_id": existing["id"], "cached": True}
                 message_id, turn_id = existing["user_message_id"], existing["id"]
             else:
                 message_id, turn_id = uid(), uid()
@@ -83,7 +83,7 @@ class ChatService:
             warnings, changed, consolidated_ids = [], [], []
             opened_loops, ext_resolved, auto_resolved = [], [], []
             try:
-                if workspace["strategy"] != "none":
+                if workspace["strategy"] != "none" and not skip_extract:
                     auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, payload.content, at)
                     pending_loops = [
                         {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
@@ -305,11 +305,64 @@ class ChatService:
                 with self.store.connect() as db:
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
                 message = self.store.one("SELECT * FROM messages WHERE id=?", (response_id,))
-                return {"message": message, "debug": debug, "cached": False}
+                return {"message": message, "debug": debug, "turn_id": turn_id, "cached": False}
             except ProviderError:
                 with self.store.connect() as db:
                     db.execute("UPDATE turns SET status='failed' WHERE id=?", (turn_id,))
                 raise
+
+    def retry_turn(self, workspace_id: str, session_id: str, turn_id: str, config_override=None):
+        """重新生成当前会话最后一轮回复（同时支持失败轮次重试与已完成轮次重新生成），不重复写入用户消息。"""
+        from .models import ChatInput
+
+        with self.locks[workspace_id]:
+            self.store.workspace(workspace_id)
+            self.store.session(workspace_id, session_id)
+            latest = self.store.one(
+                "SELECT * FROM turns WHERE workspace_id=? AND session_id=? ORDER BY rowid DESC LIMIT 1",
+                (workspace_id, session_id),
+            )
+            if not latest or latest["id"] != turn_id:
+                raise ValueError("仅支持重试当前对话的最后一轮消息。")
+            user_msg = self.store.one("SELECT * FROM messages WHERE id=?", (latest["user_message_id"],))
+            if not user_msg:
+                raise LookupError("原始用户消息不存在。")
+            was_completed = latest["status"] == "completed"
+            old_assistant_id = latest.get("assistant_message_id")
+            new_req_id = uid()
+            with self.store.connect() as db:
+                db.execute(
+                    "UPDATE turns SET request_id=?, assistant_message_id=NULL, status='pending', debug_json='{}' WHERE id=?",
+                    (new_req_id, turn_id),
+                )
+                if old_assistant_id:
+                    old_asst = db.execute("SELECT created_at FROM messages WHERE id=?", (old_assistant_id,)).fetchone()
+                    affected = [
+                        row["memory_id"]
+                        for row in db.execute(
+                            "SELECT DISTINCT memory_id FROM memory_sources WHERE message_id=?",
+                            (old_assistant_id,),
+                        ).fetchall()
+                    ]
+                    db.execute("DELETE FROM memory_sources WHERE message_id=?", (old_assistant_id,))
+                    for mid in affected:
+                        rem = db.execute("SELECT COUNT(*) AS count FROM memory_sources WHERE memory_id=?", (mid,)).fetchone()["count"]
+                        if rem == 0:
+                            db.execute("DELETE FROM memories WHERE workspace_id=? AND id=?", (workspace_id, mid))
+                    if old_asst:
+                        db.execute(
+                            "DELETE FROM recall_ledger WHERE workspace_id=? AND session_id=? AND delivered_at=?",
+                            (workspace_id, session_id, old_asst["created_at"]),
+                        )
+                    db.execute("DELETE FROM messages WHERE workspace_id=? AND id=?", (workspace_id, old_assistant_id))
+                db.execute("UPDATE messages SET request_id=? WHERE id=?", (new_req_id, user_msg["id"]))
+            return self.chat(
+                workspace_id,
+                session_id,
+                ChatInput(content=user_msg["content"], request_id=new_req_id),
+                config_override=config_override,
+                skip_extract=was_completed,
+            )
 
     def check_proactive(
         self,

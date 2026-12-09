@@ -1,10 +1,12 @@
 const $ = (selector) => document.querySelector(selector);
 const I18N = window.YUYI_I18N;
 const LANG_STORAGE_KEY = 'yuyi_lang';
+const THEME_STORAGE_KEY = 'yuyi_theme';
 const DEFAULT_SESSION_TITLES = new Set(['新的聊天', 'New Chat', '新しいチャット']);
 
 const state = {
   lang: 'zh',
+  theme: 'light',
   mode: 'user',
   view: 'chat',
   workspace: null,
@@ -14,14 +16,65 @@ const state = {
   memories: [],
   settings: {},
   debug: null,
+  inspectedTurnId: null,
   lastProactive: null,
   busy: false,
   detail: null,
   retry: null,
+  inFlight: new Map(),
 };
 
 let toastTimer;
 let pendingOperations = 0;
+let sessionLoadSeq = 0;
+
+function setTheme(nextTheme, persist = true) {
+  state.theme = nextTheme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = state.theme;
+  if (persist) {
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, state.theme);
+    } catch {
+      // ignore storage errors
+    }
+  }
+  const btn = $('#themeToggleButton');
+  if (btn) {
+    const label = state.theme === 'dark' ? tr('theme_to_light') : tr('theme_to_dark');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.setAttribute('aria-pressed', String(state.theme === 'dark'));
+  }
+}
+
+async function copyText(text, button = null) {
+  const raw = text || '';
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(raw);
+    } else {
+      throw new Error('clipboard unavailable');
+    }
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = raw;
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.append(ta);
+    ta.select();
+    document.execCommand('copy');
+    ta.remove();
+  }
+  if (button) {
+    button.textContent = tr('msg_copied');
+    button.classList.add('copied');
+    clearTimeout(button._copyTimer);
+    button._copyTimer = setTimeout(() => {
+      button.textContent = tr('msg_copy');
+      button.classList.remove('copied');
+    }, 1500);
+  }
+}
 
 function tr(key, params = null) {
   return I18N.t(state.lang, key, params);
@@ -72,6 +125,7 @@ function setLang(nextLang, syncUrl = true) {
     // ignore storage errors in private contexts
   }
   applyStaticI18n();
+  setTheme(state.theme, false);
   if (syncUrl) {
     const location = new URL(window.location.href);
     if (state.lang === 'zh') {
@@ -100,6 +154,12 @@ function setLang(nextLang, syncUrl = true) {
     for (const node of document.querySelectorAll('.memory-trace-chip')) {
       const count = node.dataset.memCount;
       if (count) node.textContent = tr('trace_chip', { n: count });
+    }
+    for (const node of document.querySelectorAll('.msg-action-btn[data-action="copy"]')) {
+      if (!node.classList.contains('copied')) node.textContent = tr('msg_copy');
+    }
+    for (const node of document.querySelectorAll('.msg-action-btn[data-action="retry"]')) {
+      node.textContent = node.classList.contains('retry-failed') ? tr('msg_retry_failed') : tr('msg_retry');
     }
     if (state.view === 'research') {
       loadResearch().catch((error) => toast(error.message, true));
@@ -164,14 +224,23 @@ function clearComposerInput() {
   input.style.height = '30px';
 }
 
+function syncComposerState() {
+  const activeGenerating = Boolean(state.session && state.inFlight.has(state.session.id));
+  const inputDisabled = state.busy || activeGenerating;
+  const input = $('#messageInput');
+  const sendBtn = $('#sendButton');
+  if (input) input.disabled = inputDisabled;
+  if (sendBtn) sendBtn.disabled = inputDisabled;
+}
+
 function lock(busy) {
   pendingOperations = Math.max(0, pendingOperations + (busy ? 1 : -1));
   state.busy = pendingOperations > 0;
-  for (const selector of ['#sendButton', '#newSession', '#userNewSession', '#workspaceTrigger', '#addWorkspace', '#demoButton']) {
+  for (const selector of ['#newSession', '#userNewSession', '#workspaceTrigger', '#addWorkspace', '#demoButton']) {
     const node = $(selector);
     if (node) node.disabled = state.busy;
   }
-  $('#messageInput').disabled = state.busy;
+  syncComposerState();
 }
 
 /* 安全的轻量 Markdown 渲染（纯 DOM 构建，零 innerHTML，严格兼容 CSP） */
@@ -288,7 +357,11 @@ function updateHeaderTitle(view) {
   }
 }
 
-function showView(view) {
+function showView(view, options = {}) {
+  const { keepInspectedTurn = false } = options;
+  if (view === 'research' && !keepInspectedTurn) {
+    state.inspectedTurnId = null;
+  }
   state.view = view;
   closeWorkspacePopover();
   for (const item of ['chat', 'memories', 'research']) {
@@ -440,13 +513,14 @@ function renderSessions() {
   list.replaceChildren();
   for (const session of state.sessions) {
     const isActive = state.session && session.id === state.session.id;
+    const isGenerating = state.inFlight.has(session.id);
     const displayTitle = formatSessionTitle(session.title);
-    const row = el('div', '', `session-row${isActive ? ' active' : ''}`);
+    const row = el('div', '', `session-row${isActive ? ' active' : ''}${isGenerating ? ' generating' : ''}`);
     row.dataset.sessionId = session.id;
 
     const button = el('button', '', `session-item${isActive ? ' active' : ''}`);
     button.type = 'button';
-    button.title = displayTitle;
+    button.title = isGenerating ? `${displayTitle} · ${tr('session_generating_tip')}` : displayTitle;
     button.append(el('span', '', 'session-dot'), el('span', displayTitle, 'session-title'));
     button.addEventListener('click', () => {
       if (!state.busy) selectSession(session.id).catch((error) => toast(error.message, true));
@@ -458,7 +532,9 @@ function renderSessions() {
     delBtn.setAttribute('aria-label', tr('del_sess_title', { title: displayTitle }));
     delBtn.addEventListener('click', (event) => {
       event.stopPropagation();
-      if (!state.busy) deleteSession(session).catch((error) => toast(error.message, true));
+      if (!state.busy && !state.inFlight.has(session.id)) {
+        deleteSession(session).catch((error) => toast(error.message, true));
+      }
     });
 
     row.append(button, delBtn);
@@ -492,10 +568,61 @@ async function deleteSession(session) {
   toast(tr('del_sess_done', { title: displayTitle, extra }));
 }
 
+function pendingStatusText(isRetry = false) {
+  if (isRetry) return tr('msg_retrying');
+  return state.mode === 'user'
+    ? tr('pending_user')
+    : state.settings.provider === 'demo'
+      ? tr('pending_demo')
+      : tr('pending_api');
+}
+
+function buildMessageActions(message, options = {}) {
+  const actions = el('div', '', `message-actions${message.turn_status === 'failed' ? ' has-failed' : ''}`);
+
+  const copyBtn = el('button', tr('msg_copy'), 'msg-action-btn');
+  copyBtn.type = 'button';
+  copyBtn.dataset.action = 'copy';
+  copyBtn.addEventListener('click', () => copyText(message.content, copyBtn));
+  actions.append(copyBtn);
+
+  const turnId = options.turnId ?? message.turn_id ?? null;
+  const isFailedUser = message.role === 'user' && message.turn_status === 'failed';
+  const canRetryAssistant = message.role === 'assistant' && Boolean(options.canRetry ?? message.can_retry) && Boolean(turnId);
+
+  if (isFailedUser) {
+    const retryBtn = el('button', tr('msg_retry_failed'), 'msg-action-btn retry-failed');
+    retryBtn.type = 'button';
+    retryBtn.dataset.action = 'retry';
+    retryBtn.addEventListener('click', () => {
+      retryTurn({
+        turnId,
+        content: message.content,
+        requestId: message.failed_turn_request_id || message.request_id,
+        isFailedUser: true,
+      }).catch((error) => toast(error.message, true));
+    });
+    actions.append(retryBtn);
+  } else if (canRetryAssistant) {
+    const retryBtn = el('button', tr('msg_retry'), 'msg-action-btn');
+    retryBtn.type = 'button';
+    retryBtn.dataset.action = 'retry';
+    retryBtn.addEventListener('click', () => {
+      retryTurn({ turnId, isFailedUser: false }).catch((error) => toast(error.message, true));
+    });
+    actions.append(retryBtn);
+  }
+
+  return actions;
+}
+
 function messageNode(message, options = {}) {
-  const { pending = false, usedMemoriesCount = 0 } = options;
+  const pending = Boolean(options.pending);
+  const usedMemoriesCount = options.usedMemoriesCount ?? message.used_memories_count ?? 0;
+  const turnId = options.turnId ?? message.turn_id ?? null;
   const node = el('article', '', `message ${message.role}${pending ? ' pending' : ''}`);
   if (message.id) node.dataset.messageId = message.id;
+  if (turnId) node.dataset.turnId = turnId;
   if (message.role === 'assistant') {
     node.append(el('div', tr('brand_mark'), 'avatar'));
   }
@@ -510,7 +637,11 @@ function messageNode(message, options = {}) {
     dots.append(el('i'), el('i'), el('i'));
     row.append(dots, el('span', message.content));
     contentBox.append(row);
-  } else if (message.role === 'assistant') {
+    body.append(contentBox);
+    node.append(body);
+    return node;
+  }
+  if (message.role === 'assistant') {
     renderAssistantContent(contentBox, message.content);
     body.append(contentBox);
     if ((message.request_id || '').startsWith('proactive:')) {
@@ -520,17 +651,39 @@ function messageNode(message, options = {}) {
       const chip = el('button', tr('trace_chip', { n: usedMemoriesCount }), 'memory-trace-chip dev-only');
       chip.type = 'button';
       chip.dataset.memCount = String(usedMemoriesCount);
-      chip.addEventListener('click', () => showView('research'));
+      if (turnId) chip.dataset.turnId = turnId;
+      chip.addEventListener('click', () => {
+        state.inspectedTurnId = turnId || null;
+        showView('research', { keepInspectedTurn: Boolean(turnId) });
+      });
       body.append(chip);
     }
+    body.append(buildMessageActions(message, options));
     node.append(body);
     return node;
-  } else {
-    contentBox.textContent = message.content;
   }
+  contentBox.textContent = message.content;
   body.append(contentBox);
+  body.append(buildMessageActions(message, options));
   node.append(body);
   return node;
+}
+
+function renderSessionMessages(messages, sessionId) {
+  const nodes = messages.map((item) => messageNode(item));
+  const flight = state.inFlight.get(sessionId);
+  if (flight) {
+    const alreadyInDb =
+      flight.mode === 'retry' ||
+      messages.some((m) => m.role === 'user' && (m.request_id === flight.requestId || m.content === flight.content && m === messages[messages.length - 1]));
+    if (!alreadyInDb && flight.content) {
+      nodes.push(messageNode({ role: 'user', content: flight.content }));
+    }
+    nodes.push(messageNode({ role: 'assistant', content: pendingStatusText(flight.mode === 'retry') }, { pending: true }));
+  }
+  $('#messages').replaceChildren(...nodes);
+  syncChatEmptyState(nodes.length > 0);
+  $('#messages').scrollTop = $('#messages').scrollHeight;
 }
 
 function syncChatEmptyState(hasMessages) {
@@ -539,33 +692,35 @@ function syncChatEmptyState(hasMessages) {
 }
 
 async function selectSession(id, keepInput = false) {
-  lock(true);
-  try {
-    state.session = state.sessions.find((item) => item.id === id) || state.sessions[0];
-    state.retry = null;
-    if (!keepInput) clearComposerInput();
-    const location = new URL(window.location.href);
-    location.searchParams.set('space', state.workspace.id);
-    location.searchParams.set('chat', state.session.id);
-    window.history.replaceState(null, '', location);
-    renderSessions();
-    const messages = await api(path(`/sessions/${state.session.id}/messages`));
-    state.debug = await api(path(`/sessions/${state.session.id}/debug`));
-    const lastAssistantId = [...messages].reverse().find((m) => m.role === 'assistant')?.id;
-    const lastMemCount = state.debug?.selected_memories?.length || 0;
-    $('#messages').replaceChildren(
-      ...messages.map((item) =>
-        messageNode(item, { usedMemoriesCount: item.id === lastAssistantId ? lastMemCount : 0 }),
-      ),
-    );
-    syncChatEmptyState(messages.length > 0);
-    renderTurnNote();
-    showView('chat');
-    $('#messages').scrollTop = $('#messages').scrollHeight;
-  } finally {
-    lock(false);
+  const seq = ++sessionLoadSeq;
+  state.session = state.sessions.find((item) => item.id === id) || state.sessions[0];
+  state.inspectedTurnId = null;
+  state.retry = null;
+  if (!keepInput) clearComposerInput();
+  const location = new URL(window.location.href);
+  location.searchParams.set('space', state.workspace.id);
+  location.searchParams.set('chat', state.session.id);
+  window.history.replaceState(null, '', location);
+  renderSessions();
+  syncComposerState();
+  showView('chat');
+
+  const wid = state.workspace.id;
+  const sid = state.session.id;
+  const [messages, debug] = await Promise.all([
+    api(`/api/workspaces/${wid}/sessions/${sid}/messages`),
+    api(`/api/workspaces/${wid}/sessions/${sid}/debug`),
+  ]);
+  if (seq !== sessionLoadSeq || state.workspace?.id !== wid || state.session?.id !== sid) {
+    return;
   }
-  checkProactive(false).catch(() => {});
+  state.debug = debug;
+  renderSessionMessages(messages, sid);
+  renderTurnNote();
+  syncComposerState();
+  if (!state.inFlight.has(sid)) {
+    checkProactive(false).catch(() => {});
+  }
 }
 
 async function checkProactive(manual = false) {
@@ -628,8 +783,59 @@ async function newSession() {
   }
 }
 
+async function finalizeBackgroundChat(wid, sid, result, error = null) {
+  state.inFlight.delete(sid);
+  const sameWorkspace = state.workspace?.id === wid;
+  const sameSession = sameWorkspace && state.session?.id === sid;
+
+  if (sameWorkspace) {
+    try {
+      state.sessions = await api(`/api/workspaces/${wid}/sessions`);
+      if (sameSession) {
+        state.session = state.sessions.find((s) => s.id === sid) || state.session;
+      }
+      renderSessions();
+      await loadMemories();
+    } catch {
+      renderSessions();
+    }
+  } else {
+    renderSessions();
+  }
+
+  if (error) {
+    toast(tr('send_failed', { msg: error.message }), true);
+  } else if (result?.debug?.warnings?.length) {
+    toast(result.debug.warnings.join('\n'), true);
+  }
+
+  if (sameSession) {
+    try {
+      const [messages, debug] = await Promise.all([
+        api(`/api/workspaces/${wid}/sessions/${sid}/messages`),
+        api(`/api/workspaces/${wid}/sessions/${sid}/debug`),
+      ]);
+      if (state.workspace?.id === wid && state.session?.id === sid) {
+        state.debug = result?.debug || debug;
+        renderSessionMessages(messages, sid);
+        renderTurnNote();
+        updateHeaderTitle(state.view);
+        if (state.view === 'research') {
+          await loadResearch();
+        }
+      }
+    } catch {
+      // ignore reload race
+    }
+    syncComposerState();
+    if (state.view === 'chat') $('#messageInput').focus();
+  } else {
+    syncComposerState();
+  }
+}
+
 async function send() {
-  if (state.busy) return;
+  if (state.busy || !state.session || state.inFlight.has(state.session.id)) return;
   const content = $('#messageInput').value.trim();
   if (!content) return;
   const requestId = state.retry?.content === content ? state.retry.requestId : crypto.randomUUID();
@@ -637,24 +843,20 @@ async function send() {
   const currentSession = state.session.id;
 
   clearComposerInput();
-  state.retry = { content, requestId };
-  lock(true);
+  state.retry = null;
+  state.inFlight.set(currentSession, {
+    workspaceId: currentWorkspace,
+    sessionId: currentSession,
+    requestId,
+    content,
+    mode: 'chat',
+  });
+  syncComposerState();
+  renderSessions();
   syncChatEmptyState(true);
 
   const userNode = messageNode({ role: 'user', content });
-  const pendingText =
-    state.mode === 'user'
-      ? tr('pending_user')
-      : state.settings.provider === 'demo'
-        ? tr('pending_demo')
-        : tr('pending_api');
-  const pendingNode = messageNode(
-    {
-      role: 'assistant',
-      content: pendingText,
-    },
-    { pending: true },
-  );
+  const pendingNode = messageNode({ role: 'assistant', content: pendingStatusText(false) }, { pending: true });
   $('#messages').append(userNode, pendingNode);
   $('#messages').scrollTop = $('#messages').scrollHeight;
 
@@ -663,30 +865,57 @@ async function send() {
       method: 'POST',
       body: JSON.stringify({ content, request_id: requestId }),
     });
-    state.retry = null;
-    state.debug = result.debug;
-    const usedCount = result.debug?.selected_memories?.length || 0;
-    pendingNode.replaceWith(messageNode(result.message, { usedMemoriesCount: usedCount }));
-    renderTurnNote();
-    if (result.debug.warnings.length) toast(result.debug.warnings.join('\n'), true);
-    state.sessions = await api(path('/sessions'));
-    state.session = state.sessions.find((s) => s.id === currentSession) || state.session;
-    renderSessions();
-    updateHeaderTitle('chat');
-    await loadMemories();
+    await finalizeBackgroundChat(currentWorkspace, currentSession, result, null);
   } catch (error) {
-    userNode.remove();
-    pendingNode.remove();
-    syncChatEmptyState($('#messages').children.length > 0);
-    if (!$('#messageInput').value.trim()) {
-      $('#messageInput').value = content;
-      autoResizeInput();
+    await finalizeBackgroundChat(currentWorkspace, currentSession, null, error);
+  }
+}
+
+async function retryTurn({ turnId, content = '', requestId = '', isFailedUser = false }) {
+  if (state.busy || !state.workspace || !state.session) return;
+  const currentWorkspace = state.workspace.id;
+  const currentSession = state.session.id;
+  if (state.inFlight.has(currentSession)) return;
+
+  state.inFlight.set(currentSession, {
+    workspaceId: currentWorkspace,
+    sessionId: currentSession,
+    requestId: requestId || crypto.randomUUID(),
+    content,
+    mode: 'retry',
+    turnId,
+  });
+  syncComposerState();
+  renderSessions();
+
+  if (state.session?.id === currentSession) {
+    if (!isFailedUser && turnId) {
+      const prevAssistant = document.querySelector(`.message.assistant[data-turn-id="${turnId}"]`);
+      if (prevAssistant) prevAssistant.remove();
+    } else if (isFailedUser) {
+      const failedBtn = document.querySelector('.msg-action-btn.retry-failed');
+      if (failedBtn) failedBtn.remove();
     }
-    toast(tr('send_failed', { msg: error.message }), true);
-  } finally {
-    lock(false);
-    $('#messageInput').focus();
+    const pendingNode = messageNode({ role: 'assistant', content: pendingStatusText(true) }, { pending: true });
+    $('#messages').append(pendingNode);
     $('#messages').scrollTop = $('#messages').scrollHeight;
+  }
+
+  try {
+    let result;
+    if (turnId) {
+      result = await api(`/api/workspaces/${currentWorkspace}/sessions/${currentSession}/turns/${turnId}/retry`, {
+        method: 'POST',
+      });
+    } else {
+      result = await api(`/api/workspaces/${currentWorkspace}/sessions/${currentSession}/chat`, {
+        method: 'POST',
+        body: JSON.stringify({ content, request_id: requestId || crypto.randomUUID() }),
+      });
+    }
+    await finalizeBackgroundChat(currentWorkspace, currentSession, result, null);
+  } catch (error) {
+    await finalizeBackgroundChat(currentWorkspace, currentSession, null, error);
   }
 }
 
@@ -905,10 +1134,11 @@ function bufferCardNode(item) {
 }
 
 async function loadResearch() {
+  const debugQuery = state.inspectedTurnId ? `?turn_id=${encodeURIComponent(state.inspectedTurnId)}` : '';
   const [stats, changes, debug, buffer] = await Promise.all([
     api(path('/stats')),
     api(path('/changes')),
-    api(path(`/sessions/${state.session.id}/debug`)),
+    api(path(`/sessions/${state.session.id}/debug${debugQuery}`)),
     api(path('/mind-buffer')),
   ]);
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
@@ -1131,6 +1361,9 @@ handle('#userNewSession', 'click', newSession);
 handle('#modeToggleButton', 'click', () => {
   setMode(state.mode === 'dev' ? 'user' : 'dev');
 });
+handle('#themeToggleButton', 'click', () => {
+  setTheme(state.theme === 'dark' ? 'light' : 'dark');
+});
 handle('#sendButton', 'click', send);
 $('#messageInput').addEventListener('input', autoResizeInput);
 handle('#messageInput', 'keydown', (e) => {
@@ -1254,6 +1487,14 @@ handle('#demoButton', 'click', async () => {
       storedLang = null;
     }
     const initialLang = location.searchParams.get('lang') || storedLang || 'zh';
+    let storedTheme = null;
+    try {
+      storedTheme = localStorage.getItem(THEME_STORAGE_KEY);
+    } catch {
+      storedTheme = null;
+    }
+    const initialTheme = location.searchParams.get('theme') || storedTheme || 'light';
+    setTheme(initialTheme, false);
     setLang(initialLang, false);
     const initialMode = location.searchParams.get('mode') === 'dev' ? 'dev' : 'user';
     setMode(initialMode, false);

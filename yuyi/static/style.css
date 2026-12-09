@@ -1,8 +1,12 @@
 :root {
+  color-scheme: light;
   --bg-canvas: #faf9f5;
   --bg-sidebar: #f2f0e8;
   --bg-surface: #ffffff;
   --bg-subtle: #ebe8de;
+  --bg-code: #f5f4ee;
+  --bg-glass: rgba(250, 249, 245, 0.85);
+  --bg-pill-surface: rgba(255, 255, 255, 0.72);
   --bg-hover: rgba(31, 41, 35, 0.045);
   --ink: #1d2521;
   --ink-secondary: #5a635d;
@@ -29,6 +33,36 @@
   color: var(--ink);
   font-synthesis: none;
   -webkit-font-smoothing: antialiased;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-canvas: #141715;
+  --bg-sidebar: #1a1e1b;
+  --bg-surface: #202521;
+  --bg-subtle: #2a302b;
+  --bg-code: #181c19;
+  --bg-glass: rgba(20, 23, 21, 0.86);
+  --bg-pill-surface: rgba(36, 42, 38, 0.85);
+  --bg-hover: rgba(232, 235, 230, 0.065);
+  --ink: #e8ebe6;
+  --ink-secondary: #a8b2aa;
+  --ink-muted: #79847c;
+  --line: rgba(232, 235, 230, 0.095);
+  --line-strong: rgba(232, 235, 230, 0.17);
+  --accent: #5da381;
+  --accent-hover: #4e9170;
+  --accent-soft: rgba(93, 163, 129, 0.16);
+  --amber: #e2b468;
+  --amber-soft: rgba(226, 180, 104, 0.14);
+  --indigo: #90b2db;
+  --indigo-soft: rgba(144, 178, 219, 0.15);
+  --danger: #e47b73;
+  --danger-soft: rgba(228, 123, 115, 0.15);
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-sm: 0 2px 10px rgba(0, 0, 0, 0.32), 0 1px 2px rgba(0, 0, 0, 0.2);
+  --shadow-composer: 0 10px 30px rgba(0, 0, 0, 0.35), 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-popover: 0 18px 44px rgba(0, 0, 0, 0.55), 0 2px 10px rgba(0, 0, 0, 0.35);
 }
 
 *, *::before, *::after {
@@ -656,7 +690,7 @@ main {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  background: rgba(250, 249, 245, 0.85);
+  background: var(--bg-glass);
   backdrop-filter: blur(8px);
 }
 
@@ -2076,4 +2110,168 @@ dialog .checkbox-label input {
   margin-top: 6px;
   font-size: 11.5px;
   color: var(--accent);
+}
+
+/* ==================== 主题切换按钮、消息操作栏与后台生成态 ==================== */
+.theme-toggle-button {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  border: 1px solid var(--line-strong);
+  background: var(--bg-pill-surface);
+  color: var(--ink-secondary);
+  display: inline-grid;
+  place-items: center;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.theme-toggle-button:hover {
+  background: var(--bg-surface);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.theme-toggle-button .theme-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.theme-toggle-button .icon-sun {
+  display: none;
+}
+
+:root[data-theme="dark"] .theme-toggle-button .icon-moon {
+  display: none;
+}
+
+:root[data-theme="dark"] .theme-toggle-button .icon-sun {
+  display: block;
+}
+
+.message-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+  opacity: 0.72;
+  transition: opacity 0.14s ease;
+}
+
+.message:hover .message-actions,
+.message:focus-within .message-actions,
+.message-actions.has-failed {
+  opacity: 1;
+}
+
+.message.user .message-actions {
+  justify-content: flex-end;
+}
+
+.msg-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.msg-action-btn:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+  border-color: var(--line);
+}
+
+.msg-action-btn.copied {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.msg-action-btn.retry-failed {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: rgba(228, 123, 115, 0.35);
+  font-weight: 550;
+}
+
+.msg-action-btn.retry-failed:hover {
+  filter: brightness(0.96);
+}
+
+.session-row.generating .session-dot {
+  background: var(--accent);
+  opacity: 1;
+  animation: yuyiPulseDot 1.15s ease-in-out infinite;
+}
+
+@keyframes yuyiPulseDot {
+  0%, 100% { transform: scale(1); opacity: 1; }
+  50% { transform: scale(1.65); opacity: 0.4; }
+}
+
+/* ==================== 黑夜模式精细覆盖 ==================== */
+:root[data-theme="dark"] .workspace-trigger,
+:root[data-theme="dark"] .lang-switcher,
+:root[data-theme="dark"] .subtle-button,
+:root[data-theme="dark"] .mode-toggle-button {
+  background: var(--bg-pill-surface);
+}
+
+:root[data-theme="dark"] .user-new-chat-btn:hover,
+:root[data-theme="dark"] .workspace-trigger:hover,
+:root[data-theme="dark"] .subtle-button:hover,
+:root[data-theme="dark"] .mode-toggle-button:hover {
+  background: var(--bg-surface);
+}
+
+:root[data-theme="dark"] .session-row.active {
+  background: rgba(232, 235, 230, 0.09);
+}
+
+:root[data-theme="dark"] .dev-mode-pill {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:root[data-theme="dark"] .message-content pre,
+:root[data-theme="dark"] .message-content code,
+:root[data-theme="dark"] pre,
+:root[data-theme="dark"] .context-suppression,
+:root[data-theme="dark"] .optional-embed-box,
+:root[data-theme="dark"] .detail-meta-box,
+:root[data-theme="dark"] .source,
+:root[data-theme="dark"] .buffer-card {
+  background: var(--bg-code);
+}
+
+:root[data-theme="dark"] .strength-track,
+:root[data-theme="dark"] .extension-badge,
+:root[data-theme="dark"] .buffer-pill {
+  background: var(--bg-subtle);
+  color: var(--ink-secondary);
+}
+
+:root[data-theme="dark"] .buffer-pill.state-delivered {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+:root[data-theme="dark"] .toast {
+  background: #27342c;
+  color: #edf2ee;
+  border: 1px solid var(--line-strong);
+}
+
+:root[data-theme="dark"] .toast.error {
+  background: #5c2824;
+  color: #fdecea;
+}
+
+:root[data-theme="dark"] dialog::backdrop {
+  background: rgba(0, 0, 0, 0.62);
 }

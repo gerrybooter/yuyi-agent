@@ -518,6 +518,44 @@ def test_reinforcement_requires_time_gap_not_just_new_session(client):
     assert after_gap['base_strength'] > initial_strength
 
 
+def test_per_turn_memory_traces_turn_debug_and_retry_endpoint(client):
+    wid, s1 = space(client)
+    send(client, wid, s1, '以后我倾诉烦恼时，希望你先听我说，别急着给建议。').raise_for_status()
+
+    s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '多轮追踪测试'}).json()['id']
+    r1 = send(client, wid, s2, '最近压力好大，心里很烦。').raise_for_status().json()
+    r2 = send(client, wid, s2, '工作又堆在一起，真让人心烦。').raise_for_status().json()
+    assert r1['turn_id'] and r2['turn_id'] and r1['turn_id'] != r2['turn_id']
+
+    msgs = client.get(f'/api/workspaces/{wid}/sessions/{s2}/messages').raise_for_status().json()
+    assistants = [m for m in msgs if m['role'] == 'assistant']
+    assert len(assistants) == 2
+    assert assistants[0]['turn_id'] == r1['turn_id']
+    assert assistants[0]['used_memories_count'] >= 1
+    assert assistants[0]['can_retry'] is False
+    assert assistants[1]['turn_id'] == r2['turn_id']
+    assert assistants[1]['used_memories_count'] >= 1
+    assert assistants[1]['can_retry'] is True
+
+    # 按 turn_id 精确查看早先一轮的调试信息
+    d1 = client.get(f"/api/workspaces/{wid}/sessions/{s2}/debug?turn_id={r1['turn_id']}").raise_for_status().json()
+    assert d1['turn_id'] == r1['turn_id']
+
+    # 不允许重试非最后一轮
+    bad_retry = client.post(f"/api/workspaces/{wid}/sessions/{s2}/turns/{r1['turn_id']}/retry")
+    assert bad_retry.status_code == 400
+
+    # 重试最后一轮：不重复写入用户消息，且生成新的助手消息
+    old_asst_id = assistants[1]['id']
+    retried = client.post(f"/api/workspaces/{wid}/sessions/{s2}/turns/{r2['turn_id']}/retry").raise_for_status().json()
+    assert retried['turn_id'] == r2['turn_id']
+    assert retried['message']['id'] != old_asst_id
+    msgs_after = client.get(f'/api/workspaces/{wid}/sessions/{s2}/messages').raise_for_status().json()
+    assert len([m for m in msgs_after if m['role'] == 'user']) == 2
+    assert len([m for m in msgs_after if m['role'] == 'assistant']) == 2
+
+
+
 
 
 

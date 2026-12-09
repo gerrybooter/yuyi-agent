@@ -133,19 +133,68 @@ def create_app(data_dir=None, transport=None):
 
     @app.get("/api/workspaces/{wid}/sessions/{sid}/messages")
     def messages(wid: str, sid: str):
-        return store.messages(wid, sid)
+        items = store.messages(wid, sid)
+        turns = store.rows(
+            "SELECT id, request_id, user_message_id, assistant_message_id, status, debug_json FROM turns WHERE workspace_id=? AND session_id=? ORDER BY rowid ASC",
+            (wid, sid),
+        )
+        by_assistant: dict[str, dict] = {}
+        failed_by_user: dict[str, dict] = {}
+        latest_turn_id = turns[-1]["id"] if turns else None
+        for t in turns:
+            if t["status"] == "completed" and t.get("assistant_message_id"):
+                used = 0
+                if t.get("debug_json"):
+                    try:
+                        used = len(json.loads(t["debug_json"]).get("selected_memories") or [])
+                    except Exception:
+                        used = 0
+                by_assistant[t["assistant_message_id"]] = {
+                    "turn_id": t["id"],
+                    "used_memories_count": used,
+                    "can_retry": t["id"] == latest_turn_id,
+                }
+            elif t["status"] == "failed" and t.get("user_message_id"):
+                failed_by_user[t["user_message_id"]] = {
+                    "turn_id": t["id"],
+                    "failed_turn_request_id": t["request_id"],
+                    "turn_status": "failed",
+                }
+        enriched = []
+        for msg in items:
+            row = dict(msg)
+            if row["role"] == "assistant" and row["id"] in by_assistant:
+                row.update(by_assistant[row["id"]])
+            elif row["role"] == "user" and row["id"] in failed_by_user:
+                row.update(failed_by_user[row["id"]])
+            enriched.append(row)
+        return enriched
 
     @app.post("/api/workspaces/{wid}/sessions/{sid}/chat")
     def chat(wid: str, sid: str, payload: ChatInput):
         return service.chat(wid, sid, payload)
 
+    @app.post("/api/workspaces/{wid}/sessions/{sid}/turns/{turn_id}/retry")
+    def retry_turn(wid: str, sid: str, turn_id: str):
+        return service.retry_turn(wid, sid, turn_id)
+
     @app.get("/api/workspaces/{wid}/sessions/{sid}/debug")
-    def debug(wid: str, sid: str):
+    def debug(wid: str, sid: str, turn_id: str | None = None):
         store.session(wid, sid)
-        last = store.one("SELECT debug_json, created_at FROM turns WHERE workspace_id=? AND session_id=? AND status='completed' ORDER BY rowid DESC LIMIT 1", (wid, sid))
+        if turn_id:
+            last = store.one(
+                "SELECT id, debug_json, created_at FROM turns WHERE workspace_id=? AND session_id=? AND id=? AND status='completed'",
+                (wid, sid, turn_id),
+            )
+        else:
+            last = store.one(
+                "SELECT id, debug_json, created_at FROM turns WHERE workspace_id=? AND session_id=? AND status='completed' ORDER BY rowid DESC LIMIT 1",
+                (wid, sid),
+            )
         if not last:
             return None
         data = json.loads(last["debug_json"])
+        data["turn_id"] = last["id"]
         tail_ids = data.get("cross_session_tail_ids") or []
         if tail_ids and (not data.get("cross_session_tail_preview") or not data.get("near_timeline_context")):
             placeholders = ",".join("?" for _ in tail_ids)
