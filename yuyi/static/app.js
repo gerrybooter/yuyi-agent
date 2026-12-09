@@ -47,6 +47,32 @@ function setTheme(nextTheme, persist = true) {
   }
 }
 
+function svgIcon(kind) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.classList.add('action-icon');
+
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.append(node);
+  };
+
+  if (kind === 'copy') {
+    add('rect', { x: '5.5', y: '5.5', width: '7.5', height: '7.5', rx: '1.6', stroke: 'currentColor', 'stroke-width': '1.4' });
+    add('path', { d: 'M3.5 10.5H3.2A1.2 1.2 0 0 1 2 9.3V3.2A1.2 1.2 0 0 1 3.2 2H9.3A1.2 1.2 0 0 1 10.5 3.2V3.5', stroke: 'currentColor', 'stroke-width': '1.4', 'stroke-linecap': 'round' });
+  } else if (kind === 'check') {
+    add('path', { d: 'M3.2 8.4L6.4 11.6L12.8 4.8', stroke: 'currentColor', 'stroke-width': '1.65', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+  } else if (kind === 'retry') {
+    add('path', { d: 'M13.2 8A5.2 5.2 0 0 1 4.2 11.5M2.8 8A5.2 5.2 0 0 1 11.8 4.5', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round' });
+    add('path', { d: 'M11.9 2.5V4.8H9.6M4.1 13.5V11.2H6.4', stroke: 'currentColor', 'stroke-width': '1.45', 'stroke-linecap': 'round', 'stroke-linejoin': 'round' });
+  }
+  return svg;
+}
+
 async function copyText(text, button = null) {
   const raw = text || '';
   try {
@@ -66,11 +92,15 @@ async function copyText(text, button = null) {
     ta.remove();
   }
   if (button) {
-    button.textContent = tr('msg_copied');
+    button.replaceChildren(svgIcon('check'));
+    button.title = tr('msg_copied');
+    button.setAttribute('aria-label', tr('msg_copied'));
     button.classList.add('copied');
     clearTimeout(button._copyTimer);
     button._copyTimer = setTimeout(() => {
-      button.textContent = tr('msg_copy');
+      button.replaceChildren(svgIcon('copy'));
+      button.title = tr('msg_copy');
+      button.setAttribute('aria-label', tr('msg_copy'));
       button.classList.remove('copied');
     }, 1500);
   }
@@ -156,10 +186,17 @@ function setLang(nextLang, syncUrl = true) {
       if (count) node.textContent = tr('trace_chip', { n: count });
     }
     for (const node of document.querySelectorAll('.msg-action-btn[data-action="copy"]')) {
-      if (!node.classList.contains('copied')) node.textContent = tr('msg_copy');
+      const lbl = node.classList.contains('copied') ? tr('msg_copied') : tr('msg_copy');
+      node.title = lbl;
+      node.setAttribute('aria-label', lbl);
     }
     for (const node of document.querySelectorAll('.msg-action-btn[data-action="retry"]')) {
-      node.textContent = node.classList.contains('retry-failed') ? tr('msg_retry_failed') : tr('msg_retry');
+      const isFailed = node.classList.contains('retry-failed');
+      const lbl = isFailed ? tr('msg_retry_failed') : tr('msg_retry');
+      node.title = lbl;
+      node.setAttribute('aria-label', lbl);
+      const labelSpan = node.querySelector('.retry-label');
+      if (labelSpan) labelSpan.textContent = tr('msg_retry');
     }
     if (state.view === 'research') {
       loadResearch().catch((error) => toast(error.message, true));
@@ -580,9 +617,12 @@ function pendingStatusText(isRetry = false) {
 function buildMessageActions(message, options = {}) {
   const actions = el('div', '', `message-actions${message.turn_status === 'failed' ? ' has-failed' : ''}`);
 
-  const copyBtn = el('button', tr('msg_copy'), 'msg-action-btn');
+  const copyBtn = el('button', '', 'msg-action-btn msg-icon-btn');
   copyBtn.type = 'button';
   copyBtn.dataset.action = 'copy';
+  copyBtn.title = tr('msg_copy');
+  copyBtn.setAttribute('aria-label', tr('msg_copy'));
+  copyBtn.append(svgIcon('copy'));
   copyBtn.addEventListener('click', () => copyText(message.content, copyBtn));
   actions.append(copyBtn);
 
@@ -591,9 +631,12 @@ function buildMessageActions(message, options = {}) {
   const canRetryAssistant = message.role === 'assistant' && Boolean(options.canRetry ?? message.can_retry) && Boolean(turnId);
 
   if (isFailedUser) {
-    const retryBtn = el('button', tr('msg_retry_failed'), 'msg-action-btn retry-failed');
+    const retryBtn = el('button', '', 'msg-action-btn retry-failed');
     retryBtn.type = 'button';
     retryBtn.dataset.action = 'retry';
+    retryBtn.title = tr('msg_retry_failed');
+    retryBtn.setAttribute('aria-label', tr('msg_retry_failed'));
+    retryBtn.append(svgIcon('retry'), el('span', tr('msg_retry'), 'retry-label'));
     retryBtn.addEventListener('click', () => {
       retryTurn({
         turnId,
@@ -604,9 +647,12 @@ function buildMessageActions(message, options = {}) {
     });
     actions.append(retryBtn);
   } else if (canRetryAssistant) {
-    const retryBtn = el('button', tr('msg_retry'), 'msg-action-btn');
+    const retryBtn = el('button', '', 'msg-action-btn msg-icon-btn');
     retryBtn.type = 'button';
     retryBtn.dataset.action = 'retry';
+    retryBtn.title = tr('msg_retry');
+    retryBtn.setAttribute('aria-label', tr('msg_retry'));
+    retryBtn.append(svgIcon('retry'));
     retryBtn.addEventListener('click', () => {
       retryTurn({ turnId, isFailedUser: false }).catch((error) => toast(error.message, true));
     });

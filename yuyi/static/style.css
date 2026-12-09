@@ -2171,14 +2171,27 @@ dialog .checkbox-label input {
 .msg-action-btn {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 9px;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 8px;
   border-radius: 7px;
   font-size: 11.5px;
   color: var(--ink-muted);
   background: transparent;
   border: 1px solid transparent;
   transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.msg-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+}
+
+.action-icon {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
 }
 
 .msg-action-btn:hover {
@@ -2193,6 +2206,8 @@ dialog .checkbox-label input {
 }
 
 .msg-action-btn.retry-failed {
+  height: 28px;
+  padding: 0 9px;
   color: var(--danger);
   background: var(--danger-soft);
   border-color: rgba(228, 123, 115, 0.35);
