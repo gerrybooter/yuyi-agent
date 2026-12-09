@@ -374,10 +374,10 @@ class MemoryEngine:
         if not confirmed or not target:
             return
         last_ind = confirmed[-1]
-        different_session = new_message["session_id"] != last_ind["session_id"]
         elapsed_hours = (datetime.fromisoformat(new_message["created_at"]) - datetime.fromisoformat(last_ind["created_at"])).total_seconds() / 3600
-        if different_session or elapsed_hours >= INDEPENDENT_GAP_HOURS:
-            self.confirm_evidence(workspace_id, memory_id, target["id"], f"auto:{new_message['session_id'][:8]}:{target['id'][:8]}")
+        # 会话窗口只是 UI 分栏，不作为独立事件依据；仅按真实时间间隔（>=12h）判定独立再提及。
+        if elapsed_hours >= INDEPENDENT_GAP_HOURS:
+            self.confirm_evidence(workspace_id, memory_id, target["id"], f"auto:{new_message['created_at'][:13]}:{target['id'][:8]}")
 
     def find_consolidation_candidates(self, workspace_id, threshold=CONSOLIDATION_THRESHOLD):
         """检查是否有具体主题累积了足够多的独立未巩固情景。返回 [(topic, episodes), ...]。"""

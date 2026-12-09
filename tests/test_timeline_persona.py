@@ -48,7 +48,8 @@ def test_v2_v6_electronic_subjectivity_prompt_and_triage_detector():
     )
     sys_prompt = msgs[0]["content"]
     assert "电子空间" in sys_prompt
-    assert "好奇" in sys_prompt
+    assert "兴致高低" in sys_prompt
+    assert "没有义务先赞同肯定对方" in sys_prompt
     assert "过往聊过的背景参考" in sys_prompt
     assert "前几天的聊天画风脚印" in sys_prompt
     assert "过去 24 小时其他窗口的聊天流水" in sys_prompt

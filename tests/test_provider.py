@@ -175,17 +175,20 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
         wid, sid = setup(client)
         r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
         assert r1['debug']['persona_mode'] == 'v2_banter'
-        assert r1['debug']['persona_version'] == 'v2-natural-v6'
+        assert r1['debug']['persona_version'] == 'v2-natural-v7'
+        assert r1['debug']['response_posture'] in {'plain_statement', 'brief_casual', 'contrarian_take', 'engaged_curious'}
         assert r1['debug']['rewritten'] is False
         assert r1['debug']['ai_ism_hits'] == []
         reply_prompt = next(r for r in requests if 'response_format' not in r)['messages'][0]['content']
         assert '日常聊天不是客服答疑或考试做题' in reply_prompt
+        assert '是A还是B' not in reply_prompt
         assert '本轮参考情景' not in reply_prompt
         assert '<think_character>' not in reply_prompt
         assert '企鹅搬家' not in reply_prompt
 
-        # 实用排错带分点和较多字数时不得被误拦截改写
+        # 实用排错带分点和较多字数时不得被误拦截改写，且严肃求助应走 grounded_receptive 姿态
         r2 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '端口报错怎么排查？', 'request_id': uid()}).json()
+        assert r2['debug']['response_posture'] == 'grounded_receptive'
         assert r2['debug']['rewritten'] is False
         assert 'netstat' in r2['message']['content']
 
@@ -202,8 +205,8 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
 
 @pytest.mark.parametrize("requested_mode,expected_mode,version,prefix", [
     ("v1_calm", "v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
-    ("v2_banter", "v2_banter", "v2-natural-v6", "你叫余忆，是 AI，没有性别"),
-    ("v2_direct", "v2_banter", "v2-natural-v6", "你叫余忆，是 AI，没有性别"),
+    ("v2_banter", "v2_banter", "v2-natural-v7", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2_banter", "v2-natural-v7", "你叫余忆，是 AI，没有性别"),
 ])
 def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, expected_mode, version, prefix):
     requests = []

@@ -496,6 +496,29 @@ def test_multilingual_recall_cues_and_language_mirroring_prompts():
     assert "same language as the user's utterance" in EXTRACT_PROMPT
 
 
+def test_reinforcement_requires_time_gap_not_just_new_session(client):
+    wid, s1 = space(client)
+    send(client, wid, s1, '一上来列一二三建议我看着头大，我只是想吐槽。').raise_for_status()
+    habit = next(m for m in client.get(f'/api/workspaces/{wid}/memories').json() if m['kind'] == 'habit')
+    assert habit['habit_mode'] == 'tentative'
+    initial_strength = habit['base_strength']
+
+    # 立刻新开对话窗口（时间间隔 < 12 小时）重复相同反馈：不应触发独立强化，也不得升级为 confirmed
+    s2 = client.post(f'/api/workspaces/{wid}/sessions', json={'title': '马上新开的窗口'}).json()['id']
+    send(client, wid, s2, '工作好烦，别说教，我就是想吐个槽。').raise_for_status()
+    after_immediate = client.get(f"/api/workspaces/{wid}/memories/{habit['id']}").json()['memory']
+    assert after_immediate['habit_mode'] == 'tentative'
+    assert after_immediate['base_strength'] == initial_strength
+
+    # 即使留在同一个窗口，只要真实时间间隔 >= 12 小时（推进 +1 天），再次独立提及就应触发强化并升级
+    client.post(f'/api/workspaces/{wid}/maintenance', json={'advance_days': 1}).raise_for_status()
+    send(client, wid, s2, '项目好烦，别说教，一上来列建议真头大。').raise_for_status()
+    after_gap = client.get(f"/api/workspaces/{wid}/memories/{habit['id']}").json()['memory']
+    assert after_gap['habit_mode'] == 'confirmed'
+    assert after_gap['base_strength'] > initial_strength
+
+
+
 
 
 

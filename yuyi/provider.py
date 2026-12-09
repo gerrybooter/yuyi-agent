@@ -18,6 +18,7 @@ from .persona import (
     build_rewrite_messages,
     build_v2_messages,
     detect_ai_isms,
+    sample_v2_posture,
     strip_accidental_tags,
 )
 from .store import uid, utcnow
@@ -432,12 +433,14 @@ class Provider:
             }
             return reply_text
 
+        posture_key, posture_label, posture_cue = sample_v2_posture(request_id, text)
         messages = build_v2_messages(
             text, recent, context,
             cross_session_tail=cross_session_tail,
             familiarity_text=familiarity_text,
             timeline_footprints=timeline_footprints,
             now_iso=now_iso,
+            posture_cue=posture_cue,
         )
         raw = self.complete(workspace_id, request_id, "reply", messages, config)
         reply_text = strip_accidental_tags(raw)
@@ -457,6 +460,8 @@ class Provider:
         self._reply_meta[request_id] = {
             "persona_mode": "v2_banter",
             "persona_version": PERSONA_VERSIONS["v2_banter"],
+            "response_posture": posture_key,
+            "response_posture_label": posture_label,
             "ai_ism_hits": ai_ism_hits,
             "rewritten": rewritten,
             "temperature": applied_temp,

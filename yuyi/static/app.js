@@ -990,6 +990,7 @@ async function loadResearch() {
           })
         : '',
       debug.scene_label ? tr('th_scene', { label: debug.scene_label, scene: debug.scene }) : '',
+      debug.response_posture ? tr('th_posture', { label: debug.response_posture_label || debug.response_posture, key: debug.response_posture }) : '',
       tl
         ? tr('th_timeline', { near: tl.near_messages || 0, mid: tl.mid_days || 0, long: tl.long_memories || 0 })
         : debug.cross_session_tail_ids?.length

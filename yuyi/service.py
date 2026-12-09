@@ -297,6 +297,8 @@ class ChatService:
                     "persona_version": reply_meta.get("persona_version") or PERSONA_VERSIONS[persona_mode],
                     "scene": reply_meta.get("scene"),
                     "scene_label": reply_meta.get("scene_label"),
+                    "response_posture": reply_meta.get("response_posture"),
+                    "response_posture_label": reply_meta.get("response_posture_label"),
                     "ai_ism_hits": reply_meta.get("ai_ism_hits", []),
                     "rewritten": reply_meta.get("rewritten", False),
                 }
