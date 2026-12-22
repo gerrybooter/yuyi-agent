@@ -531,6 +531,31 @@ def test_llm_memory_selector_picks_relevant_rejects_hallucinated_ids_and_recalls
         assert r2["debug"]["selected_memories"][0]["recalled_from_archive"] is True
 
 
+def test_summarize_strips_embedding_vectors_from_llm_payload(monkeypatch):
+    captured = []
+    provider = Provider(None, None)
+
+    def fake_complete(workspace_id, request_id, stage, messages, config, json_output=False):
+        captured.append(messages[-1]["content"])
+        return "精炼摘要"
+
+    monkeypatch.setattr(provider, "complete", fake_complete)
+    records = [{
+        "id": "m1",
+        "kind": "fact",
+        "content": "喜欢红色",
+        "topics": ["兴趣"],
+        "importance": 0.6,
+        "embedding": [0.123456] * 1024,
+    }]
+    out = provider.summarize("w1", "req1", records, {"provider": "api", "model": "test"})
+    assert out == "精炼摘要"
+    assert "embedding" not in captured[0]
+    assert "0.123456" not in captured[0]
+    assert "喜欢红色" in captured[0]
+
+
+
 
 
 
