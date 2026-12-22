@@ -1869,6 +1869,14 @@ dialog .checkbox-label input {
   padding: 10px 12px;
 }
 
+.embed-actions-row {
+  margin-top: 10px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+}
+
 .dialog-actions {
   display: flex;
   justify-content: flex-end;

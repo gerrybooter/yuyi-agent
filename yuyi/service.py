@@ -150,13 +150,42 @@ class ChatService:
                             query_emb = vecs[0] if vecs else None
                         except ProviderError as emb_exc:
                             warnings.append(str(emb_exc))
-                    _, selected = self.memory.retrieve(
-                        workspace_id, payload.content,
-                        exclude_message_id=message_id, query_embedding=query_emb,
-                        session_id=session_id,
-                        episode_admission_seed=turn_id if smooth_episode_fade else None,
-                        report=retrieval_report,
-                    )
+                    used_llm_selector = False
+                    if has_searchable and config.get("provider") == "api" and config.get("llm_memory_selector"):
+                        prepared = self.memory.prepare_llm_selector_candidates(
+                            workspace_id,
+                            payload.content,
+                            exclude_message_id=message_id,
+                            query_embedding=query_emb,
+                            episode_admission_seed=turn_id if smooth_episode_fade else None,
+                            session_id=session_id,
+                        )
+                        try:
+                            selection = self.provider.select_memories(
+                                workspace_id,
+                                payload.request_id,
+                                payload.content,
+                                recent,
+                                prepared["active_pool"],
+                                prepared["archived_pool"],
+                                config,
+                            )
+                            _, selected = self.memory.finalize_llm_selection(
+                                workspace_id, prepared, selection, budget=CONTEXT_BYTES, report=retrieval_report,
+                            )
+                            used_llm_selector = True
+                        except ProviderError as sel_exc:
+                            warnings.append(str(sel_exc))
+                    if not used_llm_selector:
+                        _, selected = self.memory.retrieve(
+                            workspace_id, payload.content,
+                            exclude_message_id=message_id, query_embedding=query_emb,
+                            session_id=session_id,
+                            episode_admission_seed=turn_id if smooth_episode_fade else None,
+                            report=retrieval_report,
+                        )
+                        if retrieval_report is not None:
+                            retrieval_report.setdefault("selector_mode", "vector" if query_emb else "local")
                     context = format_memory_for_reply(selected, budget=CONTEXT_BYTES)
                 elif workspace["strategy"] == "summary":
                     records = [m for m in self.memory.list(workspace_id) if m["status"] == "active"]
@@ -477,6 +506,44 @@ class ChatService:
                 "removed_orphan_memories": removed_orphan_memories,
                 "next_session": next_session,
                 "sessions": remaining_sessions,
+            }
+
+    def reindex_embeddings(self, workspace_id: str, *, force: bool = False, config_override=None) -> dict:
+        """为当前记忆空间的活跃与已归档记录补算（或全量重算）语义向量。"""
+        with self.locks[workspace_id]:
+            self.store.workspace(workspace_id)
+            config = config_override or self.settings.snapshot()
+            emb_model = (config.get("embedding_model") or "").strip()
+            if config.get("provider") != "api" or not emb_model:
+                raise ValueError("请先在模型设置中切换到真实大模型，并填写 Embedding 模型名称。")
+            records = [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
+            targets = [m for m in records if force or not m.get("embedding")]
+            if not targets:
+                return {"updated": 0, "skipped": len(records), "total": len(records), "model": emb_model}
+            req_id = f"reindex:{uid()}"
+            updated = 0
+            chunk_size = 24
+            for offset in range(0, len(targets), chunk_size):
+                batch = targets[offset : offset + chunk_size]
+                texts = [
+                    m["content"] + (" " + m["interaction_note"] if m.get("interaction_note") else "")
+                    for m in batch
+                ]
+                vectors = self.provider.embed(workspace_id, req_id, texts, config)
+                if not vectors or len(vectors) != len(batch):
+                    raise ProviderError("Embedding 返回向量条数与待补算记忆数量不一致。")
+                with self.store.connect() as db:
+                    for mem, vec in zip(batch, vectors):
+                        db.execute(
+                            "UPDATE memories SET embedding_json=? WHERE id=? AND workspace_id=?",
+                            (dumps(vec), mem["id"], workspace_id),
+                        )
+                        updated += 1
+            return {
+                "updated": updated,
+                "skipped": len(records) - len(targets),
+                "total": len(records),
+                "model": emb_model,
             }
 
     def detail(self, workspace_id, memory_id):

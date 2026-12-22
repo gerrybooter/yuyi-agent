@@ -89,6 +89,18 @@ class DayFootprint(BaseModel):
     summary: str = Field(min_length=1, max_length=220)
 
 
+class MemorySelection(BaseModel):
+    """LLM 语义记忆挑选门控输出（仅允许从候选 ID 中挑选，服务端二次白名单核验）。"""
+    model_config = ConfigDict(extra="ignore")
+    selected_ids: list[str] = Field(default_factory=list, max_length=6)
+    explicit_archive_ids: list[str] = Field(default_factory=list, max_length=2)
+    reason: str = Field(default="", max_length=240)
+
+
+class ReindexEmbeddingsInput(BaseModel):
+    force: bool = False
+
+
 class WorkspaceCreate(BaseModel):
     name: str = Field(default="我的余忆", min_length=1, max_length=60)
     strategy: Literal["lifecycle", "summary", "none"] = "lifecycle"
@@ -120,5 +132,6 @@ class SettingsInput(BaseModel):
     persona_mode: Literal["v2_banter", "v2_direct", "v1_calm"] = "v2_banter"
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
     proactive_enabled: bool = True
+    llm_memory_selector: bool = False
     remember_key: bool = False
     json_mode: bool = True

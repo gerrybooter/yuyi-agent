@@ -1267,6 +1267,12 @@ async function loadResearch() {
         : '',
       debug.scene_label ? tr('th_scene', { label: debug.scene_label, scene: debug.scene }) : '',
       debug.response_posture ? tr('th_posture', { label: debug.response_posture_label || debug.response_posture, key: debug.response_posture }) : '',
+      debug.retrieval_report?.selector_mode
+        ? tr('th_selector_mode', {
+            mode: trMap('selectorMode', debug.retrieval_report.selector_mode, debug.retrieval_report.selector_mode),
+            reason: debug.retrieval_report.selector_reason ? `（${debug.retrieval_report.selector_reason}）` : '',
+          })
+        : '',
       tl
         ? tr('th_timeline', { near: tl.near_messages || 0, mid: tl.mid_days || 0, long: tl.long_memories || 0 })
         : debug.cross_session_tail_ids?.length
@@ -1321,12 +1327,13 @@ async function openSettings() {
   $('#embeddingApiKeyInput').placeholder = state.settings.has_embedding_key ? tr('ph_embed_key_saved') : tr('ph_embed_key_new');
   $('#rememberKeyInput').checked = state.settings.remember_key;
   $('#jsonModeInput').checked = state.settings.json_mode;
+  $('#llmMemorySelectorInput').checked = Boolean(state.settings.llm_memory_selector);
   $('#apiFields').hidden = state.settings.provider !== 'api';
   $('#settingsFeedback').textContent = '';
   $('#settingsDialog').showModal();
 }
 
-async function saveSettings(test = false) {
+async function saveSettings(mode = 'close') {
   const key = $('#apiKeyInput').value;
   const embKey = $('#embeddingApiKeyInput').value;
   const rawTemp = $('#temperatureInput').value.trim();
@@ -1336,6 +1343,7 @@ async function saveSettings(test = false) {
       provider: $('#providerInput').value,
       persona_mode: $('#personaModeInput').value,
       proactive_enabled: $('#proactiveEnabledInput').checked,
+      llm_memory_selector: $('#llmMemorySelectorInput').checked,
       base_url: $('#baseUrlInput').value.trim(),
       model: $('#modelInput').value.trim(),
       temperature: rawTemp === '' ? null : Number(rawTemp),
@@ -1350,10 +1358,21 @@ async function saveSettings(test = false) {
   renderProvider();
   $('#apiKeyInput').value = '';
   $('#embeddingApiKeyInput').value = '';
-  if (test) {
+  if (mode === 'test' || mode === true) {
     $('#settingsFeedback').textContent = tr('settings_testing');
     const result = await api('/api/settings/test', { method: 'POST' });
     $('#settingsFeedback').textContent = result.message;
+  } else if (mode === 'reindex') {
+    $('#settingsFeedback').textContent = tr('embed_reindexing');
+    const res = await api(path('/memories/reindex-embeddings'), {
+      method: 'POST',
+      body: JSON.stringify({ force: false }),
+    });
+    $('#settingsFeedback').textContent = tr('embed_reindex_done', {
+      updated: res.updated,
+      skipped: res.skipped,
+      model: res.model,
+    });
   } else {
     $('#settingsDialog').close();
     toast(tr('settings_saved'));
@@ -1437,7 +1456,18 @@ handle('#testConnection', 'click', async () => {
   const button = $('#testConnection');
   button.disabled = true;
   try {
-    await saveSettings(true);
+    await saveSettings('test');
+  } catch (error) {
+    $('#settingsFeedback').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+handle('#reindexEmbeddingsButton', 'click', async () => {
+  const button = $('#reindexEmbeddingsButton');
+  button.disabled = true;
+  try {
+    await saveSettings('reindex');
   } catch (error) {
     $('#settingsFeedback').textContent = error.message;
   } finally {

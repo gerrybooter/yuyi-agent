@@ -369,6 +369,7 @@
         <div class="checkbox-group">
           <label class="checkbox-label"><input id="rememberKeyInput" type="checkbox"><span data-i18n="lbl_remember_key">将密钥保存在本机（data/settings.json）</span></label>
           <label class="checkbox-label"><input id="jsonModeInput" type="checkbox" checked><span data-i18n="lbl_json_mode">服务端支持 JSON 模式（用于结构化记忆抽取）</span></label>
+          <label class="checkbox-label"><input id="llmMemorySelectorInput" type="checkbox"><span data-i18n="lbl_llm_selector">启用 LLM 语义挑选记忆（复用当前对话模型按语境精选 0–5 条记忆，免额外密钥）</span></label>
         </div>
         <details class="optional-embed-box">
           <summary data-i18n="embed_summary">可选：独立 Embedding 向量检索（留空则自动用本地匹配兜底）</summary>
@@ -376,11 +377,15 @@
             <input id="embeddingBaseUrlInput" type="url" placeholder="例如 https://api.siliconflow.cn/v1" data-i18n-placeholder="ph_embed_url">
           </label>
           <label><span data-i18n="lbl_embed_model">Embedding 模型名称</span>
-            <input id="embeddingModelInput" placeholder="例如 BAAI/bge-m3（留空不启用）" data-i18n-placeholder="ph_embed_model" autocomplete="off">
+            <input id="embeddingModelInput" placeholder="例如 BAAI/bge-m3 或 Qwen/Qwen3-Embedding-0.6B（留空不启用）" data-i18n-placeholder="ph_embed_model" autocomplete="off">
           </label>
           <label><span data-i18n="lbl_embed_key">Embedding 专用密钥（留空则复用主密钥）</span>
             <input id="embeddingApiKeyInput" type="password" placeholder="留空复用上方主密钥" data-i18n-placeholder="ph_embed_key_new" autocomplete="new-password">
           </label>
+          <div class="embed-actions-row">
+            <button type="button" id="reindexEmbeddingsButton" class="subtle-button" data-i18n="btn_reindex_embed">保存并补算当前空间旧记忆向量</button>
+            <small class="field-hint" data-i18n="hint_reindex_embed">接入向量模型后点此按钮，把已有旧记忆全部补齐向量。</small>
+          </div>
         </details>
       </div>
       <p id="settingsFeedback" class="feedback" role="status"></p>

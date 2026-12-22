@@ -6,7 +6,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .config import Settings
-from .models import WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput, ProactiveCheckInput
+from .models import WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput, ProactiveCheckInput, ReindexEmbeddingsInput
 from .store import Store, uid
 from .provider import Provider, ProviderError
 from .service import ChatService
@@ -219,6 +219,10 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/memories")
     def list_memories(wid: str):
         return service.memory.list(wid)
+
+    @app.post("/api/workspaces/{wid}/memories/reindex-embeddings")
+    def reindex_embeddings(wid: str, payload: ReindexEmbeddingsInput | None = None):
+        return service.reindex_embeddings(wid, force=bool(payload.force) if payload else False)
 
     @app.get("/api/workspaces/{wid}/timeline")
     def read_timeline(wid: str):

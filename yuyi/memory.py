@@ -122,6 +122,9 @@ def episode_admission_draw(seed: str, memory: dict) -> float:
     return int.from_bytes(digest[:4], "big") / (1 << 32)
 
 
+VECTOR_COSINE_FLOOR = 0.35  # 稠密向量余弦死区下限（过滤 bge-m3 / qwen3-embedding 无关句子的基线余弦噪声）
+
+
 def relevance(query, memory, query_embedding=None):
     q = normalized(query)
     qgrams = Counter(q[i:i+2] for i in range(len(q)-1))
@@ -139,37 +142,38 @@ def relevance(query, memory, query_embedding=None):
     meaningful_ratio = meaningful_shared / max(1, min(len(qgrams), len(merged_grams))) if qgrams and merged_grams else 0.0
     qtags = set(topic_tags(query))
     mtags = set(memory.get("topics", [])) | set(topic_tags(memory.get("scope", "")))
-    # 共享“难过/紧张”不足以证明是同一话题，避免把旧情绪经历硬带进来。
-    specific_q = qtags - {"情绪", "交流"}
-    specific_m = mtags - {"情绪", "交流"}
-    topical = len(specific_q & specific_m) / max(1, len(specific_q)) if specific_q else 0.0
-    base_rel = min(1.0, 0.65 * lexical + 0.35 * topical)
-    if query_embedding and memory.get("embedding"):
+    has_vector = bool(query_embedding and memory.get("embedding"))
+    if has_vector:
+        # 接入向量模型时由语义向量主导（辅以专有名词字面加分），不再使用宽泛大类词表硬加分。
         semantic = cosine_similarity(query_embedding, memory["embedding"])
-        # 保留主题门槛约束，防止纯情绪句靠向量余弦误召回无关旧经历。
-        if not specific_q and lexical < 0.08 and semantic < 0.62:
-            combined = base_rel
-        elif specific_q and specific_m and not (specific_q & specific_m) and lexical < 0.12 and semantic < 0.68:
-            combined = base_rel
-        else:
-            combined = min(1.0, 0.55 * semantic + 0.45 * base_rel)
+        semantic_adj = max(0.0, (semantic - VECTOR_COSINE_FLOOR) / (1.0 - VECTOR_COSINE_FLOOR))
+        combined = min(1.0, max(semantic_adj, 0.85 * semantic_adj + 0.30 * lexical))
     else:
-        combined = base_rel
+        # 无向量时的离线/本地词表兜底路径；共享“难过/紧张”不足以证明是同一话题。
+        specific_q = qtags - {"情绪", "交流"}
+        specific_m = mtags - {"情绪", "交流"}
+        topical = len(specific_q & specific_m) / max(1, len(specific_q)) if specific_q else 0.0
+        combined = min(1.0, 0.65 * lexical + 0.35 * topical)
     # 交流方式只有在适用场景才生效，避免每轮都注入同一条习惯。
     if memory["kind"] == "habit":
         if memory.get("scope") in {"general", "全局", "所有交流"}:
             return max(0.5, combined)
         if "情绪" in qtags and ("情绪" in mtags or "交流" in mtags):
             return max(0.7, combined)
-    # 巩固出的印象与牵挂在命中同一具体生活主题时优先参与隐式背景。
-    if memory["kind"] == "impression" and specific_q and (specific_q & specific_m):
-        return max(0.48, combined)
-    # AI 自身连续记忆在命中实词实体或具体生活主题时保留足够召回分（剔除虚词误命中，兼容长句改写）。
-    if memory["kind"] == "agent_stance" and (
-        lexical >= 0.08
-        or (meaningful_shared >= 2 and meaningful_ratio >= 0.07)
-        or (specific_q and (specific_q & specific_m))
-    ):
+    if not has_vector:
+        specific_q = qtags - {"情绪", "交流"}
+        specific_m = mtags - {"情绪", "交流"}
+        # 无向量时，巩固出的印象在命中同一具体生活主题时优先参与隐式背景。
+        if memory["kind"] == "impression" and specific_q and (specific_q & specific_m):
+            return max(0.48, combined)
+        # 无向量时，AI 自身连续记忆在命中实词实体或具体生活主题时保留足够召回分。
+        if memory["kind"] == "agent_stance" and (
+            lexical >= 0.08
+            or (meaningful_shared >= 2 and meaningful_ratio >= 0.07)
+            or (specific_q and (specific_q & specific_m))
+        ):
+            return max(0.28, combined)
+    elif memory["kind"] == "agent_stance" and (lexical >= 0.12 or (meaningful_shared >= 2 and meaningful_ratio >= 0.10)):
         return max(0.28, combined)
     return combined
 
@@ -941,6 +945,179 @@ class MemoryEngine:
         with self.store.connect() as db:
             for memory in chosen:
                 db.execute("UPDATE memories SET retrieval_count=retrieval_count+1,last_retrieved=? WHERE id=? AND workspace_id=?", (at, memory["id"], workspace_id))
+        return text, chosen
+
+    def prepare_llm_selector_candidates(
+        self,
+        workspace_id: str,
+        query: str,
+        *,
+        exclude_message_id: str | None = None,
+        query_embedding=None,
+        episode_admission_seed: str | None = None,
+        session_id: str | None = None,
+        cooldown_turns: int = SESSION_RECALL_COOLDOWN_TURNS,
+        cooldown_hours: float = SESSION_RECALL_COOLDOWN_HOURS,
+        max_active: int = 40,
+        max_archived: int = 20,
+    ) -> dict:
+        """路线 B：先严格执行生命周期闸门（活跃/冷却/概率淡出/防回声），再把合规候选目录交给 LLM 精选。"""
+        self.maintain(workspace_id)
+        at = self.store.now(workspace_id)
+        all_memories = self.list(workspace_id)
+        explicit_recall = is_explicit_recall_query(query)
+        fade_episodes = episode_admission_seed is not None and not explicit_recall
+        cooled_ids: set[str] = set()
+        if session_id and not explicit_recall and cooldown_turns > 0:
+            turn_index = self.next_turn_index(workspace_id, session_id)
+            cooled_ids = self._active_cooldown_ids(
+                workspace_id, session_id, turn_index, at, cooldown_turns, cooldown_hours,
+            )
+        suppressed_counts = {
+            "inactive": 0,
+            "same_turn_or_echo": 0,
+            "low_relevance": 0,
+            "episode_fade": 0,
+            "session_cooldown": 0,
+            "budget_trimmed": 0,
+        }
+        suppressed_samples: list[dict] = []
+        active_pool: list[dict] = []
+        archived_pool: list[dict] = []
+        for memory in all_memories:
+            if memory["status"] == "archived":
+                if normalized(query) != normalized(memory["content"]):
+                    memory["relevance"] = round(relevance(query, memory, query_embedding=query_embedding), 4)
+                    archived_pool.append(memory)
+                continue
+            if memory["status"] != "active":
+                suppressed_counts["inactive"] += 1
+                continue
+            if normalized(query) == normalized(memory["content"]):
+                suppressed_counts["same_turn_or_echo"] += 1
+                continue
+            if exclude_message_id:
+                older = self.store.one(
+                    "SELECT id FROM memory_sources WHERE memory_id=? AND message_id!=? LIMIT 1",
+                    (memory["id"], exclude_message_id),
+                )
+                if not older:
+                    suppressed_counts["same_turn_or_echo"] += 1
+                    continue
+            if memory["kind"] != "habit" and not explicit_recall and memory["id"] in cooled_ids:
+                suppressed_counts["session_cooldown"] += 1
+                suppressed_samples.append({
+                    "id": memory["id"],
+                    "kind": memory["kind"],
+                    "content": memory["content"][:60],
+                    "gate": "session_cooldown",
+                    "detail": f"同会话近 {cooldown_turns} 轮（{cooldown_hours:g}h 内）已交付过，避免重复提及",
+                })
+                continue
+            retention = strength(memory, at)
+            if fade_episodes and memory["kind"] == "episode":
+                probability = episode_admission_probability(retention)
+                if episode_admission_draw(episode_admission_seed, memory) >= probability:
+                    suppressed_counts["episode_fade"] += 1
+                    suppressed_samples.append({
+                        "id": memory["id"],
+                        "kind": memory["kind"],
+                        "content": memory["content"][:60],
+                        "gate": "episode_fade",
+                        "detail": f"保持强度 {retention:.3f}，准入概率 {probability:.2f} 本轮随机淡出",
+                    })
+                    continue
+                memory["admission_probability"] = probability
+            memory["relevance"] = round(relevance(query, memory, query_embedding=query_embedding), 4)
+            memory["recalled_from_archive"] = False
+            active_pool.append(memory)
+
+        if len(active_pool) > max_active:
+            active_pool.sort(
+                key=lambda m: (m["kind"] == "habit", m["relevance"], m["importance"], m["strength"]),
+                reverse=True,
+            )
+            active_pool = active_pool[:max_active]
+        if len(archived_pool) > max_archived:
+            archived_pool.sort(key=lambda m: (m["relevance"], m["importance"], m["updated_at"]), reverse=True)
+            archived_pool = archived_pool[:max_archived]
+
+        return {
+            "at": at,
+            "explicit_recall": explicit_recall,
+            "cooled_ids_count": len(cooled_ids),
+            "active_pool": active_pool,
+            "archived_pool": archived_pool,
+            "suppressed_counts": suppressed_counts,
+            "suppressed_samples": suppressed_samples,
+        }
+
+    def finalize_llm_selection(
+        self,
+        workspace_id: str,
+        prepared: dict,
+        selection,
+        *,
+        budget: int = CONTEXT_BYTES,
+        report: dict | None = None,
+    ) -> tuple[str, list[dict]]:
+        """校验 LLM 选出的 ID 白名单、按预算装包并更新检索计数（绝不自强化）。"""
+        at = prepared["at"]
+        active_by_id = {m["id"]: m for m in prepared["active_pool"]}
+        archived_by_id = {m["id"]: m for m in prepared["archived_pool"]}
+        suppressed_counts = dict(prepared["suppressed_counts"])
+        suppressed_samples = list(prepared["suppressed_samples"])
+
+        picked: list[dict] = []
+        seen: set[str] = set()
+        for mid in (selection.selected_ids or []):
+            if mid in active_by_id and mid not in seen:
+                mem = dict(active_by_id[mid])
+                mem["recalled_from_archive"] = False
+                mem["score"] = round(max(0.5, mem.get("relevance", 0.0)), 4)
+                picked.append(mem)
+                seen.add(mid)
+        for mid in (selection.explicit_archive_ids or []):
+            if mid in archived_by_id and mid not in seen:
+                mem = dict(archived_by_id[mid])
+                mem["recalled_from_archive"] = True
+                mem["score"] = round(max(0.5, mem.get("relevance", 0.0)), 4)
+                picked.append(mem)
+                seen.add(mid)
+
+        for mem in prepared["active_pool"]:
+            if mem["id"] not in seen:
+                suppressed_counts["low_relevance"] += 1
+
+        text, chosen = pack(picked, budget)
+        chosen_ids = {m["id"] for m in chosen}
+        for candidate in picked:
+            if candidate["id"] not in chosen_ids:
+                suppressed_counts["budget_trimmed"] += 1
+                suppressed_samples.append({
+                    "id": candidate["id"],
+                    "kind": candidate["kind"],
+                    "content": candidate["content"][:60],
+                    "gate": "budget_trimmed",
+                    "detail": f"超出 {budget} 字节预算上限被裁剪",
+                })
+
+        if report is not None:
+            report.clear()
+            report.update({
+                "selector_mode": "llm_selector",
+                "selector_reason": (selection.reason or "").strip(),
+                "explicit_recall": bool(prepared["explicit_recall"] or any(m.get("recalled_from_archive") for m in chosen)),
+                "cooled_ids_count": prepared["cooled_ids_count"],
+                "suppressed_counts": suppressed_counts,
+                "suppressed_samples": suppressed_samples[:8],
+            })
+        with self.store.connect() as db:
+            for memory in chosen:
+                db.execute(
+                    "UPDATE memories SET retrieval_count=retrieval_count+1,last_retrieved=? WHERE id=? AND workspace_id=?",
+                    (at, memory["id"], workspace_id),
+                )
         return text, chosen
 
     def edit(self, workspace_id, memory_id, edit, embedding=None):

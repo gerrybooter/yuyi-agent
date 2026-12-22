@@ -161,14 +161,19 @@
       ph_apikey_new: '填写 API 密钥；本地免密服务可留空',
       lbl_remember_key: '将密钥保存在本机（data/settings.json）',
       lbl_json_mode: '服务端支持 JSON 模式（用于结构化记忆抽取）',
+      lbl_llm_selector: '启用 LLM 语义挑选记忆（复用当前对话模型按语境精选 0–5 条记忆，免额外密钥）',
       embed_summary: '可选：独立 Embedding 向量检索（留空则自动用本地匹配兜底）',
       lbl_embed_url: 'Embedding 接口地址（留空则复用上方基础地址）',
       ph_embed_url: '例如 https://api.siliconflow.cn/v1',
       lbl_embed_model: 'Embedding 模型名称',
-      ph_embed_model: '例如 BAAI/bge-m3（留空不启用）',
+      ph_embed_model: '例如 BAAI/bge-m3 或 Qwen/Qwen3-Embedding-0.6B（留空不启用）',
       lbl_embed_key: 'Embedding 专用密钥（留空则复用主密钥）',
       ph_embed_key_saved: '已保存专用密钥（留空保持不变）',
       ph_embed_key_new: '留空则默认复用上方主密钥',
+      btn_reindex_embed: '保存并补算当前空间旧记忆向量',
+      hint_reindex_embed: '接入向量模型后点此按钮，把已有旧记忆全部补齐向量。',
+      embed_reindexing: '配置已保存，正在为当前空间的旧记忆补算向量…',
+      embed_reindex_done: '补算完成：新增 {updated} 条向量，跳过已有 {skipped} 条（模型：{model}）。',
       btn_test_conn: '保存并测试连接',
       btn_save_settings: '保存设置',
 
@@ -256,6 +261,7 @@
       th_stage: '相处阶段：{stage}（第 {days} 天 · 已完成 {turns} 轮 · 默契 {habits} / 观点 {stances}）',
       th_scene: '特殊处理：{label} ({scene})',
       th_posture: '隐式回应姿态：{label} ({key})',
+      th_selector_mode: '记忆挑选方式：{mode}{reason}',
       th_timeline: '三层时间轴：近窗跨会话 {near} 条（24h）｜ 中期每日脚印 {mid} 天（1–14天）｜ 长期记忆 {long} 条',
       th_tail: '跨窗短期衔接：已延续最近 {n} 条同日对话',
       th_near_preview: '近24h跨窗原话：{notes}',
@@ -279,6 +285,11 @@
       init_failed: '本地服务未能加载：{msg}',
 
       maps: {
+        selectorMode: {
+          llm_selector: 'LLM 语义精选',
+          vector: '向量语义主导检索',
+          local: '本地词表与字面兜底',
+        },
         persona: { v1_calm: 'V1 平和对照', v2_banter: 'V2 电子存在者' },
         kind: {
           episode: '一段经历',
@@ -496,14 +507,19 @@
       ph_apikey_new: 'Enter API key; leave blank for keyless local server',
       lbl_remember_key: 'Save API key locally (data/settings.json)',
       lbl_json_mode: 'Server supports JSON mode (for structured memory extraction)',
+      lbl_llm_selector: 'Enable LLM Semantic Memory Selector (reuses chat model to pick 0–5 relevant items; no extra API key)',
       embed_summary: 'Optional: Dedicated Embedding API (auto-falls back to local matching when blank)',
       lbl_embed_url: 'Embedding Base URL (blank reuses main URL)',
       ph_embed_url: 'e.g. https://api.siliconflow.cn/v1',
       lbl_embed_model: 'Embedding Model Name',
-      ph_embed_model: 'e.g. BAAI/bge-m3 (blank disables)',
+      ph_embed_model: 'e.g. BAAI/bge-m3 or Qwen/Qwen3-Embedding-0.6B (blank disables)',
       lbl_embed_key: 'Embedding API Key (blank reuses main key)',
       ph_embed_key_saved: 'Dedicated key saved (blank to keep)',
       ph_embed_key_new: 'Leave blank to reuse main API key',
+      btn_reindex_embed: 'Save & Backfill Vectors for Existing Memories',
+      hint_reindex_embed: 'Click after configuring an embedding model to compute vectors for older memories in this space.',
+      embed_reindexing: 'Settings saved. Computing vectors for existing memories…',
+      embed_reindex_done: 'Done: embedded {updated} memory item(s), skipped {skipped} already indexed ({model}).',
       btn_test_conn: 'Save & Test Connection',
       btn_save_settings: 'Save Settings',
 
@@ -590,6 +606,7 @@
       th_stage: 'Familiarity: {stage} (Day {days} · {turns} turns · {habits} habits / {stances} stances)',
       th_scene: 'Scene Guard: {label} ({scene})',
       th_posture: 'Implicit Posture: {label} ({key})',
+      th_selector_mode: 'Memory Selection: {mode}{reason}',
       th_timeline: 'Timeline: {near} near msgs (24h) | {mid} mid-term days (1–14d) | {long} long-term memories',
       th_tail: 'Cross-session tail: carried {n} recent same-day messages',
       th_near_preview: 'Near 24h cross-session msgs: {notes}',
@@ -613,6 +630,11 @@
       init_failed: 'Failed to load local service: {msg}',
 
       maps: {
+        selectorMode: {
+          llm_selector: 'LLM Semantic Selector',
+          vector: 'Vector-Dominant Retrieval',
+          local: 'Local Keyword & Bigram Fallback',
+        },
         persona: { v1_calm: 'V1 Calm Baseline', v2_banter: 'V2 Digital Partner' },
         kind: {
           episode: 'Episode',
@@ -830,14 +852,19 @@
       ph_apikey_new: 'API キーを入力（ローカル無認証は空欄可）',
       lbl_remember_key: 'API キーをローカル保存（data/settings.json）',
       lbl_json_mode: 'JSON モード有効（構造化記憶抽出に使用）',
+      lbl_llm_selector: 'LLM 意味記憶セレクターを有効化（対話モデルを再利用し 0〜5 件を厳選・追加キー不要）',
       embed_summary: '任意：専用 Embedding ベクトル検索（空欄時はローカル照合へフォールバック）',
       lbl_embed_url: 'Embedding API URL（空欄時は上を再利用）',
       ph_embed_url: '例：https://api.siliconflow.cn/v1',
       lbl_embed_model: 'Embedding モデル名',
-      ph_embed_model: '例：BAAI/bge-m3（空欄で無効）',
+      ph_embed_model: '例：BAAI/bge-m3 や Qwen/Qwen3-Embedding-0.6B（空欄で無効）',
       lbl_embed_key: 'Embedding 専用キー（空欄時は主キーを再利用）',
       ph_embed_key_saved: '専用キー保存済み（空欄で維持）',
       ph_embed_key_new: '空欄で上の主キーを再利用',
+      btn_reindex_embed: '保存して既存記憶のベクトルを一括補完',
+      hint_reindex_embed: 'Embedding モデル設定後にクリックすると、既存記憶へベクトルを付与します。',
+      embed_reindexing: '設定を保存しました。既存記憶のベクトルを計算中…',
+      embed_reindex_done: '補完完了：新規 {updated} 件計算、既存 {skipped} 件スキップ（モデル：{model}）。',
       btn_test_conn: '保存して接続テスト',
       btn_save_settings: '設定を保存',
 
@@ -924,6 +951,7 @@
       th_stage: '親密度段階：{stage}（{days}日目 · {turns}ターン · 習慣 {habits} / 見解 {stances}）',
       th_scene: 'シーン制御：{label} ({scene})',
       th_posture: '暗黙応答姿勢：{label} ({key})',
+      th_selector_mode: '記憶選択方式：{mode}{reason}',
       th_timeline: '三層時間軸：直近 {near}件（24h）｜ 中期 {mid}日（1–14日）｜ 長期記憶 {long}件',
       th_tail: 'クロスセッション接続：同日の直近 {n} 件を継続',
       th_near_preview: '直近24hクロスセッション原文：{notes}',
@@ -947,6 +975,11 @@
       init_failed: 'ローカルサービスの読み込みに失敗しました：{msg}',
 
       maps: {
+        selectorMode: {
+          llm_selector: 'LLM 意味セレクター',
+          vector: 'ベクトル主導検索',
+          local: 'ローカル語彙フォールバック',
+        },
         persona: { v1_calm: 'V1 穏やか対照', v2_banter: 'V2 デジタル対話パートナー' },
         kind: {
           episode: 'エピソード',

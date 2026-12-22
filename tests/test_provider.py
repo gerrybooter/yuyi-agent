@@ -413,5 +413,124 @@ def test_identity_overrides_legacy_persona_and_preserves_compound_questions(mode
     assert messages[-1]["content"] == question
 
 
+def test_vector_dominant_scoring_suppresses_broad_topic_noise_and_reindex_backfills(tmp_path):
+    def fake_vec(text: str):
+        if any(w in text for w in ("红色", "酒红")):
+            return [1.0, 0.0, 0.0]
+        if any(w in text for w in ("游戏", "通关")):
+            return [0.28, 0.96, 0.0]  # 与红色夹角余弦 0.28（低于 0.35 死区，虽同属“兴趣”但不应误召回）
+        return [0.0, 0.0, 1.0]
+
+    def handler(request):
+        body = json.loads(request.content)
+        if request.url.path.endswith("/embeddings"):
+            data = [{"index": idx, "embedding": fake_vec(t)} for idx, t in enumerate(body["input"])]
+            return httpx.Response(200, json={"data": data, "usage": {"prompt_tokens": 10}})
+        if "response_format" in body:
+            text = json.loads(body["messages"][-1]["content"])["current_user_text"]
+            if "红色" in text:
+                mems = [{"key": "color", "content": "喜欢红色", "evidence_quote": text, "kind": "fact", "importance": 0.6, "topics": ["兴趣"]}]
+            else:
+                mems = []
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"memories": mems}, ensure_ascii=False)}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "收到。"}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        wid, s1 = setup(client)
+        # 1) 先在未配向量模型时写入旧记忆（模拟已有老库：embedding_json 为 NULL）
+        client.post(f"/api/workspaces/{wid}/sessions/{s1}/chat", json={"content": "我喜欢红色", "request_id": uid()}).raise_for_status()
+        old_mem = client.get(f"/api/workspaces/{wid}/memories").json()[0]
+        assert old_mem["embedding"] is None
+
+        # 2) 配置 Embedding 并一键补算旧记忆向量
+        client.put("/api/settings", json={
+            "provider": "api",
+            "base_url": "https://model.example/v1",
+            "model": "test-chat",
+            "embedding_base_url": "https://embed.example/v1",
+            "embedding_model": "BAAI/bge-m3",
+            "json_mode": True,
+        }).raise_for_status()
+        reindexed = client.post(f"/api/workspaces/{wid}/memories/reindex-embeddings", json={"force": False}).raise_for_status().json()
+        assert reindexed == {"updated": 1, "skipped": 0, "total": 1, "model": "BAAI/bge-m3"}
+        reindexed_again = client.post(f"/api/workspaces/{wid}/memories/reindex-embeddings", json={"force": False}).raise_for_status().json()
+        assert reindexed_again["updated"] == 0 and reindexed_again["skipped"] == 1
+
+        # 3) 聊“玩游戏”（虽同属粗大类“兴趣”，但有向量后由语义向量主导，绝不误拉“喜欢红色”）
+        s2 = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "聊游戏"}).json()["id"]
+        res_game = client.post(f"/api/workspaces/{wid}/sessions/{s2}/chat", json={"content": "每天玩游戏比上班舒服", "request_id": uid()}).raise_for_status().json()
+        assert res_game["debug"]["selected_memories"] == []
+        assert res_game["debug"]["retrieval_report"]["selector_mode"] == "vector"
+
+        # 4) 聊“酒红”语义高度相近，准确召回“喜欢红色”
+        res_red = client.post(f"/api/workspaces/{wid}/sessions/{s2}/chat", json={"content": "这件酒红大衣挺帅", "request_id": uid()}).raise_for_status().json()
+        assert any("喜欢红色" in m["content"] for m in res_red["debug"]["selected_memories"])
+
+
+def test_llm_memory_selector_picks_relevant_rejects_hallucinated_ids_and_recalls_archive(tmp_path):
+    def handler(request):
+        body = json.loads(request.content)
+        sys_msg = body["messages"][0]["content"]
+        if "response_format" in body and "记忆准入挑选员" in sys_msg:
+            payload = json.loads(body["messages"][-1]["content"])
+            q = payload["current_user_text"]
+            active = payload["active_candidates"]
+            archived = payload["archived_candidates"]
+            if "上班" in q:
+                work_ids = [m["id"] for m in active if "实习" in m["content"]]
+                # 刻意掺入一个编造 ID，检验服务端白名单过滤
+                resp = {"selected_ids": work_ids + ["hallucinated-fake-id"], "explicit_archive_ids": [], "reason": "上班无聊与实习任务多直接相关，排除无关的喜欢红色"}
+            elif "那道菜" in q:
+                arch_ids = [m["id"] for m in archived if "白切鸡" in m["content"]]
+                resp = {"selected_ids": [], "explicit_archive_ids": arch_ids, "reason": "用户在追问归档过的餐馆菜品"}
+            else:
+                resp = {"selected_ids": [], "explicit_archive_ids": [], "reason": "无自然关联记忆"}
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(resp, ensure_ascii=False)}}]})
+        if "response_format" in body:
+            text = json.loads(body["messages"][-1]["content"])["current_user_text"]
+            mems = []
+            if "红色" in text:
+                mems.append({"key": "color", "content": "喜欢红色", "evidence_quote": text, "kind": "fact", "importance": 0.6, "topics": ["兴趣"]})
+            elif "实习" in text:
+                mems.append({"key": "intern", "content": "实习任务很重、感觉紧迫", "evidence_quote": text, "kind": "fact", "importance": 0.75, "topics": ["工作"]})
+            elif "白切鸡" in text:
+                mems.append({"key": "chicken", "content": "在巷子线下店吃过白切鸡", "evidence_quote": text, "kind": "episode", "importance": 0.2, "topics": ["饮食"]})
+            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"memories": mems}, ensure_ascii=False)}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "嗯，明白。"}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        wid, s1 = setup(client)
+        client.put("/api/settings", json={
+            "provider": "api",
+            "base_url": "https://model.example/v1",
+            "model": "test-chat",
+            "llm_memory_selector": True,
+            "json_mode": True,
+        }).raise_for_status()
+        assert client.get("/api/settings").json()["llm_memory_selector"] is True
+
+        client.post(f"/api/workspaces/{wid}/sessions/{s1}/chat", json={"content": "我喜欢红色", "request_id": uid()}).raise_for_status()
+        client.post(f"/api/workspaces/{wid}/sessions/{s1}/chat", json={"content": "最近实习任务很多，觉得很紧迫", "request_id": uid()}).raise_for_status()
+        client.post(f"/api/workspaces/{wid}/sessions/{s1}/chat", json={"content": "午饭在巷子店吃了白切鸡", "request_id": uid()}).raise_for_status()
+
+        # 推进 25 天让低重要度“白切鸡”自然归档
+        client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 25}).raise_for_status()
+
+        s2 = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "LLM语义挑选验证"}).json()["id"]
+        # 1) 聊“上班无聊”：精准挑出“实习”，跳过“喜欢红色”，过滤编造 ID，且走 memory_select 阶段
+        r1 = client.post(f"/api/workspaces/{wid}/sessions/{s2}/chat", json={"content": "感觉每天上班很无聊", "request_id": uid()}).raise_for_status().json()
+        assert len(r1["debug"]["selected_memories"]) == 1
+        assert "实习" in r1["debug"]["selected_memories"][0]["content"]
+        assert r1["debug"]["retrieval_report"]["selector_mode"] == "llm_selector"
+        assert any(c["stage"] == "memory_select" for c in r1["debug"]["calls"])
+
+        # 2) 不带“你还记得”硬编码词也能由 LLM 识别回溯归档中的“白切鸡”
+        r2 = client.post(f"/api/workspaces/{wid}/sessions/{s2}/chat", json={"content": "上次巷子里那道菜叫啥来着？", "request_id": uid()}).raise_for_status().json()
+        assert len(r2["debug"]["selected_memories"]) == 1
+        assert "白切鸡" in r2["debug"]["selected_memories"][0]["content"]
+        assert r2["debug"]["selected_memories"][0]["recalled_from_archive"] is True
+
+
+
 
 
