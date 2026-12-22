@@ -131,6 +131,17 @@ class Store:
               updated_at TEXT NOT NULL,
               UNIQUE(workspace_id, day_key));
             CREATE INDEX IF NOT EXISTS timeline_footprints_scope ON timeline_footprints(workspace_id,day_key);
+            CREATE TABLE IF NOT EXISTS digital_life_notes (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id),
+              day_key TEXT NOT NULL,
+              source_name TEXT NOT NULL,
+              source_title TEXT NOT NULL,
+              source_url TEXT NOT NULL,
+              summary TEXT NOT NULL,
+              thought TEXT NOT NULL,
+              created_at TEXT NOT NULL);
+            CREATE INDEX IF NOT EXISTS digital_life_scope ON digital_life_notes(workspace_id,day_key,created_at);
             """)
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:

@@ -59,6 +59,7 @@ class Settings:
             "temperature": _parse_optional_temperature(os.getenv("YUYI_TEMPERATURE"), 0.7),
             "proactive_enabled": True,
             "llm_memory_selector": False,
+            "digital_life_enabled": False,
             "json_mode": True,
             "remember_key": False,
         }

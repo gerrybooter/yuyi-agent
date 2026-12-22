@@ -72,8 +72,16 @@ def run_condition(
         service.memory.maintain(wid, 0)
 
     probe_outputs = []
+    use_embed = config.get("provider") == "api" and bool((config.get("embedding_model") or "").strip())
     for index, probe in enumerate(traj["probes"]):
         query = probe["query"]
+        query_emb = None
+        if use_embed and cond_key in {"flat_retrieval", "lifecycle"}:
+            try:
+                vecs = provider.embed(wid, uid(), [query], config)
+                query_emb = vecs[0] if vecs else None
+            except Exception:
+                query_emb = None
         if cond_key == "summary":
             records = [m for m in service.memory.list(wid) if m["status"] == "active"]
             ws_row = store.workspace(wid)
@@ -93,7 +101,7 @@ def run_condition(
             ]
             scored = []
             for m in memories:
-                rel = relevance(query, m)
+                rel = relevance(query, m, query_embedding=query_emb)
                 if rel >= 0.13:
                     m["relevance"] = round(rel, 4)
                     scored.append(m)
@@ -102,7 +110,7 @@ def run_condition(
         else:
             probe_seed = f"{seed}:{traj['id']}:{index}" if smooth_episode_fade else None
             _, selected = service.memory.retrieve(
-                wid, query, budget=CONTEXT_BYTES, episode_admission_seed=probe_seed,
+                wid, query, budget=CONTEXT_BYTES, query_embedding=query_emb, episode_admission_seed=probe_seed,
             )
             context = format_memory_for_reply(selected, budget=CONTEXT_BYTES)
 

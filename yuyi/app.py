@@ -6,7 +6,10 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from .config import Settings
-from .models import WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput, ProactiveCheckInput, ReindexEmbeddingsInput
+from .models import (
+    WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput,
+    ProactiveCheckInput, ReindexEmbeddingsInput, DigitalLifeRefreshInput,
+)
 from .store import Store, uid
 from .provider import Provider, ProviderError
 from .service import ChatService
@@ -105,6 +108,7 @@ def create_app(data_dir=None, transport=None):
             if total <= 1:
                 raise ValueError("至少需要保留一个记忆空间。")
             with store.connect() as db:
+                db.execute("DELETE FROM digital_life_notes WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM recall_ledger WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM memory_rejections WHERE workspace_id=?", (wid,))
@@ -278,6 +282,19 @@ def create_app(data_dir=None, transport=None):
     def dismiss_mind_buffer_item(wid: str, item_id: str):
         with service.locks[wid]:
             return service.proactive.dismiss(wid, item_id)
+
+    @app.get("/api/workspaces/{wid}/digital-life")
+    def list_digital_life(wid: str):
+        return service.digital_life.list_notes(wid)
+
+    @app.post("/api/workspaces/{wid}/digital-life/refresh")
+    def refresh_digital_life(wid: str, payload: DigitalLifeRefreshInput | None = None):
+        return service.refresh_digital_life(wid, force=bool(payload.force) if payload else False)
+
+    @app.delete("/api/workspaces/{wid}/digital-life/{note_id}")
+    def delete_digital_life(wid: str, note_id: str):
+        with service.locks[wid]:
+            return service.digital_life.delete_note(wid, note_id)
 
     @app.get("/api/workspaces/{wid}/changes")
     def changes(wid: str):

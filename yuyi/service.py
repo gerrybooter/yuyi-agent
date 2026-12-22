@@ -7,6 +7,7 @@ from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .proactive import MindBuffer
 from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
+from .digital_life import DigitalLifeEngine, format_digital_life_context
 
 
 def fit_text(text, budget=CONTEXT_BYTES):
@@ -49,6 +50,7 @@ class ChatService:
         self.memory = MemoryEngine(store)
         self.proactive = MindBuffer(store)
         self.timeline = TimelineEngine(store)
+        self.digital_life = DigitalLifeEngine(store)
         self.locks = defaultdict(threading.RLock)
 
     def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True, skip_extract=False):
@@ -231,14 +233,18 @@ class ChatService:
                         warnings += fp_warnings
                 familiarity = None
                 familiarity_text = ""
+                digital_life_notes = []
                 if workspace["strategy"] != "none" and persona_mode != "v1_calm":
                     familiarity = self.memory.interaction_profile(workspace_id)
                     familiarity_text = format_familiarity_context(familiarity)
+                    if config.get("digital_life_enabled", False):
+                        digital_life_notes = self.digital_life.recent_notes_for_prompt(workspace_id, at)
                 text = self.provider.reply(
                     workspace_id, payload.request_id, payload.content, recent, context, selected, config,
                     cross_session_tail=cross_session_tail,
                     familiarity_text=familiarity_text,
                     timeline_footprints=timeline_footprints,
+                    digital_life_notes=digital_life_notes,
                     now_iso=at,
                 )
                 reply_meta = self.provider.pop_reply_meta(payload.request_id) if hasattr(self.provider, "pop_reply_meta") else {}
@@ -313,6 +319,8 @@ class ChatService:
                     ],
                     "near_timeline_context": format_near_timeline(cross_session_tail, now_iso=at) if cross_session_tail else "",
                     "mid_timeline_context": format_mid_timeline(timeline_footprints, now_iso=at) if timeline_footprints else "",
+                    "digital_life_context": format_digital_life_context(digital_life_notes, now_iso=at) if digital_life_notes else "",
+                    "digital_life_ids": [n["id"] for n in digital_life_notes],
                     "timeline_footprints": [
                         {k: fp[k] for k in ["day_key", "vibe", "summary", "message_count", "source_kind"]}
                         for fp in timeline_footprints
@@ -391,6 +399,13 @@ class ChatService:
                 ChatInput(content=user_msg["content"], request_id=new_req_id),
                 config_override=config_override,
                 skip_extract=was_completed,
+            )
+
+    def refresh_digital_life(self, workspace_id: str, *, force: bool = False, config_override=None, feed_fetcher=None) -> dict:
+        with self.locks[workspace_id]:
+            config = config_override or self.settings.snapshot()
+            return self.digital_life.refresh_daily(
+                workspace_id, self.provider, config, force=force, feed_fetcher=feed_fetcher,
             )
 
     def check_proactive(

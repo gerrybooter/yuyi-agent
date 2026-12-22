@@ -101,6 +101,17 @@ class ReindexEmbeddingsInput(BaseModel):
     force: bool = False
 
 
+class DigitalLifeReflection(BaseModel):
+    """余忆读完公开资讯后写下的诚实电子见闻（不假装人类肉身出门经历）。"""
+    model_config = ConfigDict(extra="ignore")
+    summary: str = Field(min_length=1, max_length=240)
+    thought: str = Field(min_length=1, max_length=240)
+
+
+class DigitalLifeRefreshInput(BaseModel):
+    force: bool = False
+
+
 class WorkspaceCreate(BaseModel):
     name: str = Field(default="我的余忆", min_length=1, max_length=60)
     strategy: Literal["lifecycle", "summary", "none"] = "lifecycle"
@@ -133,5 +144,6 @@ class SettingsInput(BaseModel):
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
     proactive_enabled: bool = True
     llm_memory_selector: bool = False
+    digital_life_enabled: bool = False
     remember_key: bool = False
     json_mode: bool = True

@@ -766,6 +766,27 @@ async function selectSession(id, keepInput = false) {
   syncComposerState();
   if (!state.inFlight.has(sid)) {
     checkProactive(false).catch(() => {});
+    checkDigitalLife(false).catch(() => {});
+  }
+}
+
+async function checkDigitalLife(force = false) {
+  if (!state.workspace) return;
+  if (!force && (state.workspace.strategy === 'none' || !state.settings.digital_life_enabled)) return;
+  const wid = state.workspace.id;
+  const res = await api(`/api/workspaces/${wid}/digital-life/refresh`, {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+  });
+  if (state.workspace?.id !== wid) return;
+  if ($('#digitalLifeStatus') && res.reason) {
+    $('#digitalLifeStatus').textContent = res.reason;
+  }
+  if (force) {
+    toast(res.reason || tr('dlife_refreshed'), res.action === 'FAILED');
+    if ($('#researchView') && !$('#researchView').hidden) {
+      await loadResearch();
+    }
   }
 }
 
@@ -1179,13 +1200,44 @@ function bufferCardNode(item) {
   return card;
 }
 
+function digitalLifeCardNode(note) {
+  const card = el('div', '', 'buffer-card');
+  const head = el('div', '', 'buffer-head');
+  const titleWrap = el('div', '', 'dlife-title-wrap');
+  titleWrap.append(el('strong', note.source_title));
+  head.append(titleWrap, el('span', `${note.day_key} · ${note.source_name}`, 'buffer-pill'));
+  card.append(head, el('p', note.thought || note.summary, 'buffer-summary'));
+  if (note.summary && note.summary !== note.thought) {
+    card.append(el('small', tr('dlife_summary_prefix', { summary: note.summary }), 'buffer-meta'));
+  }
+  const foot = el('div', '', 'dlife-card-foot');
+  if (note.source_url && /^https?:\/\//i.test(note.source_url)) {
+    const link = el('a', tr('dlife_source_link'), 'dlife-source-link');
+    link.href = note.source_url;
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    foot.append(link);
+  }
+  const delBtn = el('button', tr('dlife_delete'), 'subtle-button buffer-dismiss');
+  delBtn.type = 'button';
+  delBtn.addEventListener('click', async () => {
+    await api(path(`/digital-life/${note.id}`), { method: 'DELETE' });
+    await loadResearch();
+    toast(tr('dlife_deleted'));
+  });
+  foot.append(delBtn);
+  card.append(foot);
+  return card;
+}
+
 async function loadResearch() {
   const debugQuery = state.inspectedTurnId ? `?turn_id=${encodeURIComponent(state.inspectedTurnId)}` : '';
-  const [stats, changes, debug, buffer] = await Promise.all([
+  const [stats, changes, debug, buffer, digitalNotes] = await Promise.all([
     api(path('/stats')),
     api(path('/changes')),
     api(path(`/sessions/${state.session.id}/debug${debugQuery}`)),
     api(path('/mind-buffer')),
+    api(path('/digital-life')),
   ]);
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
   const values = [
@@ -1206,6 +1258,7 @@ async function loadResearch() {
   if (debug?.memory_context) ctxSections.push(debug.memory_context);
   if (debug?.near_timeline_context) ctxSections.push(`${tr('ctx_block_near')}\n${debug.near_timeline_context}`);
   if (debug?.mid_timeline_context) ctxSections.push(`${tr('ctx_block_mid')}\n${debug.mid_timeline_context}`);
+  if (debug?.digital_life_context) ctxSections.push(`${tr('ctx_block_dlife')}\n${debug.digital_life_context}`);
   $('#contextText').textContent = ctxSections.length ? ctxSections.join('\n\n') : tr('ctx_none');
   $('#contextMeta').textContent = debug
     ? tr('ctx_meta_fmt', {
@@ -1304,6 +1357,10 @@ async function loadResearch() {
   });
   $('#mindBufferList').replaceChildren(...buffer.map((item) => bufferCardNode(item)));
   if (!buffer.length) $('#mindBufferList').append(el('p', tr('empty_buffer'), 'muted'));
+  if ($('#digitalLifeList')) {
+    $('#digitalLifeList').replaceChildren(...digitalNotes.map((note) => digitalLifeCardNode(note)));
+    if (!digitalNotes.length) $('#digitalLifeList').append(el('p', tr('empty_dlife'), 'muted'));
+  }
   $('#changeList').replaceChildren(...changes.map((change) => changeNode(change)));
   if (!changes.length) $('#changeList').append(el('p', tr('empty_changes'), 'muted'));
 }
@@ -1313,6 +1370,7 @@ async function openSettings() {
   $('#providerInput').value = state.settings.provider;
   $('#personaModeInput').value = state.settings.persona_mode === 'v1_calm' ? 'v1_calm' : 'v2_banter';
   $('#proactiveEnabledInput').checked = state.settings.proactive_enabled !== false;
+  $('#digitalLifeEnabledInput').checked = Boolean(state.settings.digital_life_enabled);
   $('#baseUrlInput').value = state.settings.base_url;
   $('#modelInput').value = state.settings.model;
   $('#temperatureInput').value =
@@ -1344,6 +1402,7 @@ async function saveSettings(mode = 'close') {
       persona_mode: $('#personaModeInput').value,
       proactive_enabled: $('#proactiveEnabledInput').checked,
       llm_memory_selector: $('#llmMemorySelectorInput').checked,
+      digital_life_enabled: $('#digitalLifeEnabledInput').checked,
       base_url: $('#baseUrlInput').value.trim(),
       model: $('#modelInput').value.trim(),
       temperature: rawTemp === '' ? null : Number(rawTemp),
@@ -1537,6 +1596,15 @@ handle('#maintenanceButton', 'click', async () => {
   toast(tr('maintain_done', { n: result.archived.length }));
 });
 handle('#proactiveCheckButton', 'click', () => checkProactive(true));
+handle('#digitalLifeRefreshButton', 'click', async () => {
+  const btn = $('#digitalLifeRefreshButton');
+  btn.disabled = true;
+  try {
+    await checkDigitalLife(true);
+  } finally {
+    btn.disabled = false;
+  }
+});
 handle('#demoButton', 'click', async () => {
   if (state.busy) return;
   lock(true);

@@ -316,6 +316,18 @@
             <section class="advanced-section">
               <div class="panel-head">
                 <div class="advanced-title-wrap">
+                  <h3 data-i18n="panel_dlife_title">今日电子见闻（Digital Life · 公开资讯）</h3>
+                  <span class="extension-badge" data-i18n="ext_badge_optional">可选扩展 · 可在设置中关闭</span>
+                </div>
+                <button type="button" id="digitalLifeRefreshButton" class="subtle-button" data-i18n="btn_dlife_refresh">去翻一篇今日新鲜事</button>
+              </div>
+              <p id="digitalLifeStatus" class="panel-desc" data-i18n="dlife_default_desc">无需本机权限也不假装人类出门；每日从公开 RSS 源随手翻看 1 篇科技/文化短讯，以诚实 AI 视角记下感想，聊得上茬时自然分享。</p>
+              <div id="digitalLifeList" class="mind-buffer-list"></div>
+            </section>
+
+            <section class="advanced-section">
+              <div class="panel-head">
+                <div class="advanced-title-wrap">
                   <h3 data-i18n="panel_buffer_title">思维缓冲区与主动门控（Mind Buffer / NO_REPLY）</h3>
                   <span class="extension-badge" data-i18n="ext_badge_optional">可选扩展 · 可在设置中关闭</span>
                 </div>
@@ -352,6 +364,7 @@
         </select>
       </label>
       <label class="checkbox-label"><input id="proactiveEnabledInput" type="checkbox" checked><span data-i18n="lbl_proactive">允许跨时段主动轻追问未完结事项（不合适时自动保持 NO_REPLY 沉默）</span></label>
+      <label class="checkbox-label"><input id="digitalLifeEnabledInput" type="checkbox"><span data-i18n="lbl_dlife">允许余忆每日自动翻看公开资讯并记下「今日电子见闻」（仅 V2 生效，对照实验时可关闭）</span></label>
       <div id="apiFields">
         <label><span data-i18n="lbl_base_url">接口基础地址</span>
           <input id="baseUrlInput" type="url" placeholder="例如 https://api.deepseek.com" data-i18n-placeholder="ph_base_url">

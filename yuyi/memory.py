@@ -122,7 +122,7 @@ def episode_admission_draw(seed: str, memory: dict) -> float:
     return int.from_bytes(digest[:4], "big") / (1 << 32)
 
 
-VECTOR_COSINE_FLOOR = 0.35  # 稠密向量余弦死区下限（过滤 bge-m3 / qwen3-embedding 无关句子的基线余弦噪声）
+VECTOR_COSINE_FLOOR = 0.46  # 稠密向量余弦死区下限（依据 bge-m3 实测：中文无关句多落在 0.38–0.46，真实相关句多 >= 0.52）
 
 
 def relevance(query, memory, query_embedding=None):

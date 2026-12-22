@@ -2113,6 +2113,25 @@ dialog .checkbox-label input {
   margin-top: 2px;
 }
 
+.dlife-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.dlife-source-link {
+  font-size: 12px;
+  color: var(--accent);
+  text-decoration: none;
+  font-weight: 550;
+}
+
+.dlife-source-link:hover {
+  text-decoration: underline;
+}
+
 .proactive-tag {
   display: inline-block;
   margin-top: 6px;
