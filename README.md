@@ -1,89 +1,76 @@
 [English](README.md) | [日本語](README.ja.md) | [中文](README.zh-CN.md)
 
-# Yuyi Agent (余忆)
+# Yuyi Agent · 余忆
 
-A local, reproducible research prototype for **long-term multi-session conversational LLM agents** focused on **selective memory lifecycle management and conversational restraint** (v0.2.0).
+**When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-Without fine-tuning base model weights or introducing artificial affection scores, Yuyi separates immutable raw dialogue logs from structured external memory and investigates how *what persists, how memories fade or consolidate across sessions, and how memories are restrained in expression* affect multi-session continuity and conversational naturalness.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.3.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
 
----
+![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
-## Core Architecture
+## Try it locally
 
-Yuyi organizes external memory around three controllable pillars designed for reproducible multi-session evaluation:
+On Windows, double-click **启动余忆.cmd**. The launcher sets up a virtual environment, starts the local server and opens a browser. For manual setup, use Python 3.11 or later.
 
-1. **Selective Memory Lifecycle**
-   - **Separated Raw Logs & Structured Memory (SQLite3):** Immutable raw utterances (`messages`) are stored strictly apart from structured memory items (`memories`: `episode`, `fact`, `habit`, `impression`).
-   - **Importance-Differentiated Decay & Soft Archiving:** Retention strength decays exponentially over elapsed time with importance-scaled half-lives. Items falling below the archive threshold (`0.18`) exit routine retrieval without deleting raw history, and remain recoverable upon explicit user queries (*"Do you still remember...?"*).
-   - **Smooth Probabilistic Fading:** Single episodes in the transition band (`0.18–0.45`) enter routine retrieval with a smooth, hash-seeded reproducible probability rather than an abrupt binary cutoff.
-   - **Independent-Event Reinforcement & Consolidation:** System retrieval increments counters only and *never* self-reinforces. Strength grows only when the user independently revisits an item after a meaningful elapsed time gap (≥12h, unaffected by opening a new chat window immediately); repeated independent episodes on a concrete topic consolidate into a multi-source `impression` bound to original quotes.
-
-2. **Conversational Restraint & User Control**
-   - **Recent Temporal Context:** Combines recent cross-session exchanges (0–24h) with long-term memory under a unified context budget (`6,000` UTF-8 bytes for long-term memory).
-   - **Dual-Channel Prompting:** Separates *implicit communication cues/habits* (silently guiding tone without reciting stored preferences) from *explicit past episodes/facts* (referenced gently only when contextually natural).
-   - **Session Cooldowns & Deletion Blocklists:** A session recall ledger (`recall_ledger`) suppresses repeating the same memory across consecutive turns, while user-deleted or retracted items enter a rejection blocklist (`memory_rejections`) so they do not resurface.
-
-3. **Provenance & Evaluation Workbench**
-   - **Schema & Verbatim Quote Verification:** Every candidate extraction passes strict Pydantic schema validation and verbatim user-quote verification (`memory_sources`), preventing hallucinated entries or assistant replies from corrupting user facts.
-   - **Dual-Mode Interface:** One-click switch between a clean **User Chat View** (hiding internal scores and parameters for blind human evaluation) and an isolated **Developer Workbench** (simulated clock progression, per-turn prompt/suppression auditing, and isolated strategy spaces).
-
-### Optional Prototype Extensions
-For exploratory everyday-chat prototyping, the codebase also includes optional modules—such as an open-loop proactive gate (`yuyi/proactive.py`, Mind Buffer / `NO_REPLY`), 1–14 day cached daily footprints (`yuyi/timeline.py`), and lightweight assistant stance notes (`agent_stance`). In controlled ablation studies, these extensions can be disabled via settings/baseline modes so core memory-lifecycle variables remain cleanly isolated.
-
----
-
-## Quick Start
-
-### Windows (One-Click Launcher)
-Double-click **`启动余忆.cmd`** in the repository root. On first run it creates `.venv`, installs dependencies, starts the local server (`127.0.0.1:8765`, auto-probing up to `8785`), and opens the browser.
-
-### Manual Setup (Python 3.11+ / Verified on 3.13)
-```bash
+~~~powershell
 python -m venv .venv
-# Windows PowerShell
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 .\.venv\Scripts\python.exe run.py
-```
+~~~
 
-1. **Try the Zero-Cost Offline Demo:** Click **"体验一段示例"** (Try Demo) in the top-right corner to spin up an isolated synthetic workspace with pre-seeded history, then switch to the Developer Workbench to inspect memory provenance, dual-channel prompt assembly, and simulated clock progression.
-2. **Connect a Live LLM (Optional):** Open **Model Settings** in the bottom-left corner and configure any OpenAI-compatible Chat Completions endpoint (e.g., DeepSeek API) and an optional `/embeddings` endpoint (falls back smoothly to local Chinese topic + bigram matching when unset). API keys stay in memory by default; saving locally writes to the git-ignored `data/settings.json`.
+Open the local address printed by the launcher. Add `?lang=en` or `?lang=ja`, or use the sliders icon at the top right to switch languages, change appearance or enter developer mode. The moon button switches between light and dark themes.
 
-> **Note:** Yuyi listens strictly on `127.0.0.1` as a single-user local research prototype with no multi-user authentication.
+1. In developer mode, choose **Try Demo**. This creates a separate workspace with a synthetic exam experience and a preference about listening. Newly created demo workspaces use offline rules even if a model is configured.
+2. Send the suggested Chinese message. Inspect the context below the reply. The listening preference is a cue for tone.
+3. Advance the simulated clock by **90 days**, open another conversation in this workspace and ask **你还记得我之前说过的考试吗？** Inspect the archived source quote. After only 30 days this example is still active.
 
----
+Offline replies use fixed rules. For live chat, leave the sample workspace and configure an OpenAI-compatible chat endpoint in **Model settings**. An optional embedding endpoint supports semantic retrieval. Without embeddings, retrieval uses local lexical and topic matching.
 
-## Isolated Memory Strategies
+## How memory works
 
-| Workspace Strategy | Cross-Session Behavior |
+| Workspace | Cross-session behavior |
 | --- | --- |
-| `lifecycle` | Selective decay, probabilistic episode fading, tentative-to-confirmed habits, multi-source impression consolidation, three-tier timeline, dual-channel restraint, session cooldowns, and explicit archive recall. |
-| `summary` | Bounded rolling summary compressed from shared candidates; no time-based auto-archiving. |
-| `none` | Current session recent window only (no cross-session extraction or recall). |
+| `lifecycle` | Extract source-linked items, decay strength, consolidate related episodes and select context for each turn. |
+| `summary` | Rebuild a bounded summary from current candidates when they change. No time-based archiving. |
+| `none` | Keep the recent window of this conversation only. |
 
-Each workspace isolates its own messages, memories, simulated clock, and logs under a unified 6,000-byte cross-session memory budget.
+- User messages and memory cards are stored separately. A valid schema and a matching quote help identify the source. A summary may still misinterpret that source.
+- Ordinary items start at strength `0.35 + 0.65 × importance`, with half-life `3 + 27 × importance` days. An item below 0.18 is archived at maintenance. Between 0.18 and 0.45, routine access to single episodes passes a seeded probability check. Explicit recall bypasses that check and may retrieve up to two archived items. A lexical match against a source can rescue a weak semantic match.
+- Repeated retrieval never strengthens an item. Automatic reinforcement requires a new source at least 12 hours after the previous independent one. Three distinct episodes on a topic, spaced at least 12 hours apart, may form an impression. These are engineering heuristics.
+- The long-term block is capped at 6,000 UTF-8 bytes. It can include implicit communication preferences, broad familiar topics, specific events and prior assistant views. A non-habit card normally cools down for up to three turns within two hours in the same conversation. Selection does not prove that the model mentioned a memory. Recent messages and optional timeline summaries have separate limits.
+- Editing, withdrawing or deleting a source episode invalidates dependent impressions. The remaining evidence can be reconsidered during a later chat. Archiving retains the record. Deleting a card leaves the original conversation and historical debug snapshots. Deleting a session removes that conversation and invalidates its derived impressions. This is not a guarantee of erasure from other conversations, exports, backups or provider logs.
 
----
+## Checks and controlled replay
 
-## Verification & Replay Scripts
-
-```bash
-# Run automated unit and regression tests
+~~~powershell
 .\.venv\Scripts\python.exe -m pytest
-
-# Offline mechanism check (binary archive threshold baseline)
 .\.venv\Scripts\python.exe scripts/run_checks.py
-
-# Multi-strategy offline trajectory comparison (default: probabilistic episode fading)
 .\.venv\Scripts\python.exe scripts/compare_strategies.py
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --episode-fade binary
+~~~
 
-# Optional live-LLM blind comparison (requires configured API settings)
-.\.venv\Scripts\python.exe scripts/compare_strategies.py --live
-```
+The replay builds one history per synthetic trajectory. Independent probes compare a summary snapshot, flat retrieval, lifecycle retrieval and a plain rendering of the same lifecycle cards. No probe or expected answer is used to construct history. Recent dialogue, proactive messages, daily notes and multi-turn cooldowns are excluded from these probes. The seed fixes presentation order and episode draws for identical records. Live model outputs can vary.
 
-- **Current Status (v0.2.0):** **70 automated unit/regression tests (`pytest`)**, offline mechanism checks, and multi-viewport Playwright UI layout checks pass; live DeepSeek API connectivity has been verified. Formal live-LLM comparative ablations and human evaluations are currently in progress—this repository does not yet claim empirical gains over existing baselines.
+Each run gets its own directory under `artifacts/`. Inspect `audit.json` for context, selection decisions and per-stage usage. A live run also produces a separate `blind.md` containing only the histories, questions and shuffled replies.
 
----
+Optional UI checks use Chrome, Playwright and an isolated offline database.
+
+~~~powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements-ui.txt
+.\.venv\Scripts\python.exe scripts/check_layout.py
+~~~
+
+Optional live replay uses saved model credentials, sends synthetic data to configured services and may incur charges. The cap counts attempts across chat and embedding calls.
+
+~~~powershell
+.\.venv\Scripts\python.exe scripts/compare_strategies.py --live --max-calls 60 --seed 42
+~~~
+
+Synthetic checks establish how the implementation behaves. They do not establish a human preference or an improvement in long-term interaction.
+
+## Data and scope
+
+The server binds to loopback and has no multi-user authentication. Do not expose it as a public service. Messages, memories and diagnostic traces are stored locally. Live mode sends relevant text to the configured model providers. **Remember key** stores credentials in the local `data/settings.json` file. Keep the data directory, configuration, keys and private reports out of Git. Optional proactive follow-ups, semantic selection and RSS reading are separate from the controlled replay.
 
 ## Repository Structure
 
@@ -94,7 +81,8 @@ Each workspace isolates its own messages, memories, simulated clock, and logs un
 | `yuyi/memory.py` | Verbatim provenance check, decay/fading math, independent reinforcement, consolidation, hybrid retrieval, cooldown & blocklist gates |
 | `yuyi/timeline.py` | Recent cross-session temporal context (0–24h verbatim) and optional cached daily footprints (1–14d) |
 | `yuyi/proactive.py` | *(Optional extension)* Mind Buffer open-loop tracker and `SPEAK` / `NO_REPLY` restraint gate |
+| `yuyi/persona.py` | Stable dialogue instructions and style checks |
 | `yuyi/provider.py` | OpenAI-compatible LLM & Embedding clients, structured extraction/consolidation prompts, and offline rule demo |
-| `yuyi/service.py` | Turn orchestration, dual-channel context packing, audit logging, and safe per-session deletion |
+| `yuyi/service.py` | Turn orchestration, memory context assembly, audit logging, and session deletion and impression invalidation |
 | `yuyi/app.py` & `yuyi/static/` | FastAPI HTTP API and zero-build vanilla HTML/CSS/JS frontend |
-| `tests/` & `scripts/` | 70 automated tests, offline replay checks, and Playwright layout checks |
+| `tests/` & `scripts/` | Automated tests, offline replay checks, and Playwright layout checks |

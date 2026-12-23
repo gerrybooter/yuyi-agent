@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <meta name="theme-color" content="#faf9f6">
+  <meta name="theme-color" content="#ffffff">
   <title>余忆 · 把相处接着聊下去</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/static/style.css">
@@ -11,16 +11,20 @@
   <script src="/static/app.js" defer></script>
 </head>
 <body data-mode="user">
-  <aside class="sidebar">
+  <button type="button" id="sidebarShade" class="sidebar-shade" aria-label="关闭侧栏" data-i18n-aria="close_sidebar" hidden></button>
+  <aside class="sidebar" id="sidebar">
     <div class="sidebar-top">
       <a class="brand" href="/" aria-label="余忆首页" data-i18n-aria="brand_aria">
-        <span class="brand-mark" data-i18n="brand_mark">余</span>
+        <span class="brand-mark" aria-hidden="true"></span>
         <span class="brand-text">
           <strong data-i18n="brand_name">余忆</strong>
           <small id="brandSubtitle">YU YI · 日常对话</small>
         </span>
       </a>
 
+      <button type="button" id="closeSidebar" class="chrome-icon" data-i18n-aria="close_sidebar" data-i18n-title="close_sidebar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9 4v16"/></svg>
+      </button>
       <button type="button" class="user-new-chat-btn user-only" id="userNewSession">
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/></svg>
         <span data-i18n="user_new_chat">开启新对话</span>
@@ -74,12 +78,16 @@
 
     <div class="section-caption">
       <span data-i18n="recent_chats">最近的聊天</span>
+      <button id="searchSessions" class="chrome-icon user-only" type="button" data-i18n-title="find_chat" data-i18n-aria="find_chat" aria-expanded="false" aria-controls="sessionFilter">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4 4"/></svg>
+      </button>
       <button type="button" class="new-chat-icon-btn dev-only" id="newSession" title="新开聊天（延续当前空间记忆）" aria-label="新开聊天" data-i18n-title="new_chat_title" data-i18n-aria="new_chat_short">
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
         <span data-i18n="new_chat_short">新对话</span>
       </button>
     </div>
 
+    <input type="search" id="sessionFilter" data-i18n-placeholder="find_chat" data-i18n-aria="find_chat" autocomplete="off" hidden>
     <div id="sessionList" class="session-list" role="navigation" aria-label="历史会话" data-i18n-aria="sessions_aria"></div>
 
     <div class="sidebar-bottom">
@@ -100,16 +108,14 @@
   <main>
     <header class="main-header">
       <div class="header-left">
+        <button type="button" id="sidebarToggle" class="chrome-icon" data-i18n-aria="open_sidebar" data-i18n-title="open_sidebar" aria-expanded="false" aria-controls="sidebar">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9 4v16"/></svg>
+        </button>
         <span class="dev-mode-pill dev-only" data-i18n="dev_mode_pill">开发者版</span>
         <h1 id="pageTitle">和余忆聊聊</h1>
         <span id="strategyBadge" class="pill dev-only">情景与生命周期</span>
       </div>
       <div class="header-right">
-        <div class="lang-switcher" role="group" aria-label="界面语言切换" data-i18n-aria="lang_group_aria">
-          <button type="button" class="lang-btn active" data-lang="zh" aria-pressed="true">中文</button>
-          <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
-          <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
-        </div>
         <button type="button" id="themeToggleButton" class="theme-toggle-button" title="切换黑夜模式" aria-label="切换黑夜模式" aria-pressed="false">
           <svg class="theme-icon icon-moon" viewBox="0 0 18 18" fill="none" aria-hidden="true">
             <path d="M14.2 10.6A5.6 5.6 0 0 1 7.4 3.8a5.8 5.8 0 1 0 6.8 6.8Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
@@ -123,15 +129,38 @@
           <span data-i18n="demo_btn">体验示例</span>
           <svg viewBox="0 0 14 14" fill="none" aria-hidden="true"><path d="M4 10L10 4M10 4H5.2M10 4V8.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
         </button>
-        <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯净用户界面与开发者研究台之间切换" data-i18n-title="mode_toggle_title">
-          <svg class="mode-icon user-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M5.2 5.2L2.4 8L5.2 10.8M10.8 5.2L13.6 8L10.8 10.8M9.1 3.4L6.9 12.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <svg class="mode-icon dev-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-            <path d="M6.5 4.2L2.7 8L6.5 11.8M3.2 8H13.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-          <span id="modeToggleLabel">开发者版</span>
+        <button id="appearanceButton" class="chrome-icon" type="button" data-i18n-aria="appearance" data-i18n-title="appearance" aria-expanded="false" aria-controls="appearanceMenu">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h4m4 0h8M4 17h8m4 0h4"/><circle cx="10" cy="7" r="2.5"/><circle cx="14" cy="17" r="2.5"/></svg>
         </button>
+        <div id="appearanceMenu" class="appearance-menu" hidden>
+          <strong data-i18n="appearance">外观与模式</strong>
+          <div class="skin-switch" role="group" data-i18n-aria="appearance">
+            <button type="button" data-skin="blue" aria-pressed="true">
+              <span class="skin-sample"><span class="sample-head"></span><span class="sample-bubble"></span></span>
+              <span data-i18n="skin_blue">耳机蓝</span>
+            </button>
+            <button type="button" data-skin="mono" aria-pressed="false">
+              <span class="skin-sample"><span class="sample-head"></span><span class="sample-bubble"></span></span>
+              <span data-i18n="skin_mono">极简黑白</span>
+            </button>
+          </div>
+          <div class="menu-label" data-i18n="lang_group_aria">界面语言</div>
+          <div class="lang-switcher" role="group" aria-label="界面语言切换" data-i18n-aria="lang_group_aria">
+            <button type="button" class="lang-btn active" data-lang="zh" aria-pressed="true">中文</button>
+            <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+            <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
+          </div>
+          <div class="menu-separator"></div>
+          <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯净用户界面与开发者研究台之间切换" data-i18n-title="mode_toggle_title">
+            <svg class="mode-icon user-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M5.2 5.2L2.4 8L5.2 10.8M10.8 5.2L13.6 8L10.8 10.8M9.1 3.4L6.9 12.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <svg class="mode-icon dev-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6.5 4.2L2.7 8L6.5 11.8M3.2 8H13.3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span id="modeToggleLabel">开发者版</span>
+          </button>
+        </div>
       </div>
     </header>
 
@@ -142,40 +171,29 @@
 
     <div id="toast" class="toast" role="status" hidden></div>
 
-    <section id="chatView" class="view chat-view">
+    <section id="chatView" class="view chat-view is-empty">
       <div id="messages" class="messages" aria-live="polite" hidden></div>
 
       <div id="emptyChat" class="empty-chat">
         <div class="empty-chat-inner">
-          <div class="intro-emblem" aria-hidden="true" data-i18n="brand_mark">余</div>
-          <p class="eyebrow" data-i18n="empty_eyebrow">A LITTLE CONTINUITY</p>
-          <h2 data-i18n="empty_heading">今天，想从哪里聊起？</h2>
-          <p class="empty-subtitle user-only" data-i18n="empty_sub_user">余忆是一个 AI。日常的小事、突然想到的问题，都可以从一句话聊起。</p>
-          <p class="empty-subtitle dev-only" data-i18n="empty_sub_dev">开发者实验模式：可在此直接测试日常琐事巩固、试探性习惯演化与高重要度经历保持。</p>
-          <div class="starter-grid">
-            <button type="button" data-prompt="今天午饭在巷子里一家有实力的线下店吃了白切鸡，比普通外卖强多了。" data-i18n-prompt="starter1_prompt">
-              <span class="starter-title" data-i18n="starter1_title">聊聊今天的小事</span>
-              <small class="user-only" data-i18n="starter1_user">随便分享一顿好吃的饭或路上的见闻</small>
-              <small class="dev-only" data-i18n="starter1_dev">测试日常琐事抽取，后续观察巩固或归档淡出</small>
-            </button>
-            <button type="button" data-prompt="最近事情堆在一起好烦，你别一上来给我列一二三建议，先听我吐个槽。" data-i18n-prompt="starter2_prompt">
-              <span class="starter-title" data-i18n="starter2_title">吐个槽</span>
-              <small class="user-only" data-i18n="starter2_user">烦心的时候不必硬撑，先倒倒苦水</small>
-              <small class="dev-only" data-i18n="starter2_dev">测试非当次沟通吐槽建立 5 天试探性相处习惯</small>
-            </button>
-            <button type="button" data-prompt="跟你说个好消息，我终于拿到了心仪研究室的录取通知！" data-i18n-prompt="starter3_prompt">
-              <span class="starter-title" data-i18n="starter3_title">分享一个好消息</span>
-              <small class="user-only" data-i18n="starter3_user">把最近值得开心的时刻记下来</small>
-              <small class="dev-only" data-i18n="starter3_dev">测试高重要度节点的初始保持强度与长半衰期</small>
-            </button>
+          <div class="intro-emblem" aria-hidden="true">
+            <img src="/static/yuyi.png" alt="" width="160" height="160">
+            <svg class="spark-left" viewBox="0 0 60 72"><path fill="#B1DF36" d="M27 5q5 24 24 27-21 5-24 32Q23 39 4 33 23 28 27 5Z"/><circle cx="49" cy="11" r="4" fill="#9EA8FF"/></svg>
+            <svg class="spark-right" viewBox="0 0 60 72"><path d="m10 25 8-16m5 26 19-9m-16 25 14 2" stroke="currentColor" stroke-width="6" fill="none" stroke-linecap="round"/></svg>
           </div>
+          <h2 data-i18n="empty_heading">嗨，今天怎么样？</h2>
+          <p class="empty-subtitle dev-only" data-i18n="empty_sub_dev"></p>
         </div>
       </div>
 
       <div class="composer-wrap">
         <div class="composer-box">
           <div class="composer">
-            <textarea id="messageInput" rows="1" placeholder="给余忆发消息…（Enter 发送，Shift + Enter 换行）" aria-label="聊天消息" data-i18n-placeholder="input_placeholder" data-i18n-aria="input_aria"></textarea>
+            <button type="button" id="emojiToggle" class="chrome-icon" aria-expanded="false" aria-controls="emojiMenu" data-i18n-aria="emoji" data-i18n-title="emoji">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.1"/><path d="M8.3 14c2.1 3.2 5.3 3.2 7.4 0M9 9.5v.5m6-.5v.5"/></svg>
+            </button>
+            <div id="emojiMenu" class="emoji-menu" hidden></div>
+            <textarea id="messageInput" rows="1" placeholder="给余忆发消息…" aria-label="聊天消息" data-i18n-placeholder="input_placeholder" data-i18n-aria="input_aria"></textarea>
             <div class="composer-bottom">
               <span id="composerHint" class="composer-hint">Enter 发送 · Shift + Enter 换行</span>
               <button type="button" id="sendButton" class="send-button" aria-label="发送消息" data-i18n-aria="send_aria">
@@ -185,8 +203,26 @@
               </button>
             </div>
           </div>
+          <div id="starters" class="starter-grid">
+            <button type="button" data-prompt="今天午饭在巷子里一家有实力的线下店吃了白切鸡，比普通外卖强多了。" data-i18n-prompt="starter1_prompt" data-draft="starter1_draft">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6 14.8A8.8 8.8 0 1 0 5 17l-.9 4 4.6-1.5c4.3 1.7 8.9-.6 10.9-4.7Z"/><path d="M8 10h8m-8 4h5"/></svg>
+              <span class="starter-title" data-i18n="starter1_title">聊聊今天的小事</span>
+              <small class="dev-only" data-i18n="starter1_dev">测试日常琐事抽取，后续观察巩固或归档淡出</small>
+            </button>
+            <button type="button" data-prompt="最近事情堆在一起好烦，你别一上来给我列一二三建议，先听我吐个槽。" data-i18n-prompt="starter2_prompt" data-draft="starter2_draft">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7.5 16.5H7a4.7 4.7 0 0 1-.4-9.4 6.3 6.3 0 0 1 12 1.5 4 4 0 0 1-.6 7.9h-2"/><path d="m13 11-3 5h4l-3 5"/></svg>
+              <span class="starter-title" data-i18n="starter2_title">吐个槽</span>
+              <small class="dev-only" data-i18n="starter2_dev">测试非当次沟通吐槽建立 5 天试探性相处习惯</small>
+            </button>
+            <button type="button" data-prompt="跟你说个好消息，我终于拿到了心仪研究室的录取通知！" data-i18n-prompt="starter3_prompt" data-draft="starter3_draft">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 3c1.5 6.2 2.9 7.6 9 9-6.1 1.4-7.5 2.8-9 9-1.5-6.2-2.9-7.6-9-9 6.1-1.4 7.5-2.8 9-9ZM19 2v5m-2.5-2.5h5"/></svg>
+              <span class="starter-title" data-i18n="starter3_title">分享一个好消息</span>
+              <small class="dev-only" data-i18n="starter3_dev">测试高重要度节点的初始保持强度与长半衰期</small>
+            </button>
+          </div>
           <div class="composer-footnote">
-            <span id="composerFootnoteText">对话内容仅保存在你的本机设备</span>
+            <span id="composerFootnoteText">余忆是 AI</span>
+            <button type="button" id="footAction" hidden></button>
             <span id="turnNote" class="dev-only"></span>
           </div>
         </div>
@@ -260,6 +296,7 @@
               <h3 data-i18n="panel_context_title">本轮提供给模型的记忆上下文</h3>
               <span id="contextMeta" class="muted"></span>
             </div>
+            <p id="memoryExplanation" class="panel-desc" hidden></p>
             <pre id="contextText" class="context-box" data-i18n="panel_context_empty">先发送一条消息，即可在此查看本轮注入模型的跨会话上下文。</pre>
             <p id="contextSuppressionSummary" class="context-suppression" hidden></p>
           </article>
@@ -359,7 +396,7 @@
       </label>
       <label><span data-i18n="lbl_persona">对话性格与回复管线</span>
         <select id="personaModeInput">
-          <option value="v2_banter" data-i18n="opt_persona_v2">V2 · 电子存在者与三层时间轴（推荐）</option>
+          <option value="v2_banter" data-i18n="opt_persona_v2">V2 · 自然对话（推荐）</option>
           <option value="v1_calm" data-i18n="opt_persona_v1">V1 · 原版平和克制基线（用于实验对照）</option>
         </select>
       </label>
@@ -475,7 +512,7 @@
     <div id="detailSources"></div>
     <details>
       <summary data-i18n="changes_summary">生命周期变化日志与研究者手动证据确认</summary>
-      <p class="muted" data-i18n="changes_hint">跨会话或跨日的新事件会自动识别强化；研究者也可在此手动指定独立事件标识（同一事件复述请填相同标识）。</p>
+      <p class="muted" data-i18n="changes_hint">自动强化至少相隔 12 小时。手动确认时，复述同一事件请用相同标识。</p>
       <div id="evidenceTools"></div>
       <div id="detailChanges"></div>
     </details>

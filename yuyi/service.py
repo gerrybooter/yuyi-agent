@@ -2,7 +2,7 @@ import json
 import threading
 from collections import defaultdict
 from .store import uid, dumps
-from .memory import MemoryEngine, CONTEXT_BYTES, pack, format_memory_for_reply, normalized
+from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags
 from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .proactive import MindBuffer
@@ -13,7 +13,7 @@ from .digital_life import DigitalLifeEngine, format_digital_life_context
 def fit_text(text, budget=CONTEXT_BYTES):
     lines, used = [], 0
     for line in text.splitlines():
-        size = len((line + "\n").encode("utf-8"))
+        size = len(line.encode("utf-8")) + int(bool(lines))
         if used + size <= budget:
             lines.append(line)
             used += size
@@ -53,11 +53,18 @@ class ChatService:
         self.digital_life = DigitalLifeEngine(store)
         self.locks = defaultdict(threading.RLock)
 
+    def workspace_config(self, workspace, override=None):
+        config = override or self.settings.snapshot()
+        if workspace["demo_only"]:
+            return {**config, "provider": "demo", "embedding_model": "", "digital_life_enabled": False,
+                    "llm_memory_selector": False}
+        return config
+
     def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True, skip_extract=False):
         with self.locks[workspace_id]:
             workspace = self.store.workspace(workspace_id)
             self.store.session(workspace_id, session_id)
-            config = config_override or self.settings.snapshot()
+            config = self.workspace_config(workspace, config_override)
             at = self.store.now(workspace_id)
             existing = self.store.one("SELECT * FROM turns WHERE workspace_id=? AND session_id=? AND request_id=?", (workspace_id, session_id, payload.request_id))
             if existing:
@@ -172,23 +179,22 @@ class ChatService:
                                 prepared["archived_pool"],
                                 config,
                             )
-                            _, selected = self.memory.finalize_llm_selection(
-                                workspace_id, prepared, selection, budget=CONTEXT_BYTES, report=retrieval_report,
+                            context, selected = self.memory.finalize_llm_selection(
+                                workspace_id, prepared, selection, budget=CONTEXT_BYTES, report=retrieval_report, for_reply=True,
                             )
                             used_llm_selector = True
                         except ProviderError as sel_exc:
                             warnings.append(str(sel_exc))
                     if not used_llm_selector:
-                        _, selected = self.memory.retrieve(
+                        context, selected = self.memory.retrieve(
                             workspace_id, payload.content,
                             exclude_message_id=message_id, query_embedding=query_emb,
                             session_id=session_id,
                             episode_admission_seed=turn_id if smooth_episode_fade else None,
-                            report=retrieval_report,
+                            report=retrieval_report, for_reply=True,
                         )
                         if retrieval_report is not None:
                             retrieval_report.setdefault("selector_mode", "vector" if query_emb else "local")
-                    context = format_memory_for_reply(selected, budget=CONTEXT_BYTES)
                 elif workspace["strategy"] == "summary":
                     records = [m for m in self.memory.list(workspace_id) if m["status"] == "active"]
                     workspace = self.store.workspace(workspace_id)
@@ -299,7 +305,8 @@ class ChatService:
                     "budget_bytes": CONTEXT_BYTES,
                     "selected_memories": [
                         {k: m.get(k) for k in ["id", "kind", "content", "scope", "habit_mode", "relevance",
-                                              "score", "strength", "recalled_from_archive", "admission_probability"]}
+                                              "score", "strength", "recalled_from_archive", "admission_probability",
+                                              "recall_anchor", "source_quote", "source_date"]}
                         for m in selected
                     ] if workspace["strategy"] == "lifecycle" else [],
                     "written_memory_ids": changed,
@@ -403,7 +410,10 @@ class ChatService:
 
     def refresh_digital_life(self, workspace_id: str, *, force: bool = False, config_override=None, feed_fetcher=None) -> dict:
         with self.locks[workspace_id]:
-            config = config_override or self.settings.snapshot()
+            workspace = self.store.workspace(workspace_id)
+            if workspace["demo_only"]:
+                return {"action": "SKIPPED", "note": None, "reason": "离线演示空间不访问外部资讯。"}
+            config = self.workspace_config(workspace, config_override)
             return self.digital_life.refresh_daily(
                 workspace_id, self.provider, config, force=force, feed_fetcher=feed_fetcher,
             )
@@ -418,7 +428,7 @@ class ChatService:
         config_override=None,
     ) -> dict:
         with self.locks[workspace_id]:
-            config = config_override or self.settings.snapshot()
+            config = self.workspace_config(self.store.workspace(workspace_id), config_override)
             return self.proactive.evaluate_and_act(
                 workspace_id, session_id, self.provider, config,
                 manual=manual, allow_proactive=allow_proactive,
@@ -438,7 +448,7 @@ class ChatService:
         return {"footprints": footprints, "cutoff_created_at": cutoff_at}
 
     def delete_session(self, workspace_id: str, session_id: str) -> dict:
-        """删除单条会话及其原始消息，安全清理外键关联与孤立记忆（多会话共同支撑的记忆予以保留）。"""
+        """删除单条会话，失效涉及该会话的派生印象，保留有独立支撑的原始记忆。"""
         with self.locks[workspace_id]:
             self.store.workspace(workspace_id)
             target = self.store.session(workspace_id, session_id)
@@ -452,6 +462,7 @@ class ChatService:
                 affected_days = sorted({row["created_at"][:10] for row in msg_rows if row["created_at"]})
                 affected_mem_ids: list[str] = []
                 if msg_ids:
+                    self.memory.invalidate_impressions(db, workspace_id, msg_ids, at)
                     placeholders = ",".join("?" * len(msg_ids))
                     affected_mem_ids = [
                         row["memory_id"]
@@ -480,20 +491,33 @@ class ChatService:
 
                 removed_orphan_memories = 0
                 for mem_id in affected_mem_ids:
-                    remaining = db.execute(
-                        "SELECT COUNT(*) AS count FROM memory_sources WHERE memory_id=?",
-                        (mem_id,),
-                    ).fetchone()["count"]
-                    if remaining == 0:
+                    remaining = db.execute("""
+                        SELECT s.quote, msg.created_at FROM memory_sources s
+                        JOIN messages msg ON s.message_id=msg.id
+                        WHERE s.memory_id=? AND msg.workspace_id=? ORDER BY msg.rowid LIMIT 1
+                    """, (mem_id, workspace_id)).fetchone()
+                    if remaining is None:
                         db.execute("DELETE FROM memories WHERE workspace_id=? AND id=?", (workspace_id, mem_id))
                         removed_orphan_memories += 1
+                    else:
+                        # 原始卡片的首条引文也可能已删除。仅使用仍有来源的文字，
+                        # 不从另一次提及推断已删除的修饰语，也不覆盖用户手动修订。
+                        quote = remaining["quote"][:600]
+                        db.execute("""
+                            UPDATE memories SET content=?,topics=?,event_time=NULL,emotion='',
+                                interaction_note='',embedding_json=NULL,consolidated=0,created_at=?,updated_at=?
+                            WHERE id=? AND workspace_id=? AND NOT EXISTS (
+                                SELECT 1 FROM memory_changes WHERE memory_id=? AND action='user_edited'
+                                AND json_type(after_json,'$.content') IS NOT NULL
+                            )
+                        """, (quote, dumps(topic_tags(quote)), remaining["created_at"], at, mem_id, workspace_id, mem_id))
 
                 for day_key in affected_days:
                     db.execute(
                         "DELETE FROM timeline_footprints WHERE workspace_id=? AND day_key=?",
                         (workspace_id, day_key),
                     )
-                db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+                db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
                 self.store.log(
                     db,
                     workspace_id,
@@ -526,8 +550,10 @@ class ChatService:
     def reindex_embeddings(self, workspace_id: str, *, force: bool = False, config_override=None) -> dict:
         """为当前记忆空间的活跃与已归档记录补算（或全量重算）语义向量。"""
         with self.locks[workspace_id]:
-            self.store.workspace(workspace_id)
-            config = config_override or self.settings.snapshot()
+            workspace = self.store.workspace(workspace_id)
+            if workspace["demo_only"]:
+                raise ValueError("离线演示空间不请求向量接口。请切换到普通空间。")
+            config = self.workspace_config(workspace, config_override)
             emb_model = (config.get("embedding_model") or "").strip()
             if config.get("provider") != "api" or not emb_model:
                 raise ValueError("请先在模型设置中切换到真实大模型，并填写 Embedding 模型名称。")

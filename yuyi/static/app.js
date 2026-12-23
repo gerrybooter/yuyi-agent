@@ -2,6 +2,8 @@ const $ = (selector) => document.querySelector(selector);
 const I18N = window.YUYI_I18N;
 const LANG_STORAGE_KEY = 'yuyi_lang';
 const THEME_STORAGE_KEY = 'yuyi_theme';
+const SKIN_STORAGE_KEY = 'yuyi_skin';
+const smallScreen = window.matchMedia('(max-width: 760px)');
 const DEFAULT_SESSION_TITLES = new Set(['新的聊天', 'New Chat', '新しいチャット']);
 
 const state = {
@@ -10,6 +12,7 @@ const state = {
   mode: 'user',
   view: 'chat',
   workspace: null,
+  lastWorkspaceId: null,
   session: null,
   workspaces: [],
   sessions: [],
@@ -28,6 +31,36 @@ let toastTimer;
 let pendingOperations = 0;
 let sessionLoadSeq = 0;
 
+function setSkin(next, persist = true) {
+  const skin = next === 'mono' ? 'mono' : 'blue';
+  document.documentElement.dataset.skin = skin;
+  for (const item of document.querySelectorAll('button[data-skin]')) {
+    item.setAttribute('aria-pressed', String(item.dataset.skin === skin));
+  }
+  if (persist) {
+    try { localStorage.setItem(SKIN_STORAGE_KEY, skin); } catch { /* private window */ }
+    const url = new URL(window.location.href);
+    url.searchParams.delete('skin');
+    history.replaceState(null, '', url);
+  }
+}
+
+function setSidebar(open) {
+  const mobile = smallScreen.matches;
+  document.body.classList.toggle('sidebar-open', open);
+  $('#sidebarShade').hidden = !open || !mobile;
+  $('#sidebarToggle').setAttribute('aria-expanded', String(open));
+  $('#sidebar').inert = !open;
+  $('main').inert = open && mobile;
+  if (!open) closeWorkspacePopover();
+}
+
+function setPopover(id, open) {
+  const button = $('#' + id);
+  $('#' + button.getAttribute('aria-controls')).hidden = !open;
+  button.setAttribute('aria-expanded', String(open));
+}
+
 function setTheme(nextTheme, persist = true) {
   state.theme = nextTheme === 'dark' ? 'dark' : 'light';
   document.documentElement.dataset.theme = state.theme;
@@ -37,6 +70,9 @@ function setTheme(nextTheme, persist = true) {
     } catch {
       // ignore storage errors
     }
+    const url = new URL(window.location.href);
+    url.searchParams.delete('theme');
+    history.replaceState(null, '', url);
   }
   const btn = $('#themeToggleButton');
   if (btn) {
@@ -61,7 +97,9 @@ function svgIcon(kind) {
     svg.append(node);
   };
 
-  if (kind === 'copy') {
+  if (kind === 'bubble') {
+    add('path', { d: 'M14.2 7.6a6 6 0 0 1-6.3 5.8 7 7 0 0 1-2.5-.5L2 14l.9-3.2a5.5 5.5 0 0 1-1-3.2 6 6 0 0 1 6.2-5.8 6 6 0 0 1 6.1 5.8Z', stroke: 'currentColor', 'stroke-width': '1.25', 'stroke-linejoin': 'round' });
+  } else if (kind === 'copy') {
     add('rect', { x: '5.5', y: '5.5', width: '7.5', height: '7.5', rx: '1.6', stroke: 'currentColor', 'stroke-width': '1.4' });
     add('path', { d: 'M3.5 10.5H3.2A1.2 1.2 0 0 1 2 9.3V3.2A1.2 1.2 0 0 1 3.2 2H9.3A1.2 1.2 0 0 1 10.5 3.2V3.5', stroke: 'currentColor', 'stroke-width': '1.4', 'stroke-linecap': 'round' });
   } else if (kind === 'check') {
@@ -172,9 +210,6 @@ function setLang(nextLang, syncUrl = true) {
     renderMemories();
     renderTurnNote();
     updateHeaderTitle(state.view);
-    for (const node of document.querySelectorAll('.message.assistant .avatar')) {
-      node.textContent = tr('brand_mark');
-    }
     for (const node of document.querySelectorAll('.message.assistant .message-name')) {
       node.textContent = tr('brand_name');
     }
@@ -268,6 +303,8 @@ function syncComposerState() {
   const sendBtn = $('#sendButton');
   if (input) input.disabled = inputDisabled;
   if (sendBtn) sendBtn.disabled = inputDisabled;
+  $('#emojiToggle').disabled = inputDisabled;
+  if (inputDisabled) setPopover('emojiToggle', false);
 }
 
 function lock(busy) {
@@ -400,6 +437,9 @@ function showView(view, options = {}) {
     state.inspectedTurnId = null;
   }
   state.view = view;
+  if (smallScreen.matches) setSidebar(false);
+  setPopover('appearanceButton', false);
+  setPopover('emojiToggle', false);
   closeWorkspacePopover();
   for (const item of ['chat', 'memories', 'research']) {
     $(`#${item}View`).hidden = item !== view;
@@ -413,7 +453,7 @@ function showView(view, options = {}) {
 }
 
 function renderProvider() {
-  const demo = state.settings.provider === 'demo';
+  const demo = state.workspace?.demo_only || state.settings.provider === 'demo';
   const isDev = state.mode === 'dev';
   if (isDev) {
     $('#providerStatus').textContent = demo ? tr('provider_dev_demo') : state.settings.model || tr('provider_dev_connected');
@@ -422,11 +462,17 @@ function renderProvider() {
     $('#bannerSettings').textContent = tr('banner_dev_btn');
   } else {
     $('#providerStatus').textContent = demo ? tr('provider_user_demo') : tr('provider_user_online');
-    $('#providerSubLabel').textContent = demo ? tr('provider_user_sub_demo') : tr('provider_user_sub_online');
+    $('#providerSubLabel').textContent = demo ? tr('provider_user_sub_demo') : state.settings.model || tr('provider_user_sub_online');
     $('#demoBannerText').textContent = tr('banner_user_demo');
     $('#bannerSettings').textContent = tr('banner_user_btn');
   }
-  $('#demoBanner').hidden = !demo;
+  if (state.workspace?.demo_only) {
+    $('#demoBannerText').textContent = tr('sample_only');
+    $('#bannerSettings').textContent = tr('leave_sample');
+  }
+  $('#demoBanner').hidden = !demo || !isDev;
+  $('#footAction').hidden = !demo || isDev;
+  $('#footAction').textContent = $('#bannerSettings').textContent;
   $('.status-dot').classList.toggle('connected', !demo);
 }
 
@@ -442,7 +488,7 @@ function renderModeCopy() {
     $('#composerFootnoteText').textContent = tr('composer_foot_dev');
   } else {
     $('#composerHint').textContent = tr('composer_hint_user');
-    $('#composerFootnoteText').textContent = tr('composer_foot_user');
+    $('#composerFootnoteText').textContent = tr(state.workspace?.demo_only || state.settings.provider === 'demo' ? 'composer_demo' : 'composer_foot_user');
   }
   renderProvider();
 }
@@ -450,6 +496,9 @@ function renderModeCopy() {
 function setMode(nextMode, syncUrl = true) {
   state.mode = nextMode === 'dev' ? 'dev' : 'user';
   document.body.dataset.mode = state.mode;
+  setPopover('appearanceButton', false);
+  resetSessionSearch();
+  if (smallScreen.matches && state.mode === 'dev') setSidebar(true);
   closeWorkspacePopover();
   if (state.mode === 'user' && (!$('#memoriesView').hidden || !$('#researchView').hidden)) {
     showView('chat');
@@ -529,6 +578,7 @@ function renderWorkspace() {
 async function selectWorkspace(id, selectedSession, keepInput = false) {
   lock(true);
   try {
+    if (state.workspace && !state.workspace.demo_only) state.lastWorkspaceId = state.workspace.id;
     state.workspace = state.workspaces.find((item) => item.id === id) || state.workspaces[0];
     state.retry = null;
     state.debug = null;
@@ -548,17 +598,19 @@ async function selectWorkspace(id, selectedSession, keepInput = false) {
 function renderSessions() {
   const list = $('#sessionList');
   list.replaceChildren();
+  const keyword = $('#sessionFilter').value.trim().toLocaleLowerCase();
   for (const session of state.sessions) {
     const isActive = state.session && session.id === state.session.id;
     const isGenerating = state.inFlight.has(session.id);
     const displayTitle = formatSessionTitle(session.title);
+    if (keyword && !displayTitle.toLocaleLowerCase().includes(keyword)) continue;
     const row = el('div', '', `session-row${isActive ? ' active' : ''}${isGenerating ? ' generating' : ''}`);
     row.dataset.sessionId = session.id;
 
     const button = el('button', '', `session-item${isActive ? ' active' : ''}`);
     button.type = 'button';
     button.title = isGenerating ? `${displayTitle} · ${tr('session_generating_tip')}` : displayTitle;
-    button.append(el('span', '', 'session-dot'), el('span', displayTitle, 'session-title'));
+    button.append(isGenerating ? el('span', '', 'session-dot') : svgIcon('bubble'), el('span', displayTitle, 'session-title'));
     button.addEventListener('click', () => {
       if (!state.busy) selectSession(session.id).catch((error) => toast(error.message, true));
     });
@@ -577,6 +629,13 @@ function renderSessions() {
     row.append(button, delBtn);
     list.append(row);
   }
+  if (keyword && !list.childElementCount) list.append(el('p', tr('no_chat'), 'no-chat'));
+}
+
+function resetSessionSearch() {
+  $('#sessionFilter').value = '';
+  setPopover('searchSessions', false);
+  renderSessions();
 }
 
 async function deleteSession(session) {
@@ -609,7 +668,7 @@ function pendingStatusText(isRetry = false) {
   if (isRetry) return tr('msg_retrying');
   return state.mode === 'user'
     ? tr('pending_user')
-    : state.settings.provider === 'demo'
+    : state.workspace?.demo_only || state.settings.provider === 'demo'
       ? tr('pending_demo')
       : tr('pending_api');
 }
@@ -670,7 +729,9 @@ function messageNode(message, options = {}) {
   if (message.id) node.dataset.messageId = message.id;
   if (turnId) node.dataset.turnId = turnId;
   if (message.role === 'assistant') {
-    node.append(el('div', tr('brand_mark'), 'avatar'));
+    const avatar = el('div', '', 'avatar');
+    avatar.setAttribute('aria-hidden', 'true');
+    node.append(avatar);
   }
   const body = el('div', '', 'message-body');
   if (message.role === 'assistant') {
@@ -693,7 +754,7 @@ function messageNode(message, options = {}) {
     if ((message.request_id || '').startsWith('proactive:')) {
       body.append(el('span', tr('proactive_tag'), 'proactive-tag dev-only'));
     }
-    if (usedMemoriesCount > 0) {
+    if (turnId) {
       const chip = el('button', tr('trace_chip', { n: usedMemoriesCount }), 'memory-trace-chip dev-only');
       chip.type = 'button';
       chip.dataset.memCount = String(usedMemoriesCount);
@@ -733,6 +794,7 @@ function renderSessionMessages(messages, sessionId) {
 }
 
 function syncChatEmptyState(hasMessages) {
+  $('#chatView').classList.toggle('is-empty', !hasMessages);
   $('#emptyChat').hidden = hasMessages;
   $('#messages').hidden = !hasMessages;
 }
@@ -772,6 +834,10 @@ async function selectSession(id, keepInput = false) {
 
 async function checkDigitalLife(force = false) {
   if (!state.workspace) return;
+  if (state.workspace.demo_only) {
+    if (force) toast(tr('sample_only'));
+    return;
+  }
   if (!force && (state.workspace.strategy === 'none' || !state.settings.digital_life_enabled)) return;
   const wid = state.workspace.id;
   const res = await api(`/api/workspaces/${wid}/digital-life/refresh`, {
@@ -838,6 +904,7 @@ function renderTurnNote() {
 
 async function newSession() {
   if (state.busy) return;
+  resetSessionSearch();
   lock(true);
   try {
     clearComposerInput();
@@ -1254,6 +1321,20 @@ async function loadResearch() {
     }),
   );
   state.debug = debug;
+  const archive = (debug?.selected_memories || []).filter(m => m.recalled_from_archive);
+  const hasQuote = archive.some(m => m.source_quote);
+  const explanation = $('#memoryExplanation');
+  explanation.hidden = !debug || debug.strategy !== 'lifecycle';
+  if (!explanation.hidden) {
+    const cards = debug.selected_memories || [];
+    let key = 'trace_empty';
+    if (archive.length) key = hasQuote ? 'trace_archive_quote' : 'trace_archive';
+    else if (debug.retrieval_report?.explicit_recall) key = 'trace_no_archive';
+    else if (cards.some(m => m.kind === 'habit')) key = 'trace_habit';
+    else if (cards.some(m => m.kind === 'impression')) key = 'trace_impression';
+    else if (cards.length) key = 'trace_available';
+    explanation.textContent = tr(key, { n: archive.length });
+  }
   const ctxSections = [];
   if (debug?.memory_context) ctxSections.push(debug.memory_context);
   if (debug?.near_timeline_context) ctxSections.push(`${tr('ctx_block_near')}\n${debug.near_timeline_context}`);
@@ -1414,7 +1495,7 @@ async function saveSettings(mode = 'close') {
       json_mode: $('#jsonModeInput').checked,
     }),
   });
-  renderProvider();
+  renderModeCopy();
   $('#apiKeyInput').value = '';
   $('#embeddingApiKeyInput').value = '';
   if (mode === 'test' || mode === true) {
@@ -1456,7 +1537,8 @@ for (const button of document.querySelectorAll('[data-close]')) {
 }
 for (const button of document.querySelectorAll('[data-prompt]')) {
   button.addEventListener('click', () => {
-    $('#messageInput').value = button.dataset.prompt;
+    if ($('#messageInput').disabled) return;
+    $('#messageInput').value = state.mode === 'dev' ? button.dataset.prompt : tr(button.dataset.draft);
     autoResizeInput();
     $('#messageInput').focus();
   });
@@ -1464,6 +1546,61 @@ for (const button of document.querySelectorAll('[data-prompt]')) {
 for (const button of document.querySelectorAll('.lang-btn')) {
   button.addEventListener('click', () => setLang(button.dataset.lang));
 }
+
+for (const button of document.querySelectorAll('button[data-skin]')) {
+  button.addEventListener('click', () => setSkin(button.dataset.skin));
+}
+for (const id of ['appearanceButton', 'emojiToggle']) {
+  const button = $('#' + id);
+  const menu = $('#' + button.getAttribute('aria-controls'));
+  button.addEventListener('click', () => setPopover(id, menu.hidden));
+  document.addEventListener('click', (e) => {
+    if (!button.contains(e.target) && !menu.contains(e.target)) setPopover(id, false);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !menu.hidden) {
+      setPopover(id, false);
+      button.focus();
+    }
+  });
+}
+for (const emoji of ['😂','🥹','🙃','😭','😎','🫠','😴','👀','🤝','👍','🫶','🎧','💙','✨','🎉','☕','🍜','🐱']) {
+  const button = el('button', emoji);
+  button.type = 'button';
+  button.addEventListener('click', () => {
+    const input = $('#messageInput');
+    input.setRangeText(emoji, input.selectionStart, input.selectionEnd, 'end');
+    setPopover('emojiToggle', false);
+    autoResizeInput();
+    input.focus();
+  });
+  $('#emojiMenu').append(button);
+}
+handle('#searchSessions', 'click', () => {
+  if (!$('#sessionFilter').hidden) return resetSessionSearch();
+  setPopover('searchSessions', true);
+  $('#sessionFilter').focus();
+});
+handle('#sessionFilter', 'input', renderSessions);
+handle('#sessionFilter', 'keydown', (e) => {
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    e.stopPropagation();
+    resetSessionSearch();
+    $('#searchSessions').focus();
+  }
+});
+handle('#sidebarToggle', 'click', () => {
+  setSidebar(true);
+  $('#closeSidebar').focus();
+});
+for (const target of ['#closeSidebar', '#sidebarShade']) {
+  handle(target, 'click', () => {
+    setSidebar(false);
+    $('#sidebarToggle').focus();
+  });
+}
+smallScreen.addEventListener('change', () => setSidebar(!smallScreen.matches));
 
 handle('#workspaceTrigger', 'click', (e) => {
   e.stopPropagation();
@@ -1476,7 +1613,12 @@ document.addEventListener('click', (e) => {
   if (!e.target.closest('.workspace-switcher')) closeWorkspacePopover();
 });
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeWorkspacePopover();
+  if (e.key !== 'Escape' || $('dialog[open]')) return;
+  if (!$('#workspacePopover').hidden) closeWorkspacePopover();
+  else if (!$('#sidebarShade').hidden) {
+    setSidebar(false);
+    $('#sidebarToggle').focus();
+  }
 });
 
 handle('#workspaceSelect', 'change', (e) => selectWorkspace(e.target.value));
@@ -1499,7 +1641,20 @@ handle('#messageInput', 'keydown', (e) => {
 handle('#memorySearch', 'input', renderMemories);
 handle('#memoryFilter', 'change', renderMemories);
 handle('#openSettings', 'click', openSettings);
-handle('#bannerSettings', 'click', openSettings);
+async function leaveDemoOrConnect() {
+  if (!state.workspace?.demo_only) return openSettings();
+  const target = state.workspaces.find(w => w.id === state.lastWorkspaceId && !w.demo_only)
+    || state.workspaces.find(w => !w.demo_only);
+  if (!target) {
+    setMode('dev');
+    $('#workspaceDialog').showModal();
+    return;
+  }
+  await selectWorkspace(target.id);
+  setMode('user');
+}
+handle('#bannerSettings', 'click', leaveDemoOrConnect);
+handle('#footAction', 'click', leaveDemoOrConnect);
 handle('#providerInput', 'change', () => {
   $('#apiFields').hidden = $('#providerInput').value !== 'api';
 });
@@ -1615,7 +1770,7 @@ handle('#demoButton', 'click', async () => {
     $('#messageInput').value = result.suggested_message;
     autoResizeInput();
     $('#messageInput').focus();
-    toast(result.notice);
+    // The persistent, localized demo banner already explains the offline workspace.
   } finally {
     lock(false);
   }
@@ -1638,6 +1793,10 @@ handle('#demoButton', 'click', async () => {
       storedTheme = null;
     }
     const initialTheme = location.searchParams.get('theme') || storedTheme || 'light';
+    let skin = location.searchParams.get('skin');
+    try { skin ||= localStorage.getItem(SKIN_STORAGE_KEY); } catch { /* private window */ }
+    setSkin(skin, false);
+    setSidebar(!smallScreen.matches);
     setTheme(initialTheme, false);
     setLang(initialLang, false);
     const initialMode = location.searchParams.get('mode') === 'dev' ? 'dev' : 'user';

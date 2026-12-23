@@ -187,6 +187,34 @@ def test_demo_is_isolated_and_has_no_real_calls(client):
     assert client.get(f"/api/workspaces/{wid}/sessions/{result['session']['id']}/messages").json()==[]
 
 
+def test_demo_followups_stay_offline_after_global_settings_change_and_restart(tmp_path):
+    import httpx
+
+    def fail_if_contacted(request):
+        pytest.fail("an offline sample must never call a model")
+
+    transport = httpx.MockTransport(fail_if_contacted)
+    with TestClient(create_app(tmp_path, transport)) as first:
+        first.put("/api/settings", json={
+            "provider": "api", "base_url": "https://model.example/v1", "model": "chat",
+            "embedding_model": "vectors", "llm_memory_selector": True, "digital_life_enabled": True,
+        }).raise_for_status()
+        demo = first.post("/api/demo").raise_for_status().json()
+    wid, sid = demo["workspace"]["id"], demo["session"]["id"]
+    with TestClient(create_app(tmp_path, transport)) as second:
+        assert second.get("/api/settings").json()["provider"] == "api"
+        result = send(second, wid, sid, demo["suggested_message"]).raise_for_status().json()
+        assert result["debug"]["provider"] == "demo"
+        assert result["debug"]["calls"] == []
+        root = f"/api/workspaces/{wid}"
+        assert second.post(root + "/digital-life/refresh", json={"force": True}).json()["action"] == "SKIPPED"
+        assert second.post(root + "/memories/reindex-embeddings", json={}).status_code == 400
+        second.post(root + "/maintenance", json={"advance_days": 90}).raise_for_status()
+        q = send(second, wid, sid, "你还记得我之前说过的考试吗？").raise_for_status().json()
+        assert "归档回溯" in q["debug"]["memory_context"]
+        assert second.get(root + "/stats").json()["llm"]["calls"] == 0
+
+
 def test_shared_emotion_does_not_make_unrelated_episodes_relevant(client):
     wid,sid=space(client)
     memory_id,_=seed(client,wid,sid,'上次考试失利让我很难过。',key='exam')
@@ -359,6 +387,129 @@ def test_dual_column_memory_prompt_separates_implicit_and_explicit():
     assert len(formatted.encode('utf-8')) <= 600
 
 
+def test_consolidation_uses_elapsed_time_and_one_vote_per_episode(client):
+    wid, sid = space(client)
+    engine = client.app.state.service.memory
+    for i in range(3):
+        session = client.post(f"/api/workspaces/{wid}/sessions", json={}).json()["id"]
+        seed(client, wid, session, f"我去看了第{i}部电影", key=str(i), topics=["兴趣"])
+    assert not engine.find_consolidation_candidates(wid)
+    engine.maintain(wid, .5)
+    seed(client, wid, sid, "第二次去看电影", key="second", topics=["兴趣"])
+    seed(client, wid, sid, "说的就是第二次看电影", key="second", topics=["兴趣"])
+    assert not engine.find_consolidation_candidates(wid)
+    engine.maintain(wid, .5)
+    seed(client, wid, sid, "第三次看电影", key="third", topics=["兴趣"])
+    [(topic, episodes)] = engine.find_consolidation_candidates(wid)
+    assert topic == "兴趣"
+    assert [m["memory_key"] for m in episodes] == ["0", "second", "third"]
+
+
+def test_explicit_recall_can_use_primary_source_with_weak_embedding(client):
+    wid, sid = space(client)
+    service = client.app.state.service
+    engine = service.memory
+    text = "午饭在巷子里吃了白切鸡。"
+    mid, _ = seed(client, wid, sid, text, importance=.15, topics=["饮食"])
+    with service.store.connect() as db:
+        db.execute("UPDATE memories SET embedding_json='[0,1]',content='喜欢这道菜。' WHERE id=?", (mid,))
+    engine.maintain(wid, 31)
+    report = {}
+    ctx, selected = engine.retrieve(wid, "你还记得我最早提到哪顿堂食午饭吗？",
+                                   query_embedding=[1,0], report=report, for_reply=True)
+    assert selected[0]["recalled_from_archive"]
+    assert text in ctx and "用户当时原话" in ctx
+    assert report["archive_checks"] == [{"id": mid, "raw_relevance": 0.0, "anchor": True, "eligible": True}]
+    assert not engine.retrieve(wid, "今天午饭还没着落。", query_embedding=[1,0])[1]
+    engine.edit(wid, mid, MemoryEdit(content="午饭实际吃的是米粉。"))
+    ctx, _ = engine.retrieve(wid, "还记得哪顿午饭吗？", for_reply=True)
+    assert "白切鸡" not in ctx and "米粉" in ctx
+
+
+def test_reply_budget_and_hidden_impression_details():
+    from yuyi.memory import pack_reply
+    records = [
+        {"id": "1", "kind": "impression", "topics": ["饮食"], "scope": "星砂路", "content": "在星砂路吃了白切鸡"},
+        {"id": "2", "kind": "fact", "content": "去年参加比赛"},
+    ]
+    whole, kept = pack_reply(records)
+    assert "饮食" in whole and "星砂路" not in whole and "白切鸡" not in whole
+    assert len(kept) == 2
+    for budget in (0, len(whole.encode()) - 1, len(whole.encode())):
+        context, selected = pack_reply(records, budget)
+        assert len(context.encode()) <= budget
+        assert ("比赛" in context) == (records[1] in selected)
+        assert ("饮食" in context) == (records[0] in selected)
+
+
+def test_earliest_explicit_quote_precedes_recent_similar_meals_and_never_crosses_spaces(client):
+    wid, sid = space(client)
+    engine = client.app.state.service.memory
+    other, other_sid = space(client)
+    seed(client, other, other_sid, "午饭我吃了其他空间的东西。", topics=["饮食"])
+    names = ["米粉", "烤鱼", "拌面"]
+    for idx, food in enumerate(names):
+        seed(client, wid, sid, f"午饭吃了{food}。", key=f"meal-{idx}", topics=["饮食"], importance=.1 + idx * .1)
+        engine.maintain(wid, .05)
+    engine.maintain(wid, 90)
+    first, cards = engine.retrieve(wid, "最早跟你提过的午饭还记得吗？", for_reply=True)
+    assert cards[0]["source_quote"] == "午饭吃了米粉。"
+    assert len(cards) == 2 and "其他空间" not in first
+    _, cards = engine.retrieve(wid, "还记得我上次的午饭吗？", for_reply=True)
+    assert cards[0]["source_quote"] == "午饭吃了拌面。"
+    casual = engine.prepare_llm_selector_candidates(wid, "今天午饭没着落。")
+    assert not casual["archived_pool"]
+
+
+def test_english_recall_does_not_anchor_on_article_or_partial_word():
+    from yuyi.memory import _recall_anchor
+    assert not _recall_anchor("Do you remember the tea?", {"content": "I joined the team."})
+    assert _recall_anchor("Do you remember lunch?", {"content": "I ate rice for lunch."})
+
+
+@pytest.mark.parametrize("change", ["delete_session", "delete_card", "retract", "edit", "correct"])
+def test_changed_source_cannot_leak_from_impression(client, change):
+    wid, first = space(client)
+    service = client.app.state.service
+    engine = service.memory
+    send(client, wid, first, "周五我在星砂影院看了一部电影。").raise_for_status()
+    original = engine.list(wid)[0]
+    for text in ("周六换了家影院看电影。", "周日我去看了第二部电影。"):
+        engine.maintain(wid, 2)
+        other = client.post(f"/api/workspaces/{wid}/sessions", json={}).json()["id"]
+        send(client, wid, other, text).raise_for_status()
+    imp = next(m for m in engine.list(wid) if m["kind"] == "impression")
+    assert "星砂影院" in imp["content"]
+    with service.store.connect() as db:
+        db.execute("UPDATE workspaces SET summary='星砂影院',summary_dirty=0 WHERE id=?", (wid,))
+        db.execute("UPDATE memories SET embedding_json='[1,0]',interaction_note='星砂影院' WHERE id=?", (original["id"],))
+    if change == "delete_session":
+        service.delete_session(wid, first)
+    elif change == "delete_card":
+        engine.delete(wid, original["id"])
+    elif change == "retract":
+        engine.edit(wid, original["id"], MemoryEdit(status="retracted"))
+    elif change == "edit":
+        fixed = engine.edit(wid, original["id"], MemoryEdit(content="我在青石影院看电影。"))
+        assert not fixed["embedding"] and not fixed["interaction_note"]
+    else:
+        seed(client, wid, other, "纠正一下，我去的是青石影院。", key="fixed",
+             topics=["兴趣"], operation="correct", target_id=original["id"])
+
+    assert not service.store.workspace(wid)["summary"]
+    assert all(m["id"] != imp["id"] for m in engine.list(wid))
+    assert any("周六" in m["content"] for m in engine.list(wid))
+    for query in ("今天想找个电影看看。", "还记得之前看的电影吗？"):
+        _, hits = engine.retrieve(wid, query)
+        assert "星砂影院" not in format_memory_for_reply(hits)
+        assert not any("星砂影院" in m["content"] for m in hits)
+    engine.maintain(wid, 2)
+    send(client, wid, other, "晚上看了部新电影。").raise_for_status()
+    rebuilt = next(m for m in engine.list(wid) if m["kind"] == "impression")
+    assert "星砂影院" not in rebuilt["content"]
+    assert not service.store.rows("PRAGMA foreign_key_check")
+
+
 def test_sqlite_migration_upgrades_legacy_v01_memories_table(tmp_path):
     import sqlite3
     db_file = tmp_path / 'legacy.sqlite3'
@@ -487,6 +638,8 @@ def test_multilingual_recall_cues_and_language_mirroring_prompts():
     assert is_explicit_recall_query("Do you still remember what I had for lunch?") is True
     assert is_explicit_recall_query("前に話したお店のこと覚えてる？") is True
     assert is_explicit_recall_query("Hello, nice weather today.") is False
+    assert is_explicit_recall_query("Remember to buy the groceries.") is False
+    assert is_explicit_recall_query("我家的猫叫什么来着？") is True
     assert "饮食" in topic_tags("I had poached chicken for lunch today.")
     assert "学习" in topic_tags("研究室の合格通知をもらえたよ")
 

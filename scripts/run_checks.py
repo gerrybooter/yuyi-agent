@@ -8,6 +8,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
+from yuyi import __version__
 from yuyi.memory import MemoryEngine, pack, relevance, CONTEXT_BYTES
 from yuyi.models import Candidate
 from yuyi.store import Store, uid
@@ -65,7 +66,7 @@ def run():
                                  "explicitly_unrelated_keys_injected":sorted(keys & set(probe["forbidden_keys"])),
                                  "context_bytes":len(context.encode()),"active_memories":sum(m["status"]=="active" for m in engine.list(wid)),
                                  "archived_memories":sum(m["status"]=="archived" for m in engine.list(wid))})
-    result={"kind":"deterministic_mechanism_check","code_version":"0.1.0","fixture_version":fixture["version"],
+    result={"kind":"deterministic_mechanism_check","code_version":__version__,"fixture_version":fixture["version"],
             "input_sha256":hashlib.sha256(raw).hexdigest(),"time_origin":fixture["time_origin"],"memory_budget_utf8_bytes":CONTEXT_BYTES,
             "llm_calls":0,"notes":["all_notes 是完整笔记上限检查，不是 LLM 摘要基线。网页中的摘要模式需要真实模型另测。",
             "relevance_only 为本项目字串/主题检索参考，不是原文复现。",

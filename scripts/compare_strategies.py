@@ -1,238 +1,254 @@
-"""多会话对比脚本：比较整理摘要、无淡化检索与生命周期。
+"""用同一份合成历史做四路配对回放。默认离线，不改写旧报告或用户数据库。
 
-默认使用本地规则演示（0 模型调用，检查流程与上下文差异）：
-    .\\.venv\\Scripts\\python.exe scripts\\compare_strategies.py
-使用 --episode-fade binary 可重放原归档截断策略。
-
-连接已保存的真实模型（如 DeepSeek）生成盲读对比表：
-    .\\.venv\\Scripts\\python.exe scripts\\compare_strategies.py --live
+--live 允许选择的真实接口消耗额度。每轮结果在独立目录，blind.md 用于盲读，
+audit.json 包含对照标签与实际提供的上下文，禁止交给盲读者。
 """
 import argparse
+from collections import Counter
+from datetime import datetime, timedelta
 import hashlib
 import json
+from pathlib import Path
 import random
 import sys
 import tempfile
-from datetime import datetime, timedelta
-from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from yuyi import __version__
 from yuyi.config import Settings
-from yuyi.memory import CONTEXT_BYTES, format_memory_for_reply, pack, relevance
-from yuyi.models import ChatInput
-from yuyi.provider import Provider
+from yuyi.memory import CONTEXT_BYTES, MemoryEngine, is_explicit_recall_query, pack, pack_reply, relevance
 from yuyi.persona import PERSONA_VERSIONS
-from yuyi.service import ChatService
+from yuyi.provider import Provider
+from yuyi.service import fit_text
 from yuyi.store import Store, uid
 
-CONDITIONS = (
-    ("summary", "B2：整理摘要（类 .md 快照）"),
-    ("flat_retrieval", "A：无淡化基础检索"),
-    ("lifecycle", "C：生命周期"),
-)
+CONDITIONS = {
+    "summary": "有界摘要快照",
+    "flat": "无淡化检索，同样的分栏格式",
+    "lifecycle": "生命周期，分栏且隐藏印象细节",
+    "plain": "同一批生命周期卡，完整展示且不分栏",
+}
 
 
-def run_condition(
-    cond_key: str, traj: dict, base_config: dict, temp_dir: Path,
-    *, smooth_episode_fade: bool, seed: int,
-) -> dict:
-    store = Store(temp_dir / f"{traj['id']}-{cond_key}.sqlite3")
-    settings = Settings(temp_dir)
-    provider = Provider(settings, store)
-    service = ChatService(store, provider, settings)
+class CappedProvider(Provider):
+    """各阶段共用计数，失败的尝试也计入。只在显式 --live 时请求。"""
+    def __init__(self, settings, store, journal, max_calls):
+        super().__init__(settings, store)
+        self.journal = journal
+        self.max_calls = max_calls
+        self.count = 0
 
-    ws_strategy = "summary" if cond_key == "summary" else "lifecycle"
-    workspace = store.create_workspace(f"{traj['id']}-{cond_key}", ws_strategy)
-    wid = workspace["id"]
-    origin = datetime(2026, 1, 1, 12, 0, 0)
-    store.now = lambda space_id: (origin + timedelta(days=store.workspace(space_id)["clock_days"])).isoformat()
+    def reserve(self, stage):
+        if self.count >= self.max_calls:
+            raise RuntimeError(f"达到上限 {self.max_calls} 次，已停止，未发出下一次请求。")
+        self.count += 1
+        with self.journal.open("a", encoding="utf-8") as log:
+            print(stage, file=log)
+        print(f"  {self.count}/{self.max_calls} {stage}", flush=True)
 
-    config = dict(base_config)
-    for sess_spec in traj["sessions"]:
+    def complete(self, workspace_id, request_id, stage, messages, config, json_output=False):
+        self.reserve(stage)
+        return super().complete(workspace_id, request_id, stage, messages, config, json_output)
+
+    def embed(self, workspace_id, request_id, texts, config):
+        if texts and config["provider"] == "api" and config.get("embedding_model", "").strip():
+            self.reserve("embed")
+        return super().embed(workspace_id, request_id, texts, config)
+
+
+def build_history(store, wid, engine, provider, sessions, config):
+    """每个历史原话只抽一次。没有模拟助手回复、测题、预期答案或未来话轮。"""
+    warnings = []
+    for spec in sessions:
         with store.connect() as db:
-            db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (sess_spec["day"], wid))
-        sess = store.create_session(wid, sess_spec["title"])
-        for msg_text in sess_spec["messages"]:
-            # 各组的历史回放沿用原准入规则，渐退只应用于冻结历史之后的探针。
-            service.chat(
-                wid, sess["id"], ChatInput(content=msg_text, request_id=uid()),
-                config_override=config, smooth_episode_fade=False,
-            )
-            if cond_key == "flat_retrieval":
-                # 恢复为活跃记录，并移除巩固印象，保留无淡化对照的定义。
-                with store.connect() as db:
-                    db.execute("UPDATE memories SET status='active' WHERE workspace_id=? AND status='archived'", (wid,))
-                    db.execute("DELETE FROM memories WHERE workspace_id=? AND kind='impression'", (wid,))
+            db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (spec["day"], wid))
+        sid = store.create_session(wid, spec["title"])["id"]
+        recent = []
+        for text in spec["messages"]:
+            known = [{k: m[k] for k in ("id", "kind", "memory_key", "content", "status")}
+                     for m in engine.list(wid) if m["status"] in {"active", "archived"}]
+            result = provider.extract(wid, uid(), text, recent, known, config)
+            mid, at = uid(), store.now(wid)
+            with store.connect() as db:
+                db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (mid, wid, sid, "user", text, at, uid()))
+            _, rejected = engine.ingest(wid, mid, result.memories, auto_confirm=True)
+            warnings.extend(rejected)
+            recent.append({"role": "user", "content": text})
+    base = [m for m in engine.list(wid) if m["status"] == "active"]
+    base.sort(key=lambda m: (m["kind"] == "habit", m["importance"], m["updated_at"]), reverse=True)
+    _, bounded = pack(base, budget=18000)
+    summary = fit_text(provider.summarize(wid, uid(), bounded, config)) if bounded else ""
+    for topic, episodes in engine.find_consolidation_candidates(wid):
+        item = provider.consolidate(wid, uid(), topic, episodes, config)
+        engine.save_consolidation(wid, topic, episodes, item)
+    # 只批量嵌入历史，提问另算，不能将测题带进历史构建。
+    records = [m for m in engine.list(wid) if m["status"] == "active"]
+    texts = [(m["content"] + " " + m["interaction_note"]).rstrip() for m in records]
+    vectors = provider.embed(wid, uid(), texts, config)
+    if vectors:
+        with store.connect() as db:
+            db.executemany("UPDATE memories SET embedding_json=? WHERE id=? AND workspace_id=?",
+                           [(json.dumps(vec), m["id"], wid) for m, vec in zip(records, vectors, strict=True)])
+    return summary, warnings
 
-    # 推进至测试探针日；探针本身在独立临时连接上只读运行，绝不污染历史记忆
+
+def flat_cards(engine, wid, query, vector):
+    """基础检索只忽略时间与巩固，沿用相同的相关性算法和分栏提示。"""
+    records = [m for m in engine.list(wid) if m["status"] in {"active", "archived"}
+               and m["kind"] in {"habit", "episode", "fact"}]
+    if is_explicit_recall_query(query):
+        engine.attach_recall_quotes(wid, records)
+    for card in records:
+        card["relevance"] = relevance(query, card, vector)
+    ordered = sorted((m for m in records if m["relevance"] >= 0.13),
+                     key=lambda m: m["relevance"], reverse=True)
+    return pack_reply(ordered)
+
+
+def plain_context(records):
+    # 保持与分栏组相同的卡片集合。若任一组超预算，双方都放弃同一条末位候选。
+    return "\n".join("- " + (m.get("source_quote") or m["content"]) for m in records)
+
+
+def prepare_conditions(engine, wid, query, vector, summary, seed, smooth=True):
+    detail = {}
+    # 同一批卡、同一时点和向量，仅切换是否平滑淡出。比较检索结果，不重复请求回复模型。
+    modes = {}
+    for name, draw_seed in (("smooth", seed), ("binary", None)):
+        selected_mode = (name == "smooth") == smooth
+        modes[name] = engine.retrieve(
+            wid, query, query_embedding=vector, episode_admission_seed=draw_seed,
+            report=detail if selected_mode else None, for_reply=True, record_usage=False,
+        )
+    detail["fade_ablation"] = {name: [m["id"] for m in selection] for name, (_, selection) in modes.items()}
+    context, cards = modes["smooth" if smooth else "binary"]
+    while len(plain_context(cards).encode()) > CONTEXT_BYTES:
+        context, cards = pack_reply(cards[:-1])
+    detail["paired_count"] = len(cards)
+    variants = {
+        "summary": (summary, []),
+        "flat": flat_cards(engine, wid, query, vector),
+        "lifecycle": (context, cards),
+        "plain": (plain_context(cards), cards),
+    }
+    return variants, detail
+
+
+def usage(store, wid):
+    return store.rows("""
+        SELECT stage, model, COUNT(*) AS calls, SUM(success) AS succeeded,
+               SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+               ROUND(SUM(latency_ms), 1) AS elapsed_ms
+        FROM llm_calls WHERE workspace_id=? GROUP BY stage, model ORDER BY stage
+    """, (wid,))
+
+
+def run_trajectory(store, provider, traj, config, seed=42, smooth=True):
+    wid = store.create_workspace(traj["id"], "lifecycle")["id"]
+    engine = MemoryEngine(store)
+    store.now = lambda space: (datetime(2026, 1, 1, 12) + timedelta(days=store.workspace(space)["clock_days"])).isoformat()
+    summary, warnings = build_history(store, wid, engine, provider, traj["sessions"], config)
     with store.connect() as db:
         db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (traj["advance_to_day"], wid))
-    if cond_key == "lifecycle":
-        service.memory.maintain(wid, 0)
+    engine.maintain(wid)
+    cards = engine.list(wid)
+    history = [{"id": m["id"], "kind": m["kind"], "status": m["status"], "content": m["content"],
+                "strength": m["strength"], "importance": m["importance"]} for m in cards]
+    build_cost = usage(store, wid)
+    probes = traj["probes"]
+    queries = [p["query"] for p in probes]
+    vectors = provider.embed(wid, uid(), queries, config) or [None] * len(queries)
+    results = []
+    for index, (query, vector) in enumerate(zip(queries, vectors, strict=True)):
+        key = f"{seed}:{traj['id']}:{index}"
+        variants, report = prepare_conditions(engine, wid, query, vector, summary, key, smooth)
+        order = list(CONDITIONS)
+        random.Random(key).shuffle(order)
+        outputs = []
+        for label, cond in zip("ABCD", order, strict=True):
+            context, selected = variants[cond]
+            if len(context.encode()) > CONTEXT_BYTES:
+                raise ValueError("记忆提示超预算")
+            rid = hashlib.sha256(f"{key}:{cond}".encode()).hexdigest()[:24]
+            # 所有探针不写入消息，使用相同模型、人格和空的短期窗口。只观测长期记忆。
+            reply = provider.reply(wid, rid, query, [], context, selected, config)
+            meta = provider.pop_reply_meta(rid)
+            cost = store.rows("""SELECT stage,input_tokens,output_tokens,latency_ms,success FROM llm_calls
+                                  WHERE workspace_id=? AND request_id=? ORDER BY rowid""", (wid, rid))
+            selected_info = [{k: m.get(k) for k in ("id", "kind", "relevance", "source_quote",
+                             "recalled_from_archive", "admission_probability")} for m in selected]
+            outputs.append({"label": label, "condition": cond, "context_bytes": len(context.encode()),
+                            "cards": selected_info, "context": context, "reply": reply, "calls": cost,
+                            "persona_version": meta.get("persona_version"), "rewritten": meta.get("rewritten")})
+        results.append({"query": query, "name": probes[index]["name"], "retrieval": report, "outputs": outputs})
+    return {"trajectory": traj["id"], "day": traj["advance_to_day"], "history": history, "warnings": warnings,
+            "build_usage": build_cost, "total_usage": usage(store, wid), "probes": results}
 
-    probe_outputs = []
-    use_embed = config.get("provider") == "api" and bool((config.get("embedding_model") or "").strip())
-    for index, probe in enumerate(traj["probes"]):
-        query = probe["query"]
-        query_emb = None
-        if use_embed and cond_key in {"flat_retrieval", "lifecycle"}:
-            try:
-                vecs = provider.embed(wid, uid(), [query], config)
-                query_emb = vecs[0] if vecs else None
-            except Exception:
-                query_emb = None
-        if cond_key == "summary":
-            records = [m for m in service.memory.list(wid) if m["status"] == "active"]
-            ws_row = store.workspace(wid)
-            if ws_row["summary_dirty"]:
-                records.sort(key=lambda m: (m["kind"] in {"habit", "impression"}, m["importance"], m["updated_at"]), reverse=True)
-                _, summary_records = pack(records, budget=18000)
-                context = provider.summarize(wid, uid(), summary_records, config)[:CONTEXT_BYTES]
-                with store.connect() as db:
-                    db.execute("UPDATE workspaces SET summary=?,summary_dirty=0 WHERE id=?", (context, wid))
-            else:
-                context = ws_row["summary"]
-            selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
-        elif cond_key == "flat_retrieval":
-            memories = [
-                m for m in service.memory.list(wid)
-                if m["status"] in {"active", "archived"} and m["kind"] not in {"impression", "agent_stance"}
-            ]
-            scored = []
-            for m in memories:
-                rel = relevance(query, m, query_embedding=query_emb)
-                if rel >= 0.13:
-                    m["relevance"] = round(rel, 4)
-                    scored.append(m)
-            scored.sort(key=lambda m: m["relevance"], reverse=True)
-            context, selected = pack(scored, budget=CONTEXT_BYTES)
-        else:
-            probe_seed = f"{seed}:{traj['id']}:{index}" if smooth_episode_fade else None
-            _, selected = service.memory.retrieve(
-                wid, query, budget=CONTEXT_BYTES, query_embedding=query_emb, episode_admission_seed=probe_seed,
-            )
-            context = format_memory_for_reply(selected, budget=CONTEXT_BYTES)
 
-        reply_text = provider.reply(wid, uid(), query, [], context, selected, config)
-        probe_outputs.append({
-            "probe_name": probe["name"],
-            "query": query,
-            "context_bytes": len(context.encode("utf-8")),
-            "context": context,
-            "reply": reply_text,
-        })
-
-    usage = store.one("SELECT COUNT(*) AS calls, COALESCE(SUM(input_tokens),0) AS in_tok, COALESCE(SUM(output_tokens),0) AS out_tok FROM llm_calls WHERE workspace_id=?", (wid,))
-    mem_counts = {r["status"]: r["count"] for r in store.rows("SELECT status, COUNT(*) AS count FROM memories WHERE workspace_id=? GROUP BY status", (wid,))}
-    return {"condition": cond_key, "usage": usage, "memory_counts": mem_counts, "probes": probe_outputs}
+def blind_text(runs):
+    lines = ["# 对话盲读", "", "每题独立。先看给定历史，再选你愿意接着聊的版本。可并列，也可都不选。", ""]
+    for i, run in enumerate(runs, 1):
+        lines.append(f"## 历史 {i}")
+        for session in run["source"]:
+            lines.extend(f"- 第 {session['day']} 天 · {text}" for text in session["messages"])
+        for j, row in enumerate(run["probes"], 1):
+            lines += ["", f"### {i}.{j}　{row['query']}", ""]
+            for candidate in row["outputs"]:
+                lines += [f"**{candidate['label']}**　{candidate['reply']}", ""]
+            lines += ["我的选择 ____　哪句有依据 / 哪句多余 ____", ""]
+    return "\n".join(lines)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="比较整理摘要、无淡化检索与生命周期策略。")
-    parser.add_argument("--live", action="store_true", help="使用本机已保存的真实 API 模型运行（会产生少量 API 调用）")
-    parser.add_argument("--persona", choices=PERSONA_VERSIONS, default=None, help="覆盖对话性格与回复模式")
-    parser.add_argument("--temperature", default=None, help="覆盖对话采样温度（数字如 0.7，或 default 表示跟随服务端默认）")
-    parser.add_argument("--episode-fade", choices=("smooth", "binary"), default="smooth", help="采用概率淡出或原归档截断")
-    parser.add_argument("--seed", type=int, default=42, help="盲读标签与记忆准入抽样的种子")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live", action="store_true", help="只使用本机已配置的模型处理公开合成轨迹，可能产生费用")
+    parser.add_argument("--max-calls", type=int, default=60, help="全部模型请求的总次数上限，包括失败尝试")
+    parser.add_argument("--persona", choices=PERSONA_VERSIONS)
+    parser.add_argument("--temperature", help="0 到 2 或 default")
+    parser.add_argument("--episode-fade", choices=("smooth", "binary"), default="smooth")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--output", type=Path, help="新的输出目录，拒绝覆盖已有报告")
     args = parser.parse_args()
-
-    real_settings = Settings().snapshot()
-    if args.persona:
-        real_settings["persona_mode"] = args.persona
-    if args.temperature is not None:
-        raw_temp = str(args.temperature).strip().lower()
-        if raw_temp in {"default", "none", "null"}:
-            real_settings["temperature"] = None
-        else:
-            temp_val = round(float(raw_temp), 2)
-            if not (0.0 <= temp_val <= 2.0):
-                raise SystemExit("--temperature 必须在 0.0 到 2.0 之间，或填 default。")
-            real_settings["temperature"] = temp_val
-    if args.live:
-        if real_settings.get("provider") != "api" or not real_settings.get("model"):
-            raise SystemExit("尚未在余忆中配置真实 API 模型。请先启动余忆在左下角完成模型设置，或去掉 --live 先跑规则检查。")
-        config = real_settings
-        temp_desc = config.get("temperature") if config.get("temperature") is not None else "服务端默认"
-        mode_title = f"真实模型调用（模型：{config['model']}，temperature：{temp_desc}）"
-    else:
-        config = {**real_settings, "provider": "demo", "embedding_model": ""}
-        mode_title = "本地规则演示（0 模型调用，仅核验注入上下文差异）"
-
-    fixture_path = ROOT / "experiments" / "companion_trajectories.json"
-    raw = fixture_path.read_bytes()
+    raw = (ROOT / "experiments" / "companion_trajectories.json").read_bytes()
     fixture = json.loads(raw)
-    out_dir = ROOT / "artifacts"
-    out_dir.mkdir(exist_ok=True)
-
-    rng = random.Random(args.seed)
-    smooth_episode_fade = args.episode_fade == "smooth"
-    fade_label = "单次经历概率淡出" if smooth_episode_fade else "原归档截断"
-    conditions = [
-        (key, f"{label}（{fade_label}）" if key == "lifecycle" else label)
-        for key, label in CONDITIONS
-    ]
-    all_runs = {}
-    with tempfile.TemporaryDirectory(prefix="compare-", dir=out_dir) as temp_str:
-        temp_dir = Path(temp_str)
+    mode = "live" if args.live else "offline"
+    target = args.output or (ROOT / "artifacts" / f"replay-{mode}-{datetime.now():%Y%m%d-%H%M%S-%f}")
+    with tempfile.TemporaryDirectory() as temp:
+        settings = Settings() if args.live else Settings(temp)
+        config = settings.snapshot()
+        if not args.live:
+            config.update(provider="demo", embedding_model="")
+        elif config["provider"] != "api" or not config.get("model"):
+            parser.error("请在本地设置中配置真实对话模型，或去掉 --live。")
+        if args.persona:
+            config["persona_mode"] = args.persona
+        if args.temperature is not None:
+            value = None if args.temperature.lower() in {"none", "default", "null"} else float(args.temperature)
+            if value is not None and not 0 <= value <= 2:
+                parser.error("temperature 超出范围")
+            config["temperature"] = value
+        target.mkdir(parents=True, exist_ok=False)
+        print(target, flush=True)
+        store = Store(Path(temp) / "replay.sqlite3")
+        provider = CappedProvider(settings, store, target / "attempts.log", args.max_calls if args.live else 0)
+        meta = {"version": __version__, "mode": mode, "seed": args.seed, "episode_fade": args.episode_fade,
+                "fixture_sha256": hashlib.sha256(raw).hexdigest(), "budget_bytes": CONTEXT_BYTES,
+                "model": config["model"] if args.live else "demo", "embedding": config["embedding_model"],
+                "temperature": config["temperature"], "persona": config["persona_mode"], "conditions": CONDITIONS,
+                "scope": "每条轨迹仅构建一次。探针只比较长期记忆，不包含连续轮次冷却、时间轴和可选模块。",
+                "runs": []}
         for traj in fixture["trajectories"]:
-            all_runs[traj["id"]] = {
-                cond_key: run_condition(
-                    cond_key, traj, config, temp_dir,
-                    smooth_episode_fade=smooth_episode_fade, seed=args.seed,
-                )
-                for cond_key, _ in conditions
-            }
-
-    md_lines = [
-        "# 余忆策略对比报告（整理摘要 vs. 无淡化检索 vs. 生命周期）",
-        "",
-        f"- 运行模式：{mode_title}",
-        f"- 生命周期探针准入：{fade_label}，随机种子 `{args.seed}`",
-        f"- 轨迹文件哈希：`{hashlib.sha256(raw).hexdigest()[:16]}`",
-        f"- 统一跨会话记忆预算：`{CONTEXT_BYTES}` UTF-8 字节",
-        "",
-    ]
-    key_map_lines = ["## 附录：盲读编号对应表（建议先看上方盲读完再核对）", ""]
-
-    for traj in fixture["trajectories"]:
-        tid = traj["id"]
-        md_lines += [f"## 轨迹：{traj['title']}（测试日：第 {traj['advance_to_day']} 天）", ""]
-        for cond_key, cond_label in conditions:
-            run_data = all_runs[tid][cond_key]
-            u = run_data["usage"]
-            mc = run_data["memory_counts"]
-            md_lines.append(f"- **{cond_label}**：活跃记忆 {mc.get('active', 0)} 条，归档 {mc.get('archived', 0)} 条；累计模型调用 {u['calls']} 次（输入 {u['in_tok']} / 输出 {u['out_tok']} tokens）")
-        md_lines.append("")
-
-        num_probes = len(traj["probes"])
-        for p_idx in range(num_probes):
-            probe_info = traj["probes"][p_idx]
-            md_lines += [f"### 探针 {p_idx + 1}：{probe_info['name']}", f"> **用户输入**：{probe_info['query']}", ""]
-            shuffled = list(conditions)
-            rng.shuffle(shuffled)
-            labels = ["候选甲", "候选乙", "候选丙"]
-            mapping_desc = []
-            for label, (cond_key, cond_name) in zip(labels, shuffled):
-                p_out = all_runs[tid][cond_key]["probes"][p_idx]
-                mapping_desc.append(f"{label}={cond_name}")
-                md_lines += [
-                    f"#### {label}（注入 {p_out['context_bytes']} 字节）",
-                    f"- **助手回复**：{p_out['reply']}",
-                    "<details><summary>展开查看本轮注入的记忆上下文</summary>",
-                    "",
-                    "```text",
-                    p_out["context"] or "（未注入跨会话记忆）",
-                    "```",
-                    "</details>",
-                    "",
-                ]
-            key_map_lines.append(f"- {traj['title']} · 探针 {p_idx + 1}：{' ｜ '.join(mapping_desc)}")
-
-    md_lines += ["---", "", *key_map_lines, ""]
-    report_path = out_dir / ("strategy-comparison.md" if smooth_episode_fade else "strategy-comparison-binary.md")
-    report_path.write_text("\n".join(md_lines), encoding="utf-8")
-    print(f"对比完成（{mode_title}），报告已生成：{report_path}")
+            run = run_trajectory(store, provider, traj, config, args.seed, args.episode_fade == "smooth")
+            run["source"] = [{"day": s["day"], "messages": s["messages"]} for s in traj["sessions"]]
+            meta["runs"].append(run)
+            (target / "audit.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            print(traj["id"], dict(Counter(m["status"] for m in run["history"])), flush=True)
+        if args.live:
+            (target / "blind.md").write_text(blind_text(meta["runs"]), encoding="utf-8")
+        else:
+            print("规则演示只检查上下文和流程，不用规则回复评价自然度。")
+        print(f"完成，尝试请求 {provider.count} 次。详见 {target / 'audit.json'}")
 
 
 if __name__ == "__main__":

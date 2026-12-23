@@ -19,7 +19,7 @@ TENTATIVE_HABIT_STRENGTH = 0.38  # 软性互动纠偏的初始保持值（低于
 TENTATIVE_HABIT_HALF_LIFE_DAYS = 5.0  # 试探性习惯初始半衰期（约 6 天后跌破 0.18 归档）
 CONFIRMED_HABIT_MIN_STRENGTH = 0.72  # 跨事件二次印证后升级的最小基准强度
 CONFIRMED_HABIT_MIN_HALF_LIFE_DAYS = 30.0  # 跨事件二次印证后升级的最小半衰期（约两个月）
-INDEPENDENT_GAP_HOURS = 12.0  # 自动判定独立新事件的最小时间间隔（同会话内）
+INDEPENDENT_GAP_HOURS = 12.0  # 自动强化、巩固均以时间间隔为下限，开新窗口不算一次新经历
 CONSOLIDATION_THRESHOLD = 3  # 同一具体主题累积多少次独立经历后触发印象巩固
 SESSION_RECALL_COOLDOWN_TURNS = 3  # 同会话内连续若干轮不重复推送同一条非习惯记忆（DuduLove Recall Ledger）
 SESSION_RECALL_COOLDOWN_HOURS = 2.0  # 超过该间隔视为新聊天段，自动解冻会话冷却
@@ -52,7 +52,7 @@ EXPLICIT_RECALL_CUES = (
 TOPICS = {
     "工作": ["上班", "下班", "打工", "面试", "工作", "主管", "公司", "同事", "入职", "offer", "应聘", "辞职", "实习", "团队", "报到", "加班", "职场", "interview", "work", "job", "intern", "company", "team", "面接", "仕事", "インターン"],
     "学习": ["考试", "成绩", "复习", "论文", "毕设", "开题", "答辩", "学校", "录取", "大学", "研究", "修士", "实验室", "导师", "exam", "thesis", "paper", "research", "lab", "university", "admission", "study", "試験", "論文", "研究", "研究室", "合格"],
-    "饮食": ["午饭", "晚饭", "早餐", "吃饭", "做饭", "外卖", "堂食", "线下店", "餐厅", "食堂", "白切鸡", "咖啡", "喝茶", "饮料", "喜欢喝", "奶茶", "夜宵", "快餐", "lunch", "dinner", "breakfast", "food", "meal", "chicken", "coffee", "tea", "delivery", "restaurant", "昼ごはん", "夕飯", "食事", "コーヒー", "デリバリー"],
+    "饮食": ["午饭", "晚饭", "早餐", "吃饭", "做饭", "外卖", "堂食", "线下店", "餐厅", "食堂", "鸡肉", "咖啡", "喝茶", "饮料", "喜欢喝", "奶茶", "夜宵", "快餐", "lunch", "dinner", "breakfast", "food", "meal", "chicken", "coffee", "tea", "delivery", "restaurant", "昼ごはん", "夕飯", "食事", "コーヒー", "デリバリー"],
     "生活": ["午饭", "晚饭", "吃饭", "做饭", "咖啡", "喝茶", "饮料", "喜欢喝", "租房", "搬家", "熬夜", "失眠", "感冒", "运动", "通勤", "sleep", "commute", "exercise", "weekend", "home", "睡眠", "運動", "通勤"],
     "情绪": ["焦虑", "紧张", "难过", "烦", "压力", "吐槽", "倾诉", "安慰", "害怕", "开心", "心烦", "烦躁", "疲惫", "委屈", "迷茫", "stressed", "stress", "anxious", "nervous", "tired", "vent", "happy", "upset", "不安", "緊張", "疲れ", "うれしい", "しんどい"],
     "交流": ["建议", "分析", "听我", "倾听", "回复", "聊天", "说话", "陪我", "说教", "大道理", "清单", "简短", "啰嗦", "头大", "advice", "listen", "reply", "chat", "bullet", "list", "アドバイス", "聞いて", "返信"],
@@ -88,6 +88,10 @@ def _negation_signature(text: str) -> tuple[str, ...]:
 
 def is_explicit_recall_query(query: str) -> bool:
     lowered = (query or "").lower()
+    if re.search(r"(?:叫什么|叫啥|哪[家个次顿天])(?:名字)?来着|(?:上次|之前|以前|最早|那次).{0,36}(?:叫什么|叫啥|哪[家个次顿]|来着)", lowered):
+        return True
+    if re.match(r"^(please\s+)?remember to\b", lowered.strip()):
+        return False
     return any(cue in lowered for cue in EXPLICIT_RECALL_CUES)
 
 
@@ -122,6 +126,17 @@ def episode_admission_draw(seed: str, memory: dict) -> float:
     return int.from_bytes(digest[:4], "big") / (1 << 32)
 
 
+def _shared_phrase(query, source):
+    """连续三个中日文字符且两个二元组都不是常见虚词。避免靠给每个实体加词表来召回。"""
+    return any(
+        text[i:i + 2] not in STANCE_FILLER_BIGRAMS
+        and text[i + 1:i + 3] not in STANCE_FILLER_BIGRAMS
+        and text[i:i + 3] in source
+        for text in re.findall(r"[\u3040-\u30ff\u3400-\u9fff]{3,}", query)
+        for i in range(len(text) - 2)
+    )
+
+
 VECTOR_COSINE_FLOOR = 0.46  # 稠密向量余弦死区下限（依据 bge-m3 实测：中文无关句多落在 0.38–0.46，真实相关句多 >= 0.52）
 
 
@@ -137,7 +152,8 @@ def relevance(query, memory, query_embedding=None):
 
     merged_text = memory["content"] + (" " + memory.get("interaction_note", "") if memory.get("interaction_note") else "")
     lexical = max(_bigram_cos(memory["content"]), _bigram_cos(merged_text))
-    merged_grams = {normalized(merged_text)[i:i+2] for i in range(max(0, len(normalized(merged_text))-1))}
+    normalized_memory = normalized(merged_text)
+    merged_grams = {normalized_memory[i:i+2] for i in range(len(normalized_memory) - 1)}
     meaningful_shared = len((set(qgrams) & merged_grams) - STANCE_FILLER_BIGRAMS)
     meaningful_ratio = meaningful_shared / max(1, min(len(qgrams), len(merged_grams))) if qgrams and merged_grams else 0.0
     qtags = set(topic_tags(query))
@@ -154,6 +170,8 @@ def relevance(query, memory, query_embedding=None):
         specific_m = mtags - {"情绪", "交流"}
         topical = len(specific_q & specific_m) / max(1, len(specific_q)) if specific_q else 0.0
         combined = min(1.0, 0.65 * lexical + 0.35 * topical)
+        if memory["kind"] in {"episode", "fact"} and meaningful_shared >= 3 and _shared_phrase(q, normalized_memory):
+            combined = max(combined, 0.15)
     # 交流方式只有在适用场景才生效，避免每轮都注入同一条习惯。
     if memory["kind"] == "habit":
         if memory.get("scope") in {"general", "全局", "所有交流"}:
@@ -193,50 +211,81 @@ def pack(records, budget=CONTEXT_BYTES):
     return "\n".join(lines), selected
 
 
-def format_memory_for_reply(records, budget=CONTEXT_BYTES) -> str:
-    """将选定记忆拆分为隐式相处分寸、过往经历事实与余忆自身看法轨迹，严格受同一字节预算约束。"""
-    if not records:
-        return ""
-    implicit_Header = "[隐式相处分寸与牵挂｜仅用于调整回应语气与态度，严禁向用户逐字背诵]"
-    explicit_Header = "[可参考的过往经历与事实｜仅在话题自然契合或用户主动追问时轻巧呼应，切勿强行翻旧账]"
-    stance_Header = "[余忆自己过往表达过的看法与变化｜仅作自身连贯性参考，有新理由可以继续调整]"
-    implicit_lines, explicit_lines, stance_lines = [], [], []
+_IMPLICIT = "[隐式相处分寸与牵挂｜只影响语气，不点名或复述]"
+_EXPLICIT = "[可参考的过往经历与事实｜过去的情况未必延续至今，原话优先]"
+_STANCE = "[余忆自己过往表达过的看法与变化｜可根据新信息调整]"
+
+
+def _reply_line(rec):
+    if rec["kind"] == "impression":
+        # 印象可能提到已淡出的细节。生成层只观察到主题熟悉度，不能从这一栏反推出人名或店名。
+        topic = next((tag for tag in rec.get("topics", []) if tag in TOPICS), "日常")
+        return _IMPLICIT, f"- [日常牵挂] 以前多次聊过{topic}，不据此推断固定习惯。"
+    if rec["kind"] == "habit":
+        scope = f"（适用：{rec['scope']}）" if rec.get("scope") else ""
+        return _IMPLICIT, f"- [相处默契]{scope} {rec['content']}"
+    if rec["kind"] == "agent_stance":
+        note = f"｜变化轨迹：{rec['interaction_note']}" if rec.get("interaction_note") else ""
+        return _STANCE, f"- {rec['content']}{note}"
+    meta = []
+    if rec.get("recalled_from_archive"):
+        meta.append("归档回溯")
+    date = rec.get("source_date") or rec.get("created_at", "")[:10]
+    if date:
+        meta.append("记录于 " + date)
+    if rec.get("source_quote"):
+        meta.append("用户当时原话")
+        content = dumps(rec["source_quote"])
+    else:
+        if rec.get("event_time"):
+            meta.append(f"当时说的时间：{rec['event_time']}")
+        if rec.get("emotion"):
+            meta.append(f"当时情绪：{rec['emotion']}")
+        content = rec["content"]
+    prefix = f"（{'；'.join(meta)}）" if meta else ""
+    return _EXPLICIT, f"- {prefix}{content}"
+
+
+def pack_reply(records, budget=CONTEXT_BYTES):
+    """用最终提示文本核算预算，按候选优先级保留完整记录。审计与冷却仅统计实际入选的卡。"""
+    sections = {_IMPLICIT: [], _EXPLICIT: [], _STANCE: []}
+    selected = []
+    used = 0
     for rec in records:
-        if rec["kind"] in {"habit", "impression"}:
-            tag = "相处默契" if rec["kind"] == "habit" else "日常牵挂"
-            scope = f"（适用：{rec['scope']}）" if rec.get("scope") else ""
-            implicit_lines.append(f"- [{tag}]{scope} {rec['content']}")
-        elif rec["kind"] == "agent_stance":
-            note = f"｜变化轨迹：{rec['interaction_note']}" if rec.get("interaction_note") else ""
-            stance_lines.append(f"- {rec['content']}{note}")
-        else:
-            meta = []
-            if rec.get("recalled_from_archive"):
-                meta.append("归档回溯")
-            if rec.get("event_time"):
-                meta.append(f"时间：{rec['event_time']}")
-            if rec.get("emotion"):
-                meta.append(f"当时情绪：{rec['emotion']}")
-            prefix = f"（{'；'.join(meta)}）" if meta else ""
-            note = f"｜当时互动：{rec['interaction_note']}" if rec.get("interaction_note") else ""
-            explicit_lines.append(f"- {prefix}{rec['content']}{note}")
-    sections = []
-    if implicit_lines:
-        sections.append((implicit_Header, implicit_lines))
-    if explicit_lines:
-        sections.append((explicit_Header, explicit_lines))
-    if stance_lines:
-        sections.append((stance_Header, stance_lines))
-    built_blocks = []
-    for header, items in sections:
-        kept = []
-        for item in items:
-            candidate_blocks = [*built_blocks, "\n".join([header, *kept, item])]
-            if len("\n\n".join(candidate_blocks).encode("utf-8")) <= budget:
-                kept.append(item)
-        if kept:
-            built_blocks.append("\n".join([header, *kept]))
-    return "\n\n".join(built_blocks)
+        header, line = _reply_line(rec)
+        extra = len(line.encode("utf-8")) + 1
+        if not sections[header]:
+            extra += len(header.encode("utf-8")) + (2 if used else 0)
+        if used + extra > budget:
+            continue
+        used += extra
+        sections[header].append(line)
+        selected.append(rec)
+    context = "\n\n".join("\n".join([header, *items]) for header, items in sections.items() if items)
+    return context, selected
+
+
+def format_memory_for_reply(records, budget=CONTEXT_BYTES) -> str:
+    return pack_reply(records, budget)[0]
+
+
+def _recall_anchor(query, memory):
+    """主动问旧事时，用具体词或连续片段补救向量漏召回。宽泛话题和问句本身不作锚点。"""
+    text = memory.get("source_quote") or memory["content"]
+    q = normalized(query)
+    source = normalized(text)
+    if not q or not source:
+        return False
+    # Latin trigram overlap alone would match unrelated words or shared articles like "the".
+    def words(s):
+        return set(re.findall(r"[a-z]{3,}", s.lower()))
+    shared = words(query) & words(text)
+    if any((word in shared if word.isascii() else word in q and word in source)
+           for tag in topic_tags(query) if tag not in {"情绪", "交流"} for word in TOPICS[tag]):
+        return True
+    stripped = re.sub(r"你还记得|还记得|你记得|之前|最早|以前|我说过|我提过|上次|那次|记不记得|"
+                      r"remember|diditell|lasttime|覚えている|覚えてる|前に話した", "", q)
+    return _shared_phrase(stripped, source)
 
 
 class MemoryEngine:
@@ -262,6 +311,42 @@ class MemoryEngine:
         rows = self.store.rows("SELECT * FROM memories WHERE workspace_id=? ORDER BY created_at DESC,rowid DESC", (workspace_id,))
         return [self._hydrate(row, now_iso) for row in rows]
 
+    def invalidate_impressions(self, db, workspace_id, message_ids, at):
+        """来源改变时，先撤下整条派生印象。只解绑来源会让旧摘要继续透露消失的细节。
+
+        与删改处于同一个事务。仍有效的经历在下一次正常写入时重新参与巩固，
+        不在用户点删除时把原话发送到模型。旧数据库也已有消息到印象的关联。
+        """
+        if not message_ids:
+            return
+        derived = db.execute("""
+            SELECT DISTINCT m.id FROM memories m
+            JOIN memory_sources s ON m.id=s.memory_id
+            WHERE m.workspace_id=? AND m.kind='impression'
+              AND s.message_id IN (SELECT value FROM json_each(?))
+        """, (workspace_id, dumps(list(message_ids)))).fetchall()
+        for row in derived:
+            db.execute("""
+                UPDATE memories SET consolidated=0
+                WHERE workspace_id=? AND kind='episode' AND id IN (
+                  SELECT e.memory_id FROM memory_sources e JOIN memory_sources i
+                    ON i.message_id=e.message_id WHERE i.memory_id=?
+                )
+            """, (workspace_id, row["id"]))
+            db.execute("DELETE FROM memories WHERE workspace_id=? AND id=?", (workspace_id, row["id"]))
+            self.store.log(db, workspace_id, None, "impression_invalidated",
+                           "来源有变，停用旧印象，等待有效经历重新巩固", {"id": row["id"]}, None, at)
+
+    def _source_changed(self, db, workspace_id, memory_id, at):
+        ids = [row["message_id"] for row in db.execute("""
+            SELECT s.message_id FROM memory_sources s JOIN memories m ON s.memory_id=m.id
+            WHERE m.workspace_id=? AND m.id=? AND m.kind='episode'
+        """, (workspace_id, memory_id))]
+        self.invalidate_impressions(db, workspace_id, ids, at)
+        db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
+        # 更正、撤回或删卡后，时间轴只从新窗口边界开始，旧快照也不再复用。
+        db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (workspace_id,))
+
     def ingest(self, workspace_id, message_id, candidates, auto_confirm=False, embeddings=None):
         message = self.store.one("SELECT * FROM messages WHERE id=? AND workspace_id=? AND role='user'", (message_id, workspace_id))
         if not message:
@@ -271,7 +356,7 @@ class MemoryEngine:
         for idx, candidate in enumerate(candidates):
             embedding_vec = embeddings[idx] if embeddings and idx < len(embeddings) else None
             # 精确引文是最低来源门槛，不等于内容已经完成语义事实校验。
-            if candidate.evidence_quote.strip() not in message["content"]:
+            if not candidate.evidence_quote.strip() or candidate.evidence_quote.strip() not in message["content"]:
                 rejected.append("抽取引文不在用户原文中，已拒绝写入。")
                 continue
             habit_mode = ""
@@ -297,8 +382,8 @@ class MemoryEngine:
                             {"rejection_id": blocked["id"]}, at,
                         )
                     continue
-            new_source_id = None
-            is_existing = False
+            added = False
+            retelling = candidate.is_retelling or any(cue in message["content"] for cue in RETELLING_CUES)
             with self.store.connect() as db:
                 if candidate.operation in {"correct", "retract"}:
                     target = db.execute("SELECT * FROM memories WHERE id=? AND workspace_id=?", (candidate.target_id, workspace_id)).fetchone()
@@ -311,6 +396,7 @@ class MemoryEngine:
                         changed.append(already["id"])
                         continue
                     status = "retracted" if candidate.operation == "retract" else "superseded"
+                    self._source_changed(db, workspace_id, candidate.target_id, at)
                     db.execute("UPDATE memories SET status=?,updated_at=? WHERE id=?", (status, at, candidate.target_id))
                     self.store.log(db, workspace_id, candidate.target_id, status, "用户明确更正或撤回", dict(target), {"status": status, "source_message_id": message_id}, at)
                     self.record_rejection(db, workspace_id, dict(target), f"用户明确{status}旧记忆", at)
@@ -320,7 +406,6 @@ class MemoryEngine:
                         continue
                 existing = db.execute("SELECT * FROM memories WHERE workspace_id=? AND kind=? AND memory_key=? AND status IN ('active','archived') ORDER BY rowid DESC LIMIT 1", (workspace_id, candidate.kind, candidate.key)).fetchone() if candidate.operation == "add" else None
                 if existing:
-                    is_existing = True
                     memory_id = existing["id"]
                     new_source_id = uid()
                     # 同一消息、同一经历的复述只关联来源，不自动强化。
@@ -328,6 +413,9 @@ class MemoryEngine:
                     if added:
                         self.store.log(db, workspace_id, memory_id, "source_linked", "补充来源；待检查是否为独立新事件", None, {"message_id": message_id}, at)
                 else:
+                    if candidate.operation == "add" and candidate.kind == "episode" and retelling:
+                        rejected.append("复述没有匹配到原经历，不另算一次新经历。")
+                        continue
                     memory_id = uid()
                     new_source_id = uid()
                     if candidate.kind == "habit" and habit_mode == "tentative":
@@ -352,7 +440,7 @@ class MemoryEngine:
                     self.store.log(db, workspace_id, memory_id, "created", reason, None, {"content": candidate.content, "strength": initial, "half_life_days": half_life, "habit_mode": habit_mode}, at)
                 db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
                 changed.append(memory_id)
-            if auto_confirm and is_existing and not candidate.is_retelling and not any(cue in message["content"] for cue in RETELLING_CUES):
+            if auto_confirm and added and not retelling:
                 self._auto_confirm_if_independent(workspace_id, memory_id, message)
         return changed, rejected
 
@@ -384,32 +472,39 @@ class MemoryEngine:
             self.confirm_evidence(workspace_id, memory_id, target["id"], f"auto:{new_message['created_at'][:13]}:{target['id'][:8]}")
 
     def find_consolidation_candidates(self, workspace_id, threshold=CONSOLIDATION_THRESHOLD):
-        """检查是否有具体主题累积了足够多的独立未巩固情景。返回 [(topic, episodes), ...]。"""
+        """按首条来源时间贪心选择间隔足够远的不同经历。避免多开窗口、同卡多引文凑次数。"""
         rows = self.store.rows("""
-            SELECT m.*, msg.session_id AS source_session_id, msg.created_at AS source_created_at
-            FROM memories m
-            JOIN memory_sources s ON s.memory_id = m.id
-            JOIN messages msg ON msg.id = s.message_id
+            SELECT m.*, MIN(msg.created_at) AS source_created_at
+            FROM memories m JOIN memory_sources s ON s.memory_id=m.id
+            JOIN messages msg ON msg.id=s.message_id AND msg.workspace_id=m.workspace_id
             WHERE m.workspace_id=? AND m.kind='episode' AND m.consolidated=0
-              AND m.status IN ('active','archived')
-            ORDER BY m.created_at ASC, m.rowid ASC
+              AND m.status IN ('active','archived') AND msg.role='user'
+            GROUP BY m.id ORDER BY source_created_at, m.rowid
         """, (workspace_id,))
         now_iso = self.store.now(workspace_id)
-        by_topic = defaultdict(dict)
+        by_topic = defaultdict(list)
         for raw in rows:
-            mem_id = raw["id"]
-            session_id = raw.pop("source_session_id")
-            src_time = raw.pop("source_created_at")
+            src_time = datetime.fromisoformat(raw.pop("source_created_at"))
             episode = self._hydrate(raw, now_iso)
-            episode["_bucket"] = (session_id, src_time[:10])
-            for topic in set(episode["topics"]) - {"情绪", "交流"}:
-                by_topic[topic].setdefault(mem_id, episode)
+            for topic in dict.fromkeys(episode["topics"]):
+                if topic not in {"情绪", "交流"}:
+                    by_topic[topic].append((src_time, episode))
         ready = []
-        for topic, ep_map in by_topic.items():
-            episodes = list(ep_map.values())
-            distinct_buckets = {ep["_bucket"] for ep in episodes}
-            if len(distinct_buckets) >= threshold:
+        used = set()
+        for topic, items in by_topic.items():
+            episodes, last_time = [], None
+            for src_time, episode in items:
+                if episode["id"] in used:
+                    continue
+                if last_time and (src_time - last_time).total_seconds() < INDEPENDENT_GAP_HOURS * 3600:
+                    continue
+                episodes.append(episode)
+                last_time = src_time
+                if len(episodes) == 8:  # 与模型接收的经历数上限一致
+                    break
+            if len(episodes) >= threshold:
                 ready.append((topic, episodes))
+                used.update(ep["id"] for ep in episodes)
         return ready
 
     def save_consolidation(self, workspace_id, topic, episodes, item, embedding=None):
@@ -450,10 +545,12 @@ class MemoryEngine:
                 new_half_life = min(180.0, max(old_mem["half_life_days"], 3 + 27 * item.importance) * 1.2)
                 db.execute("""
                     UPDATE memories SET content=?, scope=?, importance=?, base_strength=?, half_life_days=?,
-                    strength_at=?, updated_at=?, status='active', embedding_json=COALESCE(?, embedding_json)
+                    strength_at=?, updated_at=?, status='active', embedding_json=?
                     WHERE id=? AND workspace_id=?
                 """, (item.content, item.scope or topic, item.importance, new_base, new_half_life, at, at, emb_json, memory_id, workspace_id))
                 action = "consolidated_updated"
+                # 新一轮只总结本次送入的素材，不能沿用上个版本的引文。
+                db.execute("DELETE FROM memory_sources WHERE memory_id=?", (memory_id,))
             else:
                 memory_id = uid()
                 initial = 0.35 + 0.65 * item.importance
@@ -828,6 +925,32 @@ class MemoryEngine:
             self._enforce_agent_stance_cap(workspace_id, at)
         return changed, rejected
 
+    def attach_recall_quotes(self, workspace_id, records):
+        """只为追问附原话。用户已经手改的卡以修订文本为准，不能重新展示被纠正的引文。"""
+        cards = {m["id"]: m for m in records if m["kind"] in {"episode", "fact"}
+                 and m["status"] in {"active", "archived"}}
+        if not cards:
+            return
+        rows = self.store.rows("""
+            SELECT s.memory_id, s.quote, msg.content, msg.created_at
+            FROM memory_sources s JOIN messages msg ON msg.id=s.message_id
+            JOIN memories m ON m.id=s.memory_id AND m.workspace_id=msg.workspace_id
+            WHERE msg.workspace_id=? AND msg.role='user' AND m.status IN ('active','archived')
+              AND m.id IN (SELECT value FROM json_each(?))
+              AND NOT EXISTS (SELECT 1 FROM memory_changes c WHERE c.memory_id=m.id
+                    AND c.action='user_edited' AND json_type(c.after_json,'$.content') IS NOT NULL)
+            ORDER BY msg.created_at, msg.rowid
+        """, (workspace_id, dumps(list(cards))))
+        for row in rows:
+            card = cards.get(row["memory_id"])
+            quote = row["quote"].strip()
+            if card and quote and quote in row["content"]:
+                # 较长的来源保留在溯源页，不用截断的引文充当完整证据。
+                if len(quote) <= 600:
+                    card["source_quote"] = quote
+                    card["source_date"] = row["created_at"][:10]
+                del cards[row["memory_id"]]
+
     def retrieve(
         self, workspace_id, query, include_habits=True, budget=CONTEXT_BYTES,
         exclude_message_id=None, query_embedding=None, allow_archived_recall=True,
@@ -837,12 +960,16 @@ class MemoryEngine:
         cooldown_turns: int = SESSION_RECALL_COOLDOWN_TURNS,
         cooldown_hours: float = SESSION_RECALL_COOLDOWN_HOURS,
         report: dict | None = None,
+        for_reply: bool = False,
+        record_usage: bool = True,
     ):
         """带种子时对日常单次经历启用概率准入，带 session_id 时启用会话冷却，省略参数可重放原策略。"""
         self.maintain(workspace_id)
         at = self.store.now(workspace_id)
         all_memories = self.list(workspace_id)
         explicit_recall = is_explicit_recall_query(query)
+        if explicit_recall:
+            self.attach_recall_quotes(workspace_id, all_memories)
         fade_episodes = episode_admission_seed is not None and not explicit_recall
         cooled_ids: set[str] = set()
         if session_id and not explicit_recall and cooldown_turns > 0:
@@ -860,6 +987,7 @@ class MemoryEngine:
         }
         suppressed_samples: list[dict] = []
         candidates = []
+        recall_checks = []
         for memory in all_memories:
             if memory["status"] != "active" or (not include_habits and memory["kind"] == "habit"):
                 suppressed_counts["inactive"] += 1
@@ -873,6 +1001,10 @@ class MemoryEngine:
                     suppressed_counts["same_turn_or_echo"] += 1
                     continue
             related = relevance(query, memory, query_embedding=query_embedding)
+            if explicit_recall and memory["kind"] in {"episode", "fact"}:
+                memory["recall_anchor"] = _recall_anchor(query, memory)
+                if memory["recall_anchor"]:
+                    related = max(related, 0.20)
             if related < 0.13:
                 suppressed_counts["low_relevance"] += 1
                 continue
@@ -914,15 +1046,36 @@ class MemoryEngine:
                 if normalized(query) == normalized(memory["content"]):
                     continue
                 related = relevance(query, memory, query_embedding=query_embedding)
+                anchor = memory["kind"] in {"episode", "fact"} and _recall_anchor(query, memory)
+                memory["recall_anchor"] = anchor
+                recall_checks.append({"id": memory["id"], "raw_relevance": round(related, 4),
+                                      "anchor": anchor, "eligible": bool(anchor or related >= 0.18)})
+                if anchor:
+                    related = max(related, 0.20)
                 if related < 0.18:
                     continue
                 memory["relevance"] = round(related, 4)
                 memory["score"] = round(0.75 * related + 0.25 * memory["importance"], 4)
                 memory["recalled_from_archive"] = True
                 archived_hits.append(memory)
-            archived_hits.sort(key=lambda item: item["score"], reverse=True)
+            earliest = re.search(r"最早|第一次|earliest|\bfirst\b|最初", query, re.I)
+            latest = re.search(r"最近一次|上次|most recent|\blast\b|前回", query, re.I)
+
+            def recall_priority(item):
+                exact = item.get("recall_anchor", False)
+                moment = datetime.fromisoformat(item["created_at"])
+                when = (moment.toordinal(), moment.hour, moment.minute, moment.second, moment.microsecond)
+                order = 0
+                if exact and earliest:
+                    order = tuple(-x for x in when)
+                elif exact and latest:
+                    order = when
+                return exact, order, item["score"]
+
+            archived_hits.sort(key=recall_priority, reverse=True)
             candidates.extend(archived_hits[:2])
-        text, chosen = pack(candidates, budget)
+            candidates.sort(key=recall_priority, reverse=True)
+        text, chosen = (pack_reply if for_reply else pack)(candidates, budget)
         chosen_ids = {m["id"] for m in chosen}
         for candidate in candidates:
             if candidate["id"] not in chosen_ids:
@@ -938,10 +1091,13 @@ class MemoryEngine:
             report.clear()
             report.update({
                 "explicit_recall": explicit_recall,
+                "archive_checks": recall_checks,
                 "cooled_ids_count": len(cooled_ids),
                 "suppressed_counts": suppressed_counts,
                 "suppressed_samples": suppressed_samples[:8],
             })
+        if not record_usage:
+            return text, chosen
         with self.store.connect() as db:
             for memory in chosen:
                 db.execute("UPDATE memories SET retrieval_count=retrieval_count+1,last_retrieved=? WHERE id=? AND workspace_id=?", (at, memory["id"], workspace_id))
@@ -986,7 +1142,7 @@ class MemoryEngine:
         archived_pool: list[dict] = []
         for memory in all_memories:
             if memory["status"] == "archived":
-                if normalized(query) != normalized(memory["content"]):
+                if explicit_recall and normalized(query) != normalized(memory["content"]):
                     memory["relevance"] = round(relevance(query, memory, query_embedding=query_embedding), 4)
                     archived_pool.append(memory)
                 continue
@@ -1060,6 +1216,7 @@ class MemoryEngine:
         *,
         budget: int = CONTEXT_BYTES,
         report: dict | None = None,
+        for_reply: bool = False,
     ) -> tuple[str, list[dict]]:
         """校验 LLM 选出的 ID 白名单、按预算装包并更新检索计数（绝不自强化）。"""
         at = prepared["at"]
@@ -1089,7 +1246,10 @@ class MemoryEngine:
             if mem["id"] not in seen:
                 suppressed_counts["low_relevance"] += 1
 
-        text, chosen = pack(picked, budget)
+        if prepared["explicit_recall"] or any(m.get("recalled_from_archive") for m in picked):
+            self.attach_recall_quotes(workspace_id, picked)
+            picked.sort(key=lambda m: bool(m.get("source_quote")), reverse=True)
+        text, chosen = (pack_reply if for_reply else pack)(picked, budget)
         chosen_ids = {m["id"] for m in chosen}
         for candidate in picked:
             if candidate["id"] not in chosen_ids:
@@ -1129,13 +1289,19 @@ class MemoryEngine:
             return old
         at = self.store.now(workspace_id)
         with self.store.connect() as db:
+            if "content" in values or values.get("status") == "retracted":
+                self._source_changed(db, workspace_id, memory_id, at)
             for key, value in values.items():
                 db.execute(f"UPDATE memories SET {key}=?,updated_at=? WHERE id=? AND workspace_id=?", (value, at, memory_id, workspace_id))
-            if "content" in values and embedding is not None:
-                db.execute("UPDATE memories SET embedding_json=? WHERE id=? AND workspace_id=?", (dumps(embedding), memory_id, workspace_id))
+            if "content" in values:
+                self.record_rejection(db, workspace_id, old, "用户已改写旧内容", at)
+                db.execute("""UPDATE memories SET embedding_json=?,interaction_note='',emotion='',event_time=NULL,
+                           topics=?,consolidated=0 WHERE id=? AND workspace_id=?""",
+                           (dumps(embedding) if embedding else None, dumps(topic_tags(values["content"])), memory_id, workspace_id))
             if values.get("status") == "active":
                 db.execute("UPDATE memories SET base_strength=?,strength_at=? WHERE id=?", (max(0.5, old["strength"]), at, memory_id))
-                self.clear_rejection(db, workspace_id, old)
+                if "content" not in values:
+                    self.clear_rejection(db, workspace_id, old)
             elif values.get("status") == "retracted":
                 self.record_rejection(db, workspace_id, old, "用户在记忆页面撤回", at)
             if "importance" in values:
@@ -1149,6 +1315,7 @@ class MemoryEngine:
         old = self.get(workspace_id, memory_id)
         at = self.store.now(workspace_id)
         with self.store.connect() as db:
+            self._source_changed(db, workspace_id, memory_id, at)
             self.record_rejection(db, workspace_id, old, "用户主动删除记忆卡片", at)
             db.execute("DELETE FROM memories WHERE id=? AND workspace_id=?", (memory_id, workspace_id))
             db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))

@@ -175,20 +175,20 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
         wid, sid = setup(client)
         r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
         assert r1['debug']['persona_mode'] == 'v2_banter'
-        assert r1['debug']['persona_version'] == 'v2-natural-v7'
-        assert r1['debug']['response_posture'] in {'plain_statement', 'brief_casual', 'contrarian_take', 'engaged_curious'}
+        assert r1['debug']['persona_version'] == 'v2-natural-v12'
+        assert r1['debug']['response_posture'] is None
         assert r1['debug']['rewritten'] is False
         assert r1['debug']['ai_ism_hits'] == []
         reply_prompt = next(r for r in requests if 'response_format' not in r)['messages'][0]['content']
-        assert '日常聊天不是客服答疑或考试做题' in reply_prompt
+        assert '跟着对方这句的意思和节奏走' in reply_prompt
         assert '是A还是B' not in reply_prompt
         assert '本轮参考情景' not in reply_prompt
         assert '<think_character>' not in reply_prompt
         assert '企鹅搬家' not in reply_prompt
 
-        # 实用排错带分点和较多字数时不得被误拦截改写，且严肃求助应走 grounded_receptive 姿态
+        # 实用排错带分点和较多字数时不得被误拦截改写，不为求助随机分配态度
         r2 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '端口报错怎么排查？', 'request_id': uid()}).json()
-        assert r2['debug']['response_posture'] == 'grounded_receptive'
+        assert r2['debug']['response_posture'] is None
         assert r2['debug']['rewritten'] is False
         assert 'netstat' in r2['message']['content']
 
@@ -205,8 +205,8 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
 
 @pytest.mark.parametrize("requested_mode,expected_mode,version,prefix", [
     ("v1_calm", "v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
-    ("v2_banter", "v2_banter", "v2-natural-v7", "你叫余忆，是 AI，没有性别"),
-    ("v2_direct", "v2_banter", "v2-natural-v7", "你叫余忆，是 AI，没有性别"),
+    ("v2_banter", "v2_banter", "v2-natural-v12", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2_banter", "v2-natural-v12", "你叫余忆，是 AI，没有性别"),
 ])
 def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, expected_mode, version, prefix):
     requests = []
@@ -323,7 +323,7 @@ def test_build_v2_messages_preserves_conversation_without_scene_scripts(text):
     ]
     messages = build_v2_messages(text, recent, "")
     assert messages[1:-1] == recent
-    assert "日常聊天不是客服答疑或考试做题" in messages[0]["content"]
+    assert "跟着对方这句的意思和节奏走" in messages[0]["content"]
     assert "本轮参考情景" not in messages[0]["content"]
     assert "企鹅搬家" not in messages[0]["content"]
     assert "试探" not in messages[0]["content"]
@@ -524,7 +524,7 @@ def test_llm_memory_selector_picks_relevant_rejects_hallucinated_ids_and_recalls
         assert r1["debug"]["retrieval_report"]["selector_mode"] == "llm_selector"
         assert any(c["stage"] == "memory_select" for c in r1["debug"]["calls"])
 
-        # 2) 不带“你还记得”硬编码词也能由 LLM 识别回溯归档中的“白切鸡”
+        # 2) “叫啥来着”也是明确追问，可由 LLM 挑选合规归档记录
         r2 = client.post(f"/api/workspaces/{wid}/sessions/{s2}/chat", json={"content": "上次巷子里那道菜叫啥来着？", "request_id": uid()}).raise_for_status().json()
         assert len(r2["debug"]["selected_memories"]) == 1
         assert "白切鸡" in r2["debug"]["selected_memories"][0]["content"]
@@ -555,7 +555,16 @@ def test_summarize_strips_embedding_vectors_from_llm_payload(monkeypatch):
     assert "喜欢红色" in captured[0]
 
 
+def test_request_ids_do_not_change_daily_chat_instructions(monkeypatch):
+    captured = []
+    provider = Provider(None, None)
 
+    def complete(wid, rid, stage, messages, config):
+        captured.append(messages)
+        return "这事终于离你这么近了。"
 
-
-
+    monkeypatch.setattr(provider, "complete", complete)
+    for req in ("request-0", "request-7", "request-9", "request-10"):
+        provider.reply("workspace", req, "下个月要准备报到了，有点紧张。", [], "", [], {"provider": "api"})
+    assert len(captured) == 4 and all(messages == captured[0] for messages in captured)
+    assert "唱反调" not in captured[0][0]["content"]

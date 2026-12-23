@@ -1,4 +1,5 @@
 import json
+from . import __version__
 from pathlib import Path
 from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
@@ -32,7 +33,7 @@ def create_app(data_dir=None, transport=None):
     store = Store(settings.data_dir / "yuyi.sqlite3")
     provider = Provider(settings, store, transport)
     service = ChatService(store, provider, settings)
-    app = FastAPI(title="余忆本地原型", version="0.2.0", docs_url="/api/docs", redoc_url=None)
+    app = FastAPI(title="余忆本地原型", version=__version__, docs_url="/api/docs", redoc_url=None)
     app.state.store, app.state.service, app.state.settings = store, service, settings
     if not store.rows("SELECT id FROM workspaces LIMIT 1"):
         workspace = store.create_workspace("我的余忆", "lifecycle")
@@ -69,7 +70,7 @@ def create_app(data_dir=None, transport=None):
 
     @app.get("/api/health")
     def health():
-        return {"ok": True, "version": "0.2.0", "provider": settings.public()["provider"]}
+        return {"ok": True, "version": __version__, "provider": settings.public()["provider"]}
 
     @app.get("/api/settings")
     def read_settings():
@@ -241,7 +242,8 @@ def create_app(data_dir=None, transport=None):
         with service.locks[wid]:
             new_emb = None
             if payload.content is not None:
-                config = settings.snapshot()
+                service.memory.get(wid, mid)
+                config = service.workspace_config(store.workspace(wid))
                 if config.get("embedding_model", "").strip():
                     try:
                         vecs = provider.embed(wid, uid(), [payload.content], config)
@@ -315,13 +317,12 @@ def create_app(data_dir=None, transport=None):
 
     @app.post("/api/demo", status_code=201)
     def create_demo():
-        workspace = store.create_workspace("体验示例 · 规则演示", "lifecycle")
+        workspace = store.create_workspace("体验示例 · 规则演示", "lifecycle", demo_only=True)
         session = store.create_session(workspace["id"], "那次考试与倾听")
-        config = {**settings.snapshot(), "provider": "demo"}
         for content in ["上次考试没考好，我很难过。这件事对我很重要。", "以后我倾诉烦恼时，希望你先听我说，别急着给建议。", "谢谢，这种先陪我聊的方式让我舒服多了。"]:
-            service.chat(workspace["id"], session["id"], ChatInput(content=content, request_id=uid()), config_override=config)
+            service.chat(workspace["id"], session["id"], ChatInput(content=content, request_id=uid()))
         new = store.create_session(workspace["id"], "换个话题，继续相处")
-        return {"workspace": workspace, "session": new, "suggested_message": "最近面试的事又让我心烦。", "notice": "前面的记录是合成演示数据，未调用真实模型。"}
+        return {"workspace": workspace, "session": new, "suggested_message": "最近面试的事又让我心烦。", "notice": "已创建独立演示空间，接下来发消息也不会调用真实模型。"}
 
     @app.get("/")
     def index():

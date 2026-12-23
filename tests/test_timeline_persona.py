@@ -1,4 +1,4 @@
-"""近密远疏三层时间轴 + 有主体性电子存在者人格的回归与边界测试。"""
+"""三层时间轴和日常对话风格的回归与边界测试。"""
 import json
 import httpx
 from fastapi.testclient import TestClient
@@ -23,7 +23,7 @@ def _setup_api(client: TestClient, **extra_settings):
     return wid, sid
 
 
-def test_v2_v6_electronic_subjectivity_prompt_and_triage_detector():
+def test_v2_natural_prompt_and_triage_detector():
     now_iso = "2026-11-20T12:00:00+00:00"
     tail = [
         {"role": "user", "content": "教我怎么打棒球", "created_at": "2026-11-20T09:00:00+00:00"},
@@ -47,9 +47,9 @@ def test_v2_v6_electronic_subjectivity_prompt_and_triage_detector():
         now_iso=now_iso,
     )
     sys_prompt = msgs[0]["content"]
-    assert "电子空间" in sys_prompt
-    assert "兴致高低" in sys_prompt
-    assert "没有义务先赞同肯定对方" in sys_prompt
+    assert "跟着对方这句的意思和节奏走" in sys_prompt
+    assert "过去一次的事不代表惯例或现在的情况" in sys_prompt
+    assert "电子空间" not in sys_prompt and "兴致高低" not in sys_prompt
     assert "过往聊过的背景参考" in sys_prompt
     assert "前几天的聊天画风脚印" in sys_prompt
     assert "过去 24 小时其他窗口的聊天流水" in sys_prompt

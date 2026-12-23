@@ -1,11 +1,18 @@
-"""可选的全窗口布局检查；不调用模型、不修改真实聊天记录。"""
+"""无头 Chrome 检查聊天、记忆演示和响应式布局。默认使用隔离的规则演示库。"""
 import argparse
 import json
-import re
+import os
 from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+
 from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+OUT = ROOT / "artifacts" / "ui"
+SCREENS = [(1920, 836), (1280, 557), (900, 600), (390, 844), (320, 568)]
 MEASURE = """() => ({
  width:innerWidth,height:innerHeight,
  rootHeight:document.documentElement.scrollHeight,
@@ -14,43 +21,178 @@ MEASURE = """() => ({
  settingsBottom:document.querySelector('.sidebar-bottom').getBoundingClientRect().bottom,
  messagesHeight:document.querySelector('.messages').clientHeight,
  messagesScroll:document.querySelector('.messages').scrollHeight,
+ messagesOverflow:document.querySelector('.messages').scrollWidth-document.querySelector('.messages').clientWidth,
  scrollbar:getComputedStyle(document.querySelector('.messages')).scrollbarWidth
 })"""
 
 
+def isolated_app(page, temp):
+    os.environ.update(YUYI_DATA_DIR=temp, YUYI_PROVIDER="demo", YUYI_EMBEDDING_MODEL="")
+    from fastapi.testclient import TestClient
+    from yuyi.app import create_app
+    client = TestClient(create_app(temp))
+
+    def serve(route):
+        req = route.request
+        if not req.url.startswith("http://127.0.0.1/"):
+            return route.abort()
+        response = client.request(req.method, req.url.split("127.0.0.1", 1)[1],
+                                  content=req.post_data_buffer, headers={"content-type": "application/json"})
+        headers = {k: v for k, v in response.headers.items() if k in ("content-type", "content-security-policy")}
+        route.fulfill(status=response.status_code, headers=headers, body=response.content)
+
+    page.route("**/*", serve)
+    return client
+
+
+def check_interactions(page):
+    click = page.click
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto("http://127.0.0.1/", wait_until="networkidle")
+    page.wait_for_selector("#messageInput:not([disabled])")
+    assert page.locator(".intro-emblem img").evaluate("img => img.naturalWidth > 0")
+    click("#footAction")
+    page.wait_for_selector("#settingsDialog[open]")
+    click('[data-close="settingsDialog"]')
+    click("#appearanceButton")
+    click('button[data-skin="mono"]')
+    click('button[data-lang="en"]')
+    assert page.locator(".intro-emblem").is_hidden()
+    page.reload(wait_until="networkidle")
+    assert page.locator("html").get_attribute("data-skin") == "mono"
+    assert page.locator("html").get_attribute("lang") == "en"
+    click("#appearanceButton")
+    click('button[data-skin="blue"]')
+    click('button[data-lang="ja"]')
+    assert page.locator("html").get_attribute("lang") == "ja"
+    click('button[data-lang="zh"]')
+    click("#appearanceButton")
+    click("#themeToggleButton")
+    assert page.locator("html").get_attribute("data-theme") == "dark"
+    click(".starter-grid button:first-child")
+    assert "白切鸡" not in page.input_value("#messageInput")
+    click("#emojiToggle")
+    click("#emojiMenu button:first-child")
+    assert "😂" in page.input_value("#messageInput")
+    page.fill("#messageInput", "今天坐了最后一班地铁。")
+    page.press("#messageInput", "Enter")
+    page.wait_for_selector(".message.assistant:not(.pending)")
+    assert not page.input_value("#messageInput")
+    assert page.locator(".starter-grid").is_hidden()
+    click("#userNewSession")
+    page.wait_for_selector("#emptyChat")
+    click("#searchSessions")
+    page.fill("#sessionFilter", "地铁")
+    assert page.locator(".session-row").count() == 1
+    page.press("#sessionFilter", "Escape")
+    assert page.locator(".session-row").count() == 2
+    click("#closeSidebar")
+    assert page.locator("#sidebar").is_hidden()
+    click("#sidebarToggle")
+    click("#openSettings")
+    page.wait_for_selector("#settingsDialog[open]")
+    click('[data-close="settingsDialog"]')
+    click("#appearanceButton")
+    click("#modeToggleButton")
+    click("#demoButton")
+    page.wait_for_function("() => document.querySelector('#messageInput').value.includes('面试')")
+    click("#sendButton")
+    click(".memory-trace-chip")
+    page.wait_for_function("() => document.querySelector('#contextText').textContent.includes('倾听')")
+    page.select_option("#advanceDays", "90")
+    with page.expect_response("**/maintenance") as response:
+        click("#maintenanceButton")
+    assert response.value.ok
+    page.wait_for_selector("#newSession:not([disabled])")
+    click("#newSession")
+    page.wait_for_selector("#messageInput:not([disabled])")
+    page.fill("#messageInput", "你还记得我之前说过的考试吗？")
+    click("#sendButton")
+    click(".memory-trace-chip")
+    page.wait_for_function("() => document.querySelector('#contextText').textContent.includes('归档回溯')")
+    assert "原话" in page.locator("#memoryExplanation").inner_text()
+    page.wait_for_selector("#toast", state="hidden")
+    page.screenshot(path=str(OUT / "research.png"))
+    click('[data-view="memories"]')
+    page.select_option("#memoryFilter", "archived")
+    page.locator(".memory-card").first.click()
+    page.wait_for_selector("#memoryDialog[open]")
+    click('[data-close="memoryDialog"]')
+    click('[data-view="chat"]')
+    click("#appearanceButton")
+    click("#modeToggleButton")
+    click("#footAction")
+    page.wait_for_selector("#userNewSession:not([disabled])")
+    assert "连接模型" in page.locator("#footAction").inner_text()
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.wait_for_selector("#sidebarToggle")
+    click("#sidebarToggle")
+    click("#userNewSession")
+    page.wait_for_selector("#emptyChat")
+    assert page.locator("#sidebar").is_hidden()
+    click("#appearanceButton")
+    click('button[data-lang="ja"]')
+    click("#appearanceButton")
+    page.screenshot(path=str(OUT / "mobile.png"))
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    click("#sidebarToggle")
+    page.keyboard.press("Escape")
+    assert page.locator("#sidebar").is_hidden()
+
+
+def check_layout(page, url):
+    messages = [{"role": "user" if i % 2 == 0 else "assistant",
+                 "content": f"合成布局检查 {i}，这是一段用于验证长聊天布局的文字。" * 5} for i in range(100)]
+    page.route(re.compile(r"/api/workspaces/[^/]+/sessions/[^/]+/messages$"), lambda r: r.fulfill(json=messages))
+    # 指定外部测试服务时也禁止自动发起门控或 RSS 请求。
+    page.route(re.compile(r"/(proactive/check|digital-life/refresh)$"), lambda r: r.fulfill(json={"action": "NO_REPLY"}))
+    checks = []
+    for w, h in SCREENS:
+        page.set_viewport_size({"width": w, "height": h})
+        page.goto(url, wait_until="networkidle")
+        page.wait_for_selector("#messageInput:not([disabled])")
+        m = page.evaluate(MEASURE)
+        assert m["rootHeight"] <= h and m["rootWidth"] <= w, m
+        assert m["composerBottom"] <= h and m["settingsBottom"] <= h, m
+        assert m["messagesScroll"] > m["messagesHeight"] > 0, m
+        assert m["scrollbar"] == "none" and m["messagesOverflow"] <= 1, m
+        page.screenshot(path=str(OUT / f"layout-{w}x{h}.png"))
+        checks.append(m)
+    return checks
+
+
 def main():
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--url',default='http://127.0.0.1:8766')
-    args=parser.parse_args()
-    synthetic=[{'role':'user' if i%2==0 else 'assistant','content':f'合成布局检查 {i}：这是一段用于验证长聊天布局的文字。'*5} for i in range(100)]
-    results=[]
-    with sync_playwright() as runtime:
-        browser=runtime.chromium.launch(channel='chrome',headless=True)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--url", help="仅测指定服务的布局，跳过交互操作")
+    args = parser.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    errors = []
+    with TemporaryDirectory() as temp, sync_playwright() as runtime:
+        browser = runtime.chromium.launch(channel="chrome", headless=True)
         try:
-            page=browser.new_page()
-            page.route(re.compile(r'/api/workspaces/[^/]+/sessions/[^/]+/messages$'),lambda route:route.fulfill(json=synthetic))
-            for width,height in [(1920,836),(1280,557),(900,600)]:
-                page.set_viewport_size({'width':width,'height':height})
-                page.goto(args.url,wait_until='networkidle')
-                page.wait_for_selector('#messageInput:not([disabled])')
-                measured=page.evaluate(MEASURE)
-                assert measured['rootHeight']<=height,measured
-                assert measured['rootWidth']<=width,measured
-                assert measured['composerBottom']<=height,measured
-                assert measured['settingsBottom']<=height,measured
-                assert measured['messagesHeight']>0,measured
-                assert measured['messagesScroll']>measured['messagesHeight'],measured
-                assert measured['scrollbar']=='none',measured
-                (ROOT/'artifacts').mkdir(exist_ok=True)
-                page.screenshot(path=str(ROOT/'artifacts'/f'layout-{width}x{height}.png'))
-                results.append(measured)
-            target=ROOT/'artifacts'/'layout-check.json'
-            target.parent.mkdir(exist_ok=True)
-            target.write_text(json.dumps({'synthetic_messages':100,'model_calls':0,'checks':results},ensure_ascii=False,indent=2),encoding='utf-8')
-            print(json.dumps(results,ensure_ascii=False))
+            page = browser.new_page()
+            page.set_default_timeout(7500)
+            page.on("pageerror", lambda ex: errors.append(str(ex)))
+            page.on("response", lambda response: errors.append(response.url) if response.status >= 400 else None)
+            if not args.url:
+                client = isolated_app(page, temp)
+                check_interactions(page)
+            checks = check_layout(page, args.url or "http://127.0.0.1/")
+            if not args.url:
+                assert not client.app.state.store.rows("SELECT 1 FROM llm_calls LIMIT 1")
+                client.close()
+            assert not errors, errors
+            result = {"synthetic_messages": 100, "interactions": not args.url, "errors": errors, "checks": checks}
+            (OUT / "layout-check.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+            print(json.dumps(result))
+        except Exception:
+            if not args.url:
+                page.screenshot(path=str(OUT / "failure.png"))
+                print("Browser errors:", errors)
+            raise
         finally:
             browser.close()
 
 
-if __name__=='__main__':
+if __name__ == "__main__":
     main()

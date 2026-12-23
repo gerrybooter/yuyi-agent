@@ -5,7 +5,8 @@ from pydantic import BaseModel, ConfigDict, Field
 class Candidate(BaseModel):
     """模型只能提议记忆；来源与操作权限由服务端另行检查。"""
     model_config = ConfigDict(extra="forbid")
-    kind: Literal["episode", "fact", "habit", "impression"] = "episode"
+    # 派生印象只能走多条有来源的经历巩固，单轮抽取无权直接创建。
+    kind: Literal["episode", "fact", "habit"] = "episode"
     key: str = Field(min_length=1, max_length=100)
     content: str = Field(min_length=1, max_length=600)
     evidence_quote: str = Field(min_length=1, max_length=2000)

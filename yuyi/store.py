@@ -143,6 +143,8 @@ class Store:
               created_at TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS digital_life_scope ON digital_life_notes(workspace_id,day_key,created_at);
             """)
+            if "demo_only" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
+                db.execute("ALTER TABLE workspaces ADD COLUMN demo_only INTEGER NOT NULL DEFAULT 0")
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:
                 if col_name not in existing_cols:
@@ -180,10 +182,12 @@ class Store:
         days = self.workspace(workspace_id)["clock_days"]
         return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
-    def create_workspace(self, name, strategy):
+    def create_workspace(self, name, strategy, *, demo_only=False):
         item = dict(id=uid(), name=name, strategy=strategy, user_id=uid(), companion_id=uid(), created_at=utcnow())
         with self.connect() as db:
-            db.execute("INSERT INTO workspaces(id,name,strategy,user_id,companion_id,created_at) VALUES(:id,:name,:strategy,:user_id,:companion_id,:created_at)", item)
+            db.execute("""INSERT INTO workspaces(id,name,strategy,user_id,companion_id,created_at,demo_only)
+                          VALUES(:id,:name,:strategy,:user_id,:companion_id,:created_at,:demo_only)""",
+                       {**item, "demo_only": int(demo_only)})
         return self.workspace(item["id"])
 
     def create_session(self, workspace_id, title="新的聊天"):
