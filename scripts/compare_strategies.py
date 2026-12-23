@@ -18,7 +18,7 @@ sys.path.insert(0, str(ROOT))
 from yuyi import __version__
 from yuyi.config import Settings
 from yuyi.memory import CONTEXT_BYTES, MemoryEngine, is_explicit_recall_query, pack, pack_reply, relevance
-from yuyi.persona import PERSONA_VERSIONS
+from yuyi.persona import PERSONA_VERSIONS, MENTION_POLICIES, build_v2_messages, strip_accidental_tags
 from yuyi.provider import Provider
 from yuyi.service import fit_text
 from yuyi.store import Store, uid
@@ -57,9 +57,9 @@ class CappedProvider(Provider):
         return super().embed(workspace_id, request_id, texts, config)
 
 
-def build_history(store, wid, engine, provider, sessions, config):
+def build_history(store, wid, engine, provider, sessions, config, *, include_summary=True):
     """每个历史原话只抽一次。没有模拟助手回复、测题、预期答案或未来话轮。"""
-    warnings = []
+    warnings, habit_steps = [], []
     for spec in sessions:
         with store.connect() as db:
             db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (spec["day"], wid))
@@ -72,13 +72,15 @@ def build_history(store, wid, engine, provider, sessions, config):
             mid, at = uid(), store.now(wid)
             with store.connect() as db:
                 db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (mid, wid, sid, "user", text, at, uid()))
-            _, rejected = engine.ingest(wid, mid, result.memories, auto_confirm=True)
+            step = {"day": spec["day"], "model_keys": [c.key for c in result.memories if c.kind == "habit"]}
+            _, rejected = engine.ingest(wid, mid, result.memories, auto_confirm=True, habit_report=step)
+            habit_steps.append(step)
             warnings.extend(rejected)
             recent.append({"role": "user", "content": text})
     base = [m for m in engine.list(wid) if m["status"] == "active"]
     base.sort(key=lambda m: (m["kind"] == "habit", m["importance"], m["updated_at"]), reverse=True)
     _, bounded = pack(base, budget=18000)
-    summary = fit_text(provider.summarize(wid, uid(), bounded, config)) if bounded else ""
+    summary = fit_text(provider.summarize(wid, uid(), bounded, config)) if include_summary and bounded else ""
     for topic, episodes in engine.find_consolidation_candidates(wid):
         item = provider.consolidate(wid, uid(), topic, episodes, config)
         engine.save_consolidation(wid, topic, episodes, item)
@@ -90,7 +92,7 @@ def build_history(store, wid, engine, provider, sessions, config):
         with store.connect() as db:
             db.executemany("UPDATE memories SET embedding_json=? WHERE id=? AND workspace_id=?",
                            [(json.dumps(vec), m["id"], wid) for m, vec in zip(records, vectors, strict=True)])
-    return summary, warnings
+    return summary, warnings, habit_steps
 
 
 def flat_cards(engine, wid, query, vector):
@@ -103,7 +105,7 @@ def flat_cards(engine, wid, query, vector):
         card["relevance"] = relevance(query, card, vector)
     ordered = sorted((m for m in records if m["relevance"] >= 0.13),
                      key=lambda m: m["relevance"], reverse=True)
-    return pack_reply(ordered)
+    return pack_reply(ordered, query=query)
 
 
 def plain_context(records):
@@ -124,7 +126,7 @@ def prepare_conditions(engine, wid, query, vector, summary, seed, smooth=True):
     detail["fade_ablation"] = {name: [m["id"] for m in selection] for name, (_, selection) in modes.items()}
     context, cards = modes["smooth" if smooth else "binary"]
     while len(plain_context(cards).encode()) > CONTEXT_BYTES:
-        context, cards = pack_reply(cards[:-1])
+        context, cards = pack_reply(cards[:-1], query=query)
     detail["paired_count"] = len(cards)
     variants = {
         "summary": (summary, []),
@@ -144,17 +146,20 @@ def usage(store, wid):
     """, (wid,))
 
 
-def run_trajectory(store, provider, traj, config, seed=42, smooth=True):
+def run_trajectory(store, provider, traj, config, seed=42, smooth=True, *, lifecycle_only=False):
     wid = store.create_workspace(traj["id"], "lifecycle")["id"]
     engine = MemoryEngine(store)
     store.now = lambda space: (datetime(2026, 1, 1, 12) + timedelta(days=store.workspace(space)["clock_days"])).isoformat()
-    summary, warnings = build_history(store, wid, engine, provider, traj["sessions"], config)
+    summary, warnings, habit_steps = build_history(
+        store, wid, engine, provider, traj["sessions"], config, include_summary=not lifecycle_only
+    )
     with store.connect() as db:
         db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (traj["advance_to_day"], wid))
     engine.maintain(wid)
     cards = engine.list(wid)
     history = [{"id": m["id"], "kind": m["kind"], "status": m["status"], "content": m["content"],
-                "strength": m["strength"], "importance": m["importance"]} for m in cards]
+                "strength": m["strength"], "importance": m["importance"], "habit_mode": m["habit_mode"],
+                "key": m["memory_key"]} for m in cards]
     build_cost = usage(store, wid)
     probes = traj["probes"]
     queries = [p["query"] for p in probes]
@@ -163,10 +168,10 @@ def run_trajectory(store, provider, traj, config, seed=42, smooth=True):
     for index, (query, vector) in enumerate(zip(queries, vectors, strict=True)):
         key = f"{seed}:{traj['id']}:{index}"
         variants, report = prepare_conditions(engine, wid, query, vector, summary, key, smooth)
-        order = list(CONDITIONS)
+        order = ["lifecycle"] if lifecycle_only else list(CONDITIONS)
         random.Random(key).shuffle(order)
         outputs = []
-        for label, cond in zip("ABCD", order, strict=True):
+        for label, cond in zip("ABCD"[:len(order)], order, strict=True):
             context, selected = variants[cond]
             if len(context.encode()) > CONTEXT_BYTES:
                 raise ValueError("记忆提示超预算")
@@ -183,7 +188,39 @@ def run_trajectory(store, provider, traj, config, seed=42, smooth=True):
                             "persona_version": meta.get("persona_version"), "rewritten": meta.get("rewritten")})
         results.append({"query": query, "name": probes[index]["name"], "retrieval": report, "outputs": outputs})
     return {"trajectory": traj["id"], "day": traj["advance_to_day"], "history": history, "warnings": warnings,
-            "build_usage": build_cost, "total_usage": usage(store, wid), "probes": results}
+            "build_usage": build_cost, "total_usage": usage(store, wid), "habit_steps": habit_steps, "probes": results}
+
+
+def mention_trial(store, provider, traj, config, seed=42):
+    """对照只改一条提及规则。历史原话在读取问题前冻结，不用检索、二次改写或预期答案。"""
+    wid = store.create_workspace(traj["id"], "none")["id"]
+    context = "\n".join(f"第 {s['day']} 天，用户说「{t}」" for s in traj["sessions"] for t in s["messages"])
+    if not context or len(context.encode()) > CONTEXT_BYTES:
+        raise ValueError("配对实验要求完整且非空的背景")
+    results = []
+    for i, probe in enumerate(traj["probes"]):
+        query = probe["query"]
+        order = list(MENTION_POLICIES)
+        random.Random(f"{seed}:{traj['id']}:{i}").shuffle(order)
+        outputs = []
+        for label, policy in zip("AB", order, strict=True):
+            messages = build_v2_messages(query, [], context, mention_policy=policy)
+            prompt = messages[0]["content"]
+            rule = MENTION_POLICIES[policy]
+            if prompt.count(rule) != 1:
+                raise ValueError("无法唯一定位实验规则")
+            common = prompt.replace(rule, "[policy]")
+            if outputs and outputs[0]["common_prompt"] != common:
+                raise ValueError("两组除提及规则外的提示不一致")
+            outputs.append({"label": label, "condition": policy, "rule": rule, "common_prompt": common,
+                            "context": context, "messages": messages})
+        for output in outputs:
+            messages = output.pop("messages")
+            if config["provider"] == "api":
+                raw = provider.complete(wid, uid(), "reply", messages, config)
+                output["reply"] = strip_accidental_tags(raw)
+        results.append({"query": query, "name": probe["name"], "outputs": outputs})
+    return {"trajectory": traj["id"], "total_usage": usage(store, wid), "probes": results}
 
 
 def blind_text(runs):
@@ -203,6 +240,8 @@ def blind_text(runs):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true", help="只使用本机已配置的模型处理公开合成轨迹，可能产生费用")
+    parser.add_argument("--study", choices=("memory", "mention", "lifecycle"), default="memory",
+                        help="memory 比较四种记忆策略，mention 固定原话只比较提及规则，lifecycle 只跑生命周期")
     parser.add_argument("--max-calls", type=int, default=60, help="全部模型请求的总次数上限，包括失败尝试")
     parser.add_argument("--persona", choices=PERSONA_VERSIONS)
     parser.add_argument("--temperature", help="0 到 2 或 default")
@@ -210,7 +249,9 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--output", type=Path, help="新的输出目录，拒绝覆盖已有报告")
     args = parser.parse_args()
-    raw = (ROOT / "experiments" / "companion_trajectories.json").read_bytes()
+    mention = args.study == "mention"
+    filename = "mention_pairs.json" if mention else "companion_trajectories.json"
+    raw = (ROOT / "experiments" / filename).read_bytes()
     fixture = json.loads(raw)
     mode = "live" if args.live else "offline"
     target = args.output or (ROOT / "artifacts" / f"replay-{mode}-{datetime.now():%Y%m%d-%H%M%S-%f}")
@@ -223,6 +264,10 @@ def main():
             parser.error("请在本地设置中配置真实对话模型，或去掉 --live。")
         if args.persona:
             config["persona_mode"] = args.persona
+        if mention:
+            if args.persona == "v1_calm":
+                parser.error("提及规则对照仅使用固定 V2 人格")
+            config.update(persona_mode="v2_banter", embedding_model="")
         if args.temperature is not None:
             value = None if args.temperature.lower() in {"none", "default", "null"} else float(args.temperature)
             if value is not None and not 0 <= value <= 2:
@@ -232,18 +277,30 @@ def main():
         print(target, flush=True)
         store = Store(Path(temp) / "replay.sqlite3")
         provider = CappedProvider(settings, store, target / "attempts.log", args.max_calls if args.live else 0)
-        meta = {"version": __version__, "mode": mode, "seed": args.seed, "episode_fade": args.episode_fade,
+        meta = {"version": __version__, "mode": mode, "study": args.study, "seed": args.seed,
+                "episode_fade": None if mention else args.episode_fade,
                 "fixture_sha256": hashlib.sha256(raw).hexdigest(), "budget_bytes": CONTEXT_BYTES,
                 "model": config["model"] if args.live else "demo", "embedding": config["embedding_model"],
-                "temperature": config["temperature"], "persona": config["persona_mode"], "conditions": CONDITIONS,
+                "temperature": config["temperature"], "persona": config["persona_mode"],
+                "persona_version": PERSONA_VERSIONS[config["persona_mode"]],
+                "conditions": MENTION_POLICIES if mention else CONDITIONS,
                 "scope": "每条轨迹仅构建一次。探针只比较长期记忆，不包含连续轮次冷却、时间轴和可选模块。",
                 "runs": []}
+        if mention:
+            meta["scope"] = "同一段原话与提问，只变动一条提及规则。独立生成首稿，不含检索和改写。"
+        elif args.study == "lifecycle":
+            meta["conditions"] = {"lifecycle": CONDITIONS["lifecycle"]}
         for traj in fixture["trajectories"]:
-            run = run_trajectory(store, provider, traj, config, args.seed, args.episode_fade == "smooth")
+            if mention:
+                run = mention_trial(store, provider, traj, config, args.seed)
+            else:
+                run = run_trajectory(store, provider, traj, config, args.seed, args.episode_fade == "smooth",
+                                     lifecycle_only=args.study == "lifecycle")
             run["source"] = [{"day": s["day"], "messages": s["messages"]} for s in traj["sessions"]]
             meta["runs"].append(run)
             (target / "audit.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
-            print(traj["id"], dict(Counter(m["status"] for m in run["history"])), flush=True)
+            print(traj["id"], len(run["probes"]), "个问题",
+                  dict(Counter(m["status"] for m in run.get("history", []))), flush=True)
         if args.live:
             (target / "blind.md").write_text(blind_text(meta["runs"]), encoding="utf-8")
         else:

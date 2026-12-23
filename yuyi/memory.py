@@ -11,6 +11,7 @@ import re
 from datetime import datetime
 from collections import Counter, defaultdict
 from .store import uid, dumps
+from .cues import align_listening, impression_hint, recurring_situation
 
 ARCHIVE_THRESHOLD = 0.18
 EPISODE_FULL_ADMISSION_STRENGTH = 0.45
@@ -34,7 +35,8 @@ STANCE_FILLER_BIGRAMS = frozenset({
     "如果", "因为", "就是", "自己", "现在", "后来", "之前", "上次", "昨天", "今天",
 })
 
-TEMPORARY_HABIT_RE = re.compile(r"(?:今天|今晚|这次|这回|刚才|这一轮|这会儿|暂时|现在)\s*(?:先|就先|别|不要|不用)")
+TEMPORARY_HABIT_RE = re.compile(r"(?:今天|今晚|这次|这回|刚才|这一轮|这会儿|暂时|现在)[，, ]*(?:我)?(?:希望你|请你|你)?(?:先|就先|别|不要|不用|只想|只是想|就想)"
+                                r"|(?:just (?:today|this time)|for now)\b|今回だけ|今日だけ", re.I)
 EXPLICIT_HABIT_CUES = ("以后", "下次", "通常", "每次", "一直", "平时", "希望你", "我喜欢你", "我不喜欢你", "别总是", "不要总是")
 RETELLING_CUES = ("还是那次", "上次那次", "之前那次", "同一次", "复述")
 RECENT_DIALOGUE_RECALL_CUES = (
@@ -97,7 +99,7 @@ def is_explicit_recall_query(query: str) -> bool:
 
 def is_temporary_habit_request(text: str) -> bool:
     """区分‘今天别急着给建议’（限定当次的请求）与‘今天好烦，你一上来列建议我头大’（针对沟通方式的普遍反馈）。"""
-    return bool(TEMPORARY_HABIT_RE.search(text)) and not any(cue in text for cue in EXPLICIT_HABIT_CUES)
+    return bool(TEMPORARY_HABIT_RE.search(text)) and not any(cue in text for cue in ("以后", "每次", "平时", "今后"))
 
 
 def cosine_similarity(vec_a, vec_b) -> float:
@@ -216,11 +218,9 @@ _EXPLICIT = "[可参考的过往经历与事实｜过去的情况未必延续至
 _STANCE = "[余忆自己过往表达过的看法与变化｜可根据新信息调整]"
 
 
-def _reply_line(rec):
+def _reply_line(rec, query=""):
     if rec["kind"] == "impression":
-        # 印象可能提到已淡出的细节。生成层只观察到主题熟悉度，不能从这一栏反推出人名或店名。
-        topic = next((tag for tag in rec.get("topics", []) if tag in TOPICS), "日常")
-        return _IMPLICIT, f"- [日常牵挂] 以前多次聊过{topic}，不据此推断固定习惯。"
+        return _IMPLICIT, "- " + impression_hint(rec, query)
     if rec["kind"] == "habit":
         scope = f"（适用：{rec['scope']}）" if rec.get("scope") else ""
         return _IMPLICIT, f"- [相处默契]{scope} {rec['content']}"
@@ -246,19 +246,28 @@ def _reply_line(rec):
     return _EXPLICIT, f"- {prefix}{content}"
 
 
-def pack_reply(records, budget=CONTEXT_BYTES):
+def pack_reply(records, budget=CONTEXT_BYTES, *, query="", duplicates=None):
     """用最终提示文本核算预算，按候选优先级保留完整记录。审计与冷却仅统计实际入选的卡。"""
     sections = {_IMPLICIT: [], _EXPLICIT: [], _STANCE: []}
     selected = []
+    seen_quotes = set()
     used = 0
     for rec in records:
-        header, line = _reply_line(rec)
+        # 一条用户原话可能同时支撑事实和经历，不能把它在提示里重复两遍。
+        quote_id = (rec.get("source_message_id"), rec.get("source_quote"))
+        if all(quote_id) and quote_id in seen_quotes:
+            if duplicates is not None:
+                duplicates.add(rec["id"])
+            continue
+        header, line = _reply_line(rec, query)
         extra = len(line.encode("utf-8")) + 1
         if not sections[header]:
             extra += len(header.encode("utf-8")) + (2 if used else 0)
         if used + extra > budget:
             continue
         used += extra
+        if all(quote_id):
+            seen_quotes.add(quote_id)
         sections[header].append(line)
         selected.append(rec)
     context = "\n\n".join("\n".join([header, *items]) for header, items in sections.items() if items)
@@ -275,6 +284,15 @@ def _recall_anchor(query, memory):
     q = normalized(query)
     source = normalized(text)
     if not q or not source:
+        return False
+    # 仅在明确询问名字时对齐说话视角和所有格。不能把“朋友家的”也当成“我家”。
+    owner = r"(?:我(?:家的?|的)|用户(?:家的?|的))"
+    subject = re.search(owner + r"([\u3400-\u9fff]{1,10}?)(?:的?名字|叫什|叫啥)", q)
+    if subject:
+        target = owner + re.escape(subject[1]) + r"(?:的?名字|叫|名叫|取名|名为)"
+        if re.search(target, source) or re.search(target, normalized(memory["content"])):
+            return True
+        # 只出现“家的…叫”的局部重合，没有同一位所有人。
         return False
     # Latin trigram overlap alone would match unrelated words or shared articles like "the".
     def words(s):
@@ -337,35 +355,107 @@ class MemoryEngine:
             self.store.log(db, workspace_id, None, "impression_invalidated",
                            "来源有变，停用旧印象，等待有效经历重新巩固", {"id": row["id"]}, None, at)
 
+    def invalidate_stances(self, db, workspace_id, message_ids, card_ids, at):
+        """旧观点来自助手回复。用同轮请求及已有的逐轮输入记录找出其依赖。"""
+        if not message_ids and not card_ids:
+            return
+        rows = db.execute("""
+            SELECT c.id, u.id AS user_id, t.debug_json
+            FROM memories c JOIN memory_sources s ON s.memory_id=c.id
+            JOIN messages a ON a.id=s.message_id AND a.workspace_id=c.workspace_id
+            LEFT JOIN messages u ON u.session_id=a.session_id AND u.workspace_id=c.workspace_id
+              AND u.request_id=a.request_id AND u.role='user'
+            LEFT JOIN turns t ON t.assistant_message_id=a.id AND t.workspace_id=c.workspace_id
+            WHERE c.workspace_id=? AND c.kind='agent_stance' AND c.status IN ('active','archived')
+        """, (workspace_id,)).fetchall()
+        stale = set()
+        for row in rows:
+            try:
+                trace = json.loads(row["debug_json"] or "{}")
+            except ValueError:
+                # 缺失历史诊断不能阻塞用户删除。
+                trace = {}
+            seen = {row["user_id"], *(trace.get("recent_message_ids") or []), *(trace.get("cross_session_tail_ids") or [])}
+            selected = {m["id"] for m in (trace.get("selected_memories") or [])}
+            if seen.intersection(message_ids) or selected.intersection(card_ids):
+                stale.add(row["id"])
+        for mid in stale:
+            self._retire(db, workspace_id, mid, "助手观点引用的对话或记忆已变更", at)
+
+    def _retire(self, db, workspace_id, mid, reason, at):
+        # 退出普通和归档检索，保留审计与原始对话。不能只归档，否则追问时仍会出现。
+        db.execute("""UPDATE memories SET status='superseded',embedding_json=NULL,updated_at=?
+                      WHERE workspace_id=? AND id=?""", (at, workspace_id, mid))
+        self.store.log(db, workspace_id, mid, "dependent_invalidated", reason, None,
+                       {"status": "superseded"}, at)
+
     def _source_changed(self, db, workspace_id, memory_id, at):
-        ids = [row["message_id"] for row in db.execute("""
-            SELECT s.message_id FROM memory_sources s JOIN memories m ON s.memory_id=m.id
-            WHERE m.workspace_id=? AND m.id=? AND m.kind='episode'
-        """, (workspace_id, memory_id))]
+        sources = db.execute("""
+            SELECT s.message_id, s.quote FROM memory_sources s JOIN memories m ON s.memory_id=m.id
+            WHERE m.workspace_id=? AND m.id=? AND m.kind IN ('episode','fact','habit')
+        """, (workspace_id, memory_id)).fetchall()
+        ids = {s["message_id"] for s in sources}
+        affected = {memory_id}
+        for source in sources:
+            # 同一句话可以同时说猫名和电影。只关联同一条消息中共用引文的卡。
+            siblings = db.execute("""
+                SELECT m.*, s.quote FROM memory_sources s JOIN memories m ON s.memory_id=m.id
+                WHERE m.workspace_id=? AND s.message_id=? AND m.id<>?
+                  AND m.kind IN ('episode','fact','habit') AND m.status IN ('active','archived')
+                  AND NOT EXISTS (SELECT 1 FROM memory_changes h WHERE h.memory_id=m.id
+                      AND h.action='user_edited' AND json_type(h.after_json,'$.content') IS NOT NULL)
+            """, (workspace_id, source["message_id"], memory_id)).fetchall()
+            for row in siblings:
+                a, b = normalized(source["quote"]), normalized(row["quote"])
+                if not a or not b or (a not in b and b not in a):
+                    continue
+                affected.add(row["id"])
+                self._retire(db, workspace_id, row["id"], "同一段原话已被改动或撤回", at)
+                self.record_rejection(db, workspace_id, dict(row), "同源旧卡不再沿用", at)
+        # 兄弟卡也可能有多个出处，其派生印象和助手观点一并检查。
+        ids.update(r["message_id"] for r in db.execute("""
+            SELECT s.message_id FROM memory_sources s JOIN memories m ON m.id=s.memory_id
+            WHERE m.workspace_id=? AND m.kind='episode' AND m.id IN (SELECT value FROM json_each(?))
+        """, (workspace_id, dumps(list(affected)))))
+        self.invalidate_stances(db, workspace_id, ids, affected, at)
         self.invalidate_impressions(db, workspace_id, ids, at)
+        # 独立于卡片的边界。以后删除旧卡不能令更早的聊天重新进入上下文。
+        self.store.log(db, workspace_id, None, "context_reset", "来源变更，重新开始近期上下文", at=at)
         db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
         # 更正、撤回或删卡后，时间轴只从新窗口边界开始，旧快照也不再复用。
         db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (workspace_id,))
 
-    def ingest(self, workspace_id, message_id, candidates, auto_confirm=False, embeddings=None):
+    def ingest(self, workspace_id, message_id, candidates, auto_confirm=False, embeddings=None, *, habit_report=None):
         message = self.store.one("SELECT * FROM messages WHERE id=? AND workspace_id=? AND role='user'", (message_id, workspace_id))
         if not message:
             raise ValueError("记忆只能关联当前空间的用户原文。")
         changed, rejected = [], []
         at = self.store.now(workspace_id)
+        original = message["content"]
+        temporary = is_temporary_habit_request(original)
+        candidates, alignment = align_listening(
+            candidates, original, temporary, any(cue in original for cue in RETELLING_CUES)
+        )
+        if habit_report is not None:
+            habit_report.update(alignment=alignment, decisions=[], temporary=temporary)
         for idx, candidate in enumerate(candidates):
             embedding_vec = embeddings[idx] if embeddings and idx < len(embeddings) else None
+            decision = {}
+            if habit_report is not None and candidate.kind == "habit":
+                decision = {"key": candidate.key, "decision": "rejected"}
+                habit_report["decisions"].append(decision)
             # 精确引文是最低来源门槛，不等于内容已经完成语义事实校验。
             if not candidate.evidence_quote.strip() or candidate.evidence_quote.strip() not in message["content"]:
                 rejected.append("抽取引文不在用户原文中，已拒绝写入。")
                 continue
             habit_mode = ""
             if candidate.kind == "habit":
-                if any(word in message["content"] for word in EXPLICIT_HABIT_CUES):
-                    habit_mode = "explicit"
-                elif is_temporary_habit_request(message["content"]):
+                if candidate.operation == "add" and temporary:
+                    decision["decision"] = "current_turn_only"
                     rejected.append("当前表达限定为本次临时状态，本次不建立长期交流习惯。")
                     continue
+                if any(word in message["content"] for word in EXPLICIT_HABIT_CUES):
+                    habit_mode = "explicit"
                 else:
                     habit_mode = "tentative"
             if candidate.event_time and candidate.event_time not in message["content"]:
@@ -401,6 +491,7 @@ class MemoryEngine:
                     self.store.log(db, workspace_id, candidate.target_id, status, "用户明确更正或撤回", dict(target), {"status": status, "source_message_id": message_id}, at)
                     self.record_rejection(db, workspace_id, dict(target), f"用户明确{status}旧记忆", at)
                     if status == "retracted":
+                        decision["decision"] = "retracted"
                         db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
                         changed.append(candidate.target_id)
                         continue
@@ -410,9 +501,11 @@ class MemoryEngine:
                     new_source_id = uid()
                     # 同一消息、同一经历的复述只关联来源，不自动强化。
                     added = db.execute("INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,NULL,0)", (new_source_id, memory_id, message_id, candidate.evidence_quote)).rowcount
+                    decision["decision"] = "duplicate" if not added else ("retelling" if retelling else "linked")
                     if added:
                         self.store.log(db, workspace_id, memory_id, "source_linked", "补充来源；待检查是否为独立新事件", None, {"message_id": message_id}, at)
                 else:
+                    decision["decision"] = "created"
                     if candidate.operation == "add" and candidate.kind == "episode" and retelling:
                         rejected.append("复述没有匹配到原经历，不另算一次新经历。")
                         continue
@@ -441,35 +534,39 @@ class MemoryEngine:
                 db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
                 changed.append(memory_id)
             if auto_confirm and added and not retelling:
-                self._auto_confirm_if_independent(workspace_id, memory_id, message)
+                decision["decision"] = self._auto_confirm_if_independent(workspace_id, memory_id, message)
+            if habit_report is not None and candidate.kind == "habit":
+                decision["mode"] = self.get(workspace_id, memory_id)["habit_mode"]
         return changed, rejected
 
     def _auto_confirm_if_independent(self, workspace_id, memory_id, new_message):
         sources = self.store.rows("""
-            SELECT s.id, s.independent, s.event_id, m.session_id, m.created_at
+            SELECT s.id, s.message_id, s.independent, s.event_id, m.session_id, m.created_at
             FROM memory_sources s JOIN messages m ON m.id = s.message_id
             WHERE s.memory_id=? AND m.workspace_id=? ORDER BY m.rowid ASC
         """, (memory_id, workspace_id))
         if len(sources) < 2:
-            return
+            return "first_source"
         # 若首条来源尚未建立事件锚点，先为其建立初始锚点（首条确认不增加强度）。
         if not any(s["independent"] for s in sources):
             first = sources[0]
             self.confirm_evidence(workspace_id, memory_id, first["id"], f"auto:{first['session_id'][:8]}:{first['created_at'][:10]}")
             sources = self.store.rows("""
-                SELECT s.id, s.independent, s.event_id, m.session_id, m.created_at
+                SELECT s.id, s.message_id, s.independent, s.event_id, m.session_id, m.created_at
                 FROM memory_sources s JOIN messages m ON m.id = s.message_id
                 WHERE s.memory_id=? AND m.workspace_id=? ORDER BY m.rowid ASC
             """, (memory_id, workspace_id))
         confirmed = [s for s in sources if s["independent"]]
-        target = next((s for s in reversed(sources) if not s["independent"]), None)
+        target = next((s for s in sources if s["message_id"] == new_message["id"] and not s["independent"]), None)
         if not confirmed or not target:
-            return
+            return "duplicate"
         last_ind = confirmed[-1]
         elapsed_hours = (datetime.fromisoformat(new_message["created_at"]) - datetime.fromisoformat(last_ind["created_at"])).total_seconds() / 3600
         # 会话窗口只是 UI 分栏，不作为独立事件依据；仅按真实时间间隔（>=12h）判定独立再提及。
         if elapsed_hours >= INDEPENDENT_GAP_HOURS:
             self.confirm_evidence(workspace_id, memory_id, target["id"], f"auto:{new_message['created_at'][:13]}:{target['id'][:8]}")
+            return "reinforced"
+        return "too_soon"
 
     def find_consolidation_candidates(self, workspace_id, threshold=CONSOLIDATION_THRESHOLD):
         """按首条来源时间贪心选择间隔足够远的不同经历。避免多开窗口、同卡多引文凑次数。"""
@@ -528,10 +625,20 @@ class MemoryEngine:
                     {"rejection_id": blocked["id"]}, at,
                 )
             return None
-        source_rows = self.store.rows(
-            f"SELECT DISTINCT message_id, quote FROM memory_sources WHERE memory_id IN ({placeholders})",
-            tuple(episode_ids),
-        )
+        source_rows = self.store.rows(f"""
+            SELECT s.memory_id, s.message_id, s.quote FROM memory_sources s
+            JOIN memories m ON m.id=s.memory_id WHERE m.workspace_id=? AND m.kind='episode'
+              AND s.memory_id IN ({placeholders}) ORDER BY s.rowid
+        """, (workspace_id, *episode_ids))
+        # 一张经历只投一票。手工修改的卡仅使用修订内容，不再从旧引文推导线索。
+        edited = {r["memory_id"] for r in self.store.rows(f"""
+            SELECT memory_id FROM memory_changes WHERE workspace_id=? AND action='user_edited'
+              AND memory_id IN ({placeholders}) AND json_type(after_json,'$.content') IS NOT NULL
+        """, (workspace_id, *episode_ids))}
+        evidence = {ep["id"]: ep["content"] for ep in episodes if ep["id"] in edited}
+        for row in source_rows:
+            evidence.setdefault(row["memory_id"], row["quote"])
+        cue = recurring_situation(evidence.values())
         emb_json = dumps(embedding) if embedding else None
         with self.store.connect() as db:
             existing = db.execute(
@@ -564,6 +671,7 @@ class MemoryEngine:
                 """, (memory_id, workspace_id, "impression", item.key, item.content, dumps([topic]),
                       item.scope or topic, emb_json, item.importance, initial, half_life, at, at, at))
                 action = "consolidated"
+            db.execute("UPDATE memories SET interaction_note=? WHERE id=?", (cue, memory_id))
             for src in source_rows:
                 db.execute("INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,1)",
                            (uid(), memory_id, src["message_id"], src["quote"], f"consolidated:{topic}", ))
@@ -932,7 +1040,7 @@ class MemoryEngine:
         if not cards:
             return
         rows = self.store.rows("""
-            SELECT s.memory_id, s.quote, msg.content, msg.created_at
+            SELECT s.memory_id, s.message_id, s.quote, msg.content, msg.created_at
             FROM memory_sources s JOIN messages msg ON msg.id=s.message_id
             JOIN memories m ON m.id=s.memory_id AND m.workspace_id=msg.workspace_id
             WHERE msg.workspace_id=? AND msg.role='user' AND m.status IN ('active','archived')
@@ -948,6 +1056,7 @@ class MemoryEngine:
                 # 较长的来源保留在溯源页，不用截断的引文充当完整证据。
                 if len(quote) <= 600:
                     card["source_quote"] = quote
+                    card["source_message_id"] = row["message_id"]
                     card["source_date"] = row["created_at"][:10]
                 del cards[row["memory_id"]]
 
@@ -1072,13 +1181,18 @@ class MemoryEngine:
                     order = when
                 return exact, order, item["score"]
 
+            # 有原话直接命中时，不为填满两个位置而再加一条仅凭大类相似的旧事。
+            if any(item["recall_anchor"] for item in archived_hits):
+                archived_hits = [item for item in archived_hits if item["recall_anchor"]]
             archived_hits.sort(key=recall_priority, reverse=True)
             candidates.extend(archived_hits[:2])
             candidates.sort(key=recall_priority, reverse=True)
-        text, chosen = (pack_reply if for_reply else pack)(candidates, budget)
+        duplicate_ids = set()
+        text, chosen = pack_reply(candidates, budget, query=query, duplicates=duplicate_ids) if for_reply else pack(candidates, budget)
+        suppressed_counts["duplicate_quote"] = len(duplicate_ids)
         chosen_ids = {m["id"] for m in chosen}
         for candidate in candidates:
-            if candidate["id"] not in chosen_ids:
+            if candidate["id"] not in chosen_ids and candidate["id"] not in duplicate_ids:
                 suppressed_counts["budget_trimmed"] += 1
                 suppressed_samples.append({
                     "id": candidate["id"],
@@ -1200,6 +1314,7 @@ class MemoryEngine:
 
         return {
             "at": at,
+            "query": query,
             "explicit_recall": explicit_recall,
             "cooled_ids_count": len(cooled_ids),
             "active_pool": active_pool,
@@ -1249,10 +1364,12 @@ class MemoryEngine:
         if prepared["explicit_recall"] or any(m.get("recalled_from_archive") for m in picked):
             self.attach_recall_quotes(workspace_id, picked)
             picked.sort(key=lambda m: bool(m.get("source_quote")), reverse=True)
-        text, chosen = (pack_reply if for_reply else pack)(picked, budget)
+        duplicate_ids = set()
+        text, chosen = pack_reply(picked, budget, query=prepared["query"], duplicates=duplicate_ids) if for_reply else pack(picked, budget)
+        suppressed_counts["duplicate_quote"] = len(duplicate_ids)
         chosen_ids = {m["id"] for m in chosen}
         for candidate in picked:
-            if candidate["id"] not in chosen_ids:
+            if candidate["id"] not in chosen_ids and candidate["id"] not in duplicate_ids:
                 suppressed_counts["budget_trimmed"] += 1
                 suppressed_samples.append({
                     "id": candidate["id"],

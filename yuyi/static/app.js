@@ -661,7 +661,8 @@ async function deleteSession(session) {
     await loadResearch();
   }
   const extra = res.removed_orphan_memories > 0 ? tr('del_sess_extra', { n: res.removed_orphan_memories }) : '';
-  toast(tr('del_sess_done', { title: displayTitle, extra }));
+  const rebuild = res.vectors_invalidated ? ' ' + tr('vector_notice', { n: res.vectors_invalidated }) : '';
+  toast(tr('del_sess_done', { title: displayTitle, extra }) + rebuild);
 }
 
 function pendingStatusText(isRetry = false) {
@@ -1297,7 +1298,38 @@ function digitalLifeCardNode(note) {
   return card;
 }
 
+function explainPreference(report) {
+  if (!report) return '';
+  const item = report.decisions?.[0];
+  if (!item) return report.temporary ? tr('habit_temporary') : '';
+  const keys = {
+    too_soon: 'habit_wait', duplicate: 'habit_again', retelling: 'habit_again',
+    reinforced: 'habit_confirmed', current_turn_only: 'habit_temporary',
+    created: item.mode === 'explicit' ? 'habit_explicit' : 'habit_new',
+  };
+  const key = keys[item.decision];
+  if (!key) return '';
+  return tr(key) + (report.alignment === 'from_quote' ? ' ' + tr('habit_rule') : '');
+}
+
+function renderLesson(debug, days) {
+  const lesson = $('#demoLesson');
+  lesson.hidden = !state.workspace?.demo_only;
+  if (lesson.hidden) return;
+  const recalled = debug?.selected_memories?.some(m => m.recalled_from_archive && m.source_quote);
+  const step = recalled ? 'proof' : days >= 90 ? 'ask' : 'clock';
+  $('#lessonTitle').textContent = tr('lesson_' + step);
+  $('#lessonBody').textContent = tr('lesson_' + step + '_body');
+  const action = $('#lessonAction');
+  action.dataset.step = step;
+  action.textContent = tr('lesson_' + step + '_btn');
+  action.hidden = step === 'clock' && days !== 0;
+}
+
 async function loadResearch() {
+  const wid = state.workspace.id;
+  const sid = state.session.id;
+  const inspected = state.inspectedTurnId;
   const debugQuery = state.inspectedTurnId ? `?turn_id=${encodeURIComponent(state.inspectedTurnId)}` : '';
   const [stats, changes, debug, buffer, digitalNotes] = await Promise.all([
     api(path('/stats')),
@@ -1306,6 +1338,8 @@ async function loadResearch() {
     api(path('/mind-buffer')),
     api(path('/digital-life')),
   ]);
+  if (wid !== state.workspace?.id || sid !== state.session?.id || inspected !== state.inspectedTurnId) return;
+  renderLesson(debug, stats.clock_days);
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
   const values = [
     [tr('stat_active'), counts.active || 0],
@@ -1333,7 +1367,8 @@ async function loadResearch() {
     else if (cards.some(m => m.kind === 'habit')) key = 'trace_habit';
     else if (cards.some(m => m.kind === 'impression')) key = 'trace_impression';
     else if (cards.length) key = 'trace_available';
-    explanation.textContent = tr(key, { n: archive.length });
+    explanation.textContent = [explainPreference(debug.habit_report), tr(key, { n: archive.length })]
+      .filter(Boolean).join(' ');
   }
   const ctxSections = [];
   if (debug?.memory_context) ctxSections.push(debug.memory_context);
@@ -1740,15 +1775,42 @@ handle('#deleteMemory', 'click', async () => {
   await loadMemories();
   toast(tr('mem_deleted'));
 });
-handle('#maintenanceButton', 'click', async () => {
-  const result = await api(path('/maintenance'), {
-    method: 'POST',
-    body: JSON.stringify({ advance_days: Number($('#advanceDays').value) }),
-  });
-  state.workspace.clock_days = result.clock_days;
-  await loadResearch();
-  await loadMemories();
-  toast(tr('maintain_done', { n: result.archived.length }));
+async function advanceClock(days) {
+  if ($('#maintenanceButton').disabled) return;
+  const wid = state.workspace.id;
+  $('#maintenanceButton').disabled = $('#lessonAction').disabled = true;
+  try {
+    const result = await api(path('/maintenance'), {
+      method: 'POST', body: JSON.stringify({ advance_days: days }),
+    });
+    if (state.workspace?.id !== wid) return;
+    state.workspace.clock_days = result.clock_days;
+    $('#advanceDays').value = '0';
+    await loadResearch();
+    await loadMemories();
+    toast(tr('maintain_done', { n: result.archived.length }));
+  } finally {
+    $('#maintenanceButton').disabled = $('#lessonAction').disabled = false;
+  }
+}
+handle('#maintenanceButton', 'click', () => advanceClock(Number($('#advanceDays').value)));
+handle('#lessonAction', 'click', async () => {
+  if (!state.workspace?.demo_only || state.busy) return;
+  const step = $('#lessonAction').dataset.step;
+  if (step === 'clock' && state.workspace.clock_days === 0) return advanceClock(90);
+  if (step === 'proof') {
+    $('#memoryFilter').value = 'archived';
+    $('#memorySearch').value = '';
+    return showView('memories');
+  }
+  if (step === 'ask') {
+    const wid = state.workspace.id;
+    await newSession();
+    if (state.workspace?.id !== wid) return;
+    $('#messageInput').value = '你还记得我之前说过的考试吗？';
+    autoResizeInput();
+    $('#messageInput').focus();
+  }
 });
 handle('#proactiveCheckButton', 'click', () => checkProactive(true));
 handle('#digitalLifeRefreshButton', 'click', async () => {

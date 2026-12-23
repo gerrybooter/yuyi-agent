@@ -81,15 +81,12 @@ class ChatService:
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (message_id, workspace_id, session_id, "user", payload.content, at, payload.request_id))
                     db.execute("INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,created_at) VALUES(?,?,?,?,?,'pending',?)", (turn_id, workspace_id, session_id, payload.request_id, message_id, at))
                     db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (payload.content[:24], session_id))
-            cutoff = self.store.one("""SELECT created_at FROM memory_changes WHERE workspace_id=? AND
-              (action IN ('retracted','superseded','deleted') OR (action='user_edited' AND
-              (json_extract(after_json,'$.status')='retracted' OR json_type(after_json,'$.content') IS NOT NULL)))
-              ORDER BY rowid DESC LIMIT 1""", (workspace_id,))
+            context_cutoff = self.store.context_cutoff(workspace_id)
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
-                      if m["id"] != message_id and (not cutoff or m["created_at"] > cutoff["created_at"])]
+                      if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
-            context_cutoff = cutoff["created_at"] if cutoff else None
             warnings, changed, consolidated_ids = [], [], []
+            habit_report = {}
             opened_loops, ext_resolved, auto_resolved = [], [], []
             try:
                 if workspace["strategy"] != "none" and not skip_extract:
@@ -117,7 +114,7 @@ class ChatService:
                                 warnings.append(str(emb_exc))
                         changed, rejected = self.memory.ingest(
                             workspace_id, message_id, extraction.memories,
-                            auto_confirm=True, embeddings=cand_embeddings,
+                            auto_confirm=True, embeddings=cand_embeddings, habit_report=habit_report,
                         )
                         warnings += rejected
                         opened_loops, ext_resolved, loop_warnings = self.proactive.ingest_open_loops(
@@ -310,6 +307,7 @@ class ChatService:
                         for m in selected
                     ] if workspace["strategy"] == "lifecycle" else [],
                     "written_memory_ids": changed,
+                    "habit_report": habit_report,
                     "consolidated_memory_ids": consolidated_ids,
                     "agent_stance_ids": stance_ids,
                     "buffered_open_loop_ids": opened_loops,
@@ -436,14 +434,7 @@ class ChatService:
 
     def timeline_overview(self, workspace_id: str) -> dict:
         self.store.workspace(workspace_id)
-        cutoff = self.store.one(
-            """SELECT created_at FROM memory_changes WHERE workspace_id=? AND
-              (action IN ('retracted','superseded','deleted') OR (action='user_edited' AND
-              (json_extract(after_json,'$.status')='retracted' OR json_type(after_json,'$.content') IS NOT NULL)))
-              ORDER BY rowid DESC LIMIT 1""",
-            (workspace_id,),
-        )
-        cutoff_at = cutoff["created_at"] if cutoff else None
+        cutoff_at = self.store.context_cutoff(workspace_id)
         footprints = self.timeline.list_footprints(workspace_id, cutoff_created_at=cutoff_at)
         return {"footprints": footprints, "cutoff_created_at": cutoff_at}
 
@@ -460,17 +451,31 @@ class ChatService:
                 ).fetchall()
                 msg_ids = [row["id"] for row in msg_rows]
                 affected_days = sorted({row["created_at"][:10] for row in msg_rows if row["created_at"]})
-                affected_mem_ids: list[str] = []
+                first_sources = {}
                 if msg_ids:
-                    self.memory.invalidate_impressions(db, workspace_id, msg_ids, at)
                     placeholders = ",".join("?" * len(msg_ids))
-                    affected_mem_ids = [
-                        row["memory_id"]
-                        for row in db.execute(
-                            f"SELECT DISTINCT memory_id FROM memory_sources WHERE message_id IN ({placeholders})",
-                            msg_ids,
-                        ).fetchall()
-                    ]
+                    first_sources = {r["id"]: r for r in db.execute("""
+                        SELECT m.id, m.kind, m.embedding_json IS NOT NULL AS embedded,
+                            (SELECT s.message_id FROM memory_sources s
+                             WHERE s.memory_id=m.id ORDER BY s.rowid LIMIT 1) AS original_id
+                        FROM memories m WHERE workspace_id=? AND id IN (
+                            SELECT memory_id FROM memory_sources WHERE message_id IN (SELECT value FROM json_each(?))
+                        )
+                    """, (workspace_id, dumps(msg_ids)))}
+                    self.memory.invalidate_stances(db, workspace_id, set(msg_ids), set(first_sources), at)
+                    # 其余窗口曾引用被删内容的助手回复不应再从近期流水原样带回。
+                    # 只在有相应证据时截断至最后一条受影响的回复，保留更晚的新对话。
+                    cutoff = db.execute("""
+                        SELECT MAX(a.created_at) FROM turns t JOIN messages a ON a.id=t.assistant_message_id
+                        WHERE t.workspace_id=? AND t.session_id<>? AND json_valid(t.debug_json)
+                          AND (EXISTS (SELECT 1 FROM json_each(t.debug_json,'$.cross_session_tail_ids') j
+                                WHERE j.value IN (SELECT value FROM json_each(?)))
+                            OR EXISTS (SELECT 1 FROM json_each(t.debug_json,'$.selected_memories') j
+                                WHERE json_extract(j.value,'$.id') IN (SELECT value FROM json_each(?))))
+                    """, (workspace_id, session_id, dumps(msg_ids), dumps(list(first_sources)))).fetchone()[0]
+                    if cutoff:
+                        self.store.log(db, workspace_id, None, "context_reset", "停止引用已删除会话的旧回复", at=cutoff)
+                    self.memory.invalidate_impressions(db, workspace_id, msg_ids, at)
                     db.execute(
                         f"DELETE FROM memory_sources WHERE message_id IN ({placeholders})",
                         msg_ids,
@@ -490,7 +495,10 @@ class ChatService:
                 db.execute("DELETE FROM sessions WHERE workspace_id=? AND id=?", (workspace_id, session_id))
 
                 removed_orphan_memories = 0
-                for mem_id in affected_mem_ids:
+                needs_vectors = 0
+                for mem_id, source in first_sources.items():
+                    if source["kind"] == "impression":
+                        continue
                     remaining = db.execute("""
                         SELECT s.quote, msg.created_at FROM memory_sources s
                         JOIN messages msg ON s.message_id=msg.id
@@ -499,11 +507,11 @@ class ChatService:
                     if remaining is None:
                         db.execute("DELETE FROM memories WHERE workspace_id=? AND id=?", (workspace_id, mem_id))
                         removed_orphan_memories += 1
-                    else:
+                    elif source["original_id"] in msg_ids:
                         # 原始卡片的首条引文也可能已删除。仅使用仍有来源的文字，
                         # 不从另一次提及推断已删除的修饰语，也不覆盖用户手动修订。
                         quote = remaining["quote"][:600]
-                        db.execute("""
+                        updated = db.execute("""
                             UPDATE memories SET content=?,topics=?,event_time=NULL,emotion='',
                                 interaction_note='',embedding_json=NULL,consolidated=0,created_at=?,updated_at=?
                             WHERE id=? AND workspace_id=? AND NOT EXISTS (
@@ -511,6 +519,8 @@ class ChatService:
                                 AND json_type(after_json,'$.content') IS NOT NULL
                             )
                         """, (quote, dumps(topic_tags(quote)), remaining["created_at"], at, mem_id, workspace_id, mem_id))
+                        if updated.rowcount and source["embedded"]:
+                            needs_vectors += 1
 
                 for day_key in affected_days:
                     db.execute(
@@ -525,7 +535,7 @@ class ChatService:
                     "session_deleted",
                     f"用户删除对话「{target['title'][:40]}」",
                     {"session_id": session_id, "title": target["title"], "message_count": len(msg_ids)},
-                    {"removed_orphan_memories": removed_orphan_memories},
+                    {"removed_orphan_memories": removed_orphan_memories, "vectors_invalidated": needs_vectors},
                     at,
                 )
 
@@ -543,6 +553,7 @@ class ChatService:
                 "session_id": session_id,
                 "removed_messages": len(msg_ids),
                 "removed_orphan_memories": removed_orphan_memories,
+                "vectors_invalidated": needs_vectors,
                 "next_session": next_session,
                 "sessions": remaining_sessions,
             }

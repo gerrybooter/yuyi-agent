@@ -21,6 +21,7 @@ from .persona import (
     strip_accidental_tags,
 )
 from .store import uid, utcnow
+from .cues import listening_feedback
 
 DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_rewrite", "proactive_rewrite"}
 STANCE_TRIGGER_CUES = (
@@ -60,7 +61,8 @@ event_time(null或用户原文中的时间), operation(add/correct/retract), tar
 用户问你是否记得某事时，问题中的猜测、备选答案和未确认的细节不能当成新的经历。无新事实的追问返回空数组。
 一件新发生的 episode 用独立的 key；复述同一件旧事时沿用原 key 且 is_retelling=true。
 语言要求：content 与 interaction_note 必须使用与当前用户原文相同的语言（用户用英文则用英文写 content/interaction_note，用日文则用日文，用中文则用中文；Write content and interaction_note in the same language as the user's utterance），evidence_quote 仍必须逐字取自用户原话。
-habit来源分两类：①明确持续适用的表达（如“以后我倾诉时先听我说”）；②未限定为“今天/这次”的互动方式吐槽或纠偏（如“一上来列123条建议我看着头大”）。像“今天先别给建议”这类明确限定当次的表达不要抽成habit。
+habit来源分两类：明确持续适用的沟通偏好、没有限定本次的沟通方式反馈。只表达情绪、转述他人的偏好、明确限定当次的请求不要抽成habit。
+表达相同偏好时沿用 existing_memories 的 key。倾诉时偏好先听再回应使用 communication:listen_first。新一次反馈和复述旧事件要区分。不同事实尽量各自引用最小完整片段。
 明确更正或撤回才指定已有记忆ID；临时状态不能自动替代长期偏好。
 importance不要只按话题或负面情绪机械判断。没有值得保留的信息就返回空数组。最多6项。
 open_loops 每项字段（没有就返回空数组，最多3项）：key(稳定短标识如open_loop:proposal), summary(待跟进事件短述), evidence_quote(当前用户原文逐字引文), topic, salience(0到1，通常0.5~0.85), follow_up_after_hours(距现在多少小时后再考虑关心，如12~48), expires_after_hours(超过多少小时过期，如72~120), operation("open"或"resolve")。仅提取明确即将发生或悬而未决的事（截止、考试、面试、汇报、生病恢复等）；若用户对 existing_open_loops 中的某件给出了结果或明确完结，输出 operation="resolve" 并沿用原 key。纯闲聊八卦或已完成旧事不要写入 open_loops。
@@ -671,10 +673,9 @@ def demo_extract(text, known, existing_open_loops=None):
     tags = topic_tags(text)
     is_temp = is_temporary_habit_request(text)
     is_retell = any(word in text for word in RETELLING_CUES)
-    listen_cues = ("先听", "听我说", "别急着给建议", "不要马上给建议", "先别分析", "先陪我", "先倾听", "列一二三", "看着头大", "别说教", "只是想吐槽", "就是想吐个槽")
     concise_cues = ("回复简短", "简短回复", "简短一点", "短一点", "太啰嗦")
     if not is_temp:
-        if any(word in text for word in listen_cues):
+        if listening_feedback(text):
             result.append(Candidate(
                 kind="habit", key="communication:listen_first",
                 content="在倾诉烦恼时，用户希望先被倾听，不要马上收到清单式建议；用户请求建议时再讨论办法。",

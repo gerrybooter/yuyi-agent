@@ -4,7 +4,7 @@
 
 **When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.3.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.3.1 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
 
 ![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
@@ -24,6 +24,8 @@ Open the local address printed by the launcher. Add `?lang=en` or `?lang=ja`, or
 2. Send the suggested Chinese message. Inspect the context below the reply. The listening preference is a cue for tone.
 3. Advance the simulated clock by **90 days**, open another conversation in this workspace and ask **你还记得我之前说过的考试吗？** Inspect the archived source quote. After only 30 days this example is still active.
 
+Follow the three steps at the top of the demo workbench. The first button advances only the demo clock. The next opens a new conversation with a question ready for you to review and send.
+
 Offline replies use fixed rules. For live chat, leave the sample workspace and configure an OpenAI-compatible chat endpoint in **Model settings**. An optional embedding endpoint supports semantic retrieval. Without embeddings, retrieval uses local lexical and topic matching.
 
 ## How memory works
@@ -40,6 +42,12 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 - The long-term block is capped at 6,000 UTF-8 bytes. It can include implicit communication preferences, broad familiar topics, specific events and prior assistant views. A non-habit card normally cools down for up to three turns within two hours in the same conversation. Selection does not prove that the model mentioned a memory. Recent messages and optional timeline summaries have separate limits.
 - Editing, withdrawing or deleting a source episode invalidates dependent impressions. The remaining evidence can be reconsidered during a later chat. Archiving retains the record. Deleting a card leaves the original conversation and historical debug snapshots. Deleting a session removes that conversation and invalidates its derived impressions. This is not a guarantee of erasure from other conversations, exports, backups or provider logs.
 
+### What changed in 0.3.1
+
+- A corrected or withdrawn source can also invalidate a second card that quotes the same passage and assistant views traced to that turn or its context. Recent chat and proactive follow-ups use the same history cutoff. The prototype cannot identify every paraphrase copied into other messages.
+- A small Chinese rule recognizes explicit feedback about listening during a vent. It aligns equivalent keys and can supply a missing candidate. A one-off request or retelling does not count as independent reinforcement. Inspect `habit_report` to see how an item was processed.
+- An impression can carry one coarse situation, such as time pressure, when at least two distinct episodes support it. Raw names in the summary stay out of this cue. Other sources can still supply details. If deleting the first source changes a shared card, the old vector is dropped and the UI indicates when to backfill it.
+
 ## Checks and controlled replay
 
 ~~~powershell
@@ -47,7 +55,10 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 .\.venv\Scripts\python.exe scripts/run_checks.py
 .\.venv\Scripts\python.exe scripts/compare_strategies.py
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --episode-fade binary
+.\.venv\Scripts\python.exe scripts/compare_strategies.py --study mention
 ~~~
+
+Use `--study memory` for the four conditions, `--study lifecycle` to exercise just one strategy, or `--study mention` to hold the original dialogue fixed and vary one instruction about referring to the past. The last mode bypasses retrieval and rewriting. Offline it checks the prompt pair. With `--live` it requests two independent replies per question. Scoring user preferences requires a separate evaluation.
 
 The replay builds one history per synthetic trajectory. Independent probes compare a summary snapshot, flat retrieval, lifecycle retrieval and a plain rendering of the same lifecycle cards. No probe or expected answer is used to construct history. Recent dialogue, proactive messages, daily notes and multi-turn cooldowns are excluded from these probes. The seed fixes presentation order and episode draws for identical records. Live model outputs can vary.
 
@@ -78,6 +89,7 @@ The server binds to loopback and has no multi-user authentication. Do not expose
 | --- | --- |
 | `yuyi/models.py` | Strict Pydantic schemas for candidate memories, consolidations, and API payloads |
 | `yuyi/store.py` | SQLite3 persistence layer separating raw messages, memories, verbatim sources, cooldowns, blocklists, and audit logs |
+| `yuyi/cues.py` | Communication preference alignment and repeated situational cues |
 | `yuyi/memory.py` | Verbatim provenance check, decay/fading math, independent reinforcement, consolidation, hybrid retrieval, cooldown & blocklist gates |
 | `yuyi/timeline.py` | Recent cross-session temporal context (0–24h verbatim) and optional cached daily footprints (1–14d) |
 | `yuyi/proactive.py` | *(Optional extension)* Mind Buffer open-loop tracker and `SPEAK` / `NO_REPLY` restraint gate |

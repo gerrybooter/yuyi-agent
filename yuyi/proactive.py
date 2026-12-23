@@ -64,19 +64,9 @@ class MindBuffer:
             item["window_state"] = "due"
         return item
 
-    def _latest_cutoff(self, workspace_id: str) -> str | None:
-        cutoff = self.store.one(
-            """SELECT created_at FROM memory_changes WHERE workspace_id=? AND
-              (action IN ('retracted','superseded','deleted') OR (action='user_edited' AND
-              (json_extract(after_json,'$.status')='retracted' OR json_type(after_json,'$.content') IS NOT NULL)))
-              ORDER BY rowid DESC LIMIT 1""",
-            (workspace_id,),
-        )
-        return cutoff["created_at"] if cutoff else None
-
     def sync_lifecycle(self, workspace_id: str, cutoff_created_at: str | None = None) -> None:
         at = self.store.now(workspace_id)
-        cutoff = cutoff_created_at if cutoff_created_at is not None else self._latest_cutoff(workspace_id)
+        cutoff = cutoff_created_at if cutoff_created_at is not None else self.store.context_cutoff(workspace_id)
         pending = self.store.rows(
             "SELECT * FROM mind_buffer WHERE workspace_id=? AND status='pending'",
             (workspace_id,),
@@ -356,8 +346,9 @@ class MindBuffer:
             target_sid = latest_sess["id"] if latest_sess else self.store.create_session(workspace_id)["id"]
 
         recent_ws_msgs = list(reversed(self.store.rows(
-            "SELECT role,content,created_at,session_id FROM messages WHERE workspace_id=? ORDER BY rowid DESC LIMIT 6",
-            (workspace_id,),
+            """SELECT role,content,created_at,session_id FROM messages
+               WHERE workspace_id=? AND created_at>? ORDER BY rowid DESC LIMIT 6""",
+            (workspace_id, self.store.context_cutoff(workspace_id) or ""),
         )))
         habits = self.store.rows(
             "SELECT content,scope FROM memories WHERE workspace_id=? AND kind='habit' AND status='active' ORDER BY rowid DESC LIMIT 8",

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.compare_strategies import CappedProvider, blind_text, prepare_conditions, run_trajectory
+from scripts.compare_strategies import CappedProvider, blind_text, mention_trial, prepare_conditions, run_trajectory
 from yuyi.config import Settings
 from yuyi.memory import CONTEXT_BYTES, MemoryEngine
 from yuyi.models import Candidate
@@ -54,10 +54,51 @@ def test_call_limit_precedes_transport(tmp_path):
     assert not (tmp_path / "log").exists()
 
 
+def test_lifecycle_only_replays_preference_and_uses_no_summary(tmp_path, monkeypatch):
+    fixture = Path(__file__).resolve().parents[1] / "experiments" / "companion_trajectories.json"
+    trajectory = json.loads(fixture.read_text(encoding="utf-8"))["trajectories"][1]
+    store = Store(tmp_path / "lifecycle.sqlite3")
+    provider = CappedProvider(Settings(tmp_path), store, tmp_path / "attempts.log", 0)
+    monkeypatch.setattr(provider, "summarize", lambda *args: pytest.fail("unexpected summary"))
+    run = run_trajectory(store, provider, trajectory, {"provider": "demo"}, lifecycle_only=True)
+    assert [len(row["outputs"]) for row in run["probes"]] == [1, 1, 1]
+    assert run["habit_steps"][1]["decisions"][0]["mode"] == "tentative"
+    assert run["habit_steps"][2]["decisions"][0]["mode"] == "confirmed"
+    assert "先被倾听" in run["probes"][0]["outputs"][0]["context"]
+
+
 def test_summary_budget_includes_only_actual_newlines():
     assert fit_text("甲乙", 6) == "甲乙"
     assert fit_text("甲\n乙", 6) == "甲"
     assert fit_text("甲\n乙", 7) == "甲\n乙"
+
+
+def test_only_mention_rule_differs_and_no_answers_enter_other_prompts(tmp_path, monkeypatch):
+    fixture = Path(__file__).resolve().parents[1] / "experiments" / "mention_pairs.json"
+    store = Store(tmp_path / "mention.sqlite3")
+    provider = CappedProvider(Settings(tmp_path), store, tmp_path / "log", 0)
+    calls = []
+
+    def capture(wid, rid, stage, messages, config):
+        assert stage == "reply" and len(messages) == 2
+        assert "private reply" not in str(messages)
+        calls.append(messages)
+        return "private reply"
+
+    monkeypatch.setattr(provider, "complete", capture)
+    for trajectory in json.loads(fixture.read_text(encoding="utf8"))["trajectories"]:
+        result = mention_trial(store, provider, trajectory, {"provider": "api"})
+        for row in result["probes"]:
+            a, b = row["outputs"]
+            assert a["context"] == b["context"] and a["rule"] != b["rule"]
+            assert a["common_prompt"] == b["common_prompt"]
+            assert row["name"] not in a["common_prompt"]
+            assert row["query"] not in a["context"]
+    assert len(calls) == 18
+    for first, second in zip(calls[::2], calls[1::2]):
+        assert first[-1] == second[-1]
+        assert first[0]["content"] != second[0]["content"]
+    assert not store.rows("SELECT * FROM messages")
 
 
 def test_unseen_library_example_uses_same_records_across_both_fade_rules(tmp_path):

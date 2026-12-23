@@ -200,7 +200,7 @@ body:not(.sidebar-open) .sidebar, .sidebar-open #sidebarToggle { display: none; 
 .brand-mark, .avatar {
   width: 40px;
   height: 40px;
-  background: url('/static/yuyi.png') center/contain no-repeat;
+  background: url('/static/yuyi.webp') center/contain no-repeat;
   flex-shrink: 0;
 }
 .brand-text { display: flex; align-items: baseline; gap: 7px; }
@@ -761,7 +761,7 @@ body[data-mode="user"] .main-header { border-bottom-color: transparent; }
 .skin-switch button { width: 50%; padding: 6px 6px 9px; border-radius: 13px; border: 1.5px solid var(--line); font-size: 13px; }
 .skin-switch button[aria-pressed=true] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .skin-sample { height: 57px; border-radius: 9px; position: relative; display: block; background: #f0f3ff; margin-bottom: 7px; }
-.sample-head { position: absolute; left: 11%; top: 12%; width: 32px; height: 32px; background: url('/static/yuyi.png') center/contain no-repeat; }
+.sample-head { position: absolute; left: 11%; top: 12%; width: 32px; height: 32px; background: url('/static/yuyi.webp') center/contain no-repeat; }
 .sample-bubble { position: absolute; width: 48%; height: 15px; background: #405cfa; right: 10%; bottom: 16%; border-radius: 10px 10px 3px 10px; }
 button[data-skin=mono] .skin-sample { background: #f3f3f3; }
 button[data-skin=mono] .sample-head { background: #1e1e1e; mask: url('/static/favicon.svg') center/contain no-repeat; width: 24px; height: 24px; }
@@ -1483,6 +1483,19 @@ input, select, textarea {
   font-variant-numeric: tabular-nums;
 }
 
+.demo-lesson {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px 18px;
+  padding: 16px 19px;
+  margin-bottom: 16px;
+  background: var(--accent-soft);
+  border-radius: 14px;
+}
+.demo-lesson div { flex: 1 1 280px; }
+.demo-lesson strong { font-size: 14px; color: var(--accent); }
+.demo-lesson p { font-size: 13px; line-height: 1.6; color: var(--ink-secondary); margin: 4px 0 0; }
 .research-grid {
   display: grid;
   grid-template-columns: 1.25fr 1fr;

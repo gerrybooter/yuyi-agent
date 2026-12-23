@@ -206,6 +206,16 @@ class Store:
         self.session(workspace_id, session_id)
         return list(reversed(self.rows("SELECT * FROM messages WHERE workspace_id=? AND session_id=? ORDER BY rowid DESC LIMIT ?", (workspace_id,session_id,limit))))
 
+    def context_cutoff(self, workspace_id):
+        """普通聊天、时间轴和主动跟进共用同一条边界。旧库兼容原有的操作日志。"""
+        row = self.one("""
+            SELECT MAX(created_at) AS cutoff FROM memory_changes WHERE workspace_id=? AND
+              (action IN ('context_reset','retracted','superseded','deleted') OR
+               (action='user_edited' AND (json_extract(after_json,'$.status')='retracted'
+                 OR json_type(after_json,'$.content') IS NOT NULL)))
+        """, (workspace_id,))
+        return row["cutoff"]
+
     def recent_cross_session_messages(
         self,
         workspace_id: str,
