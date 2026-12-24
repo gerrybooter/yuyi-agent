@@ -1511,6 +1511,12 @@ input, select, textarea {
 .profile-proof div { flex: 1 1 220px; min-width: 0; }
 .profile-proof p { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .profile-proof small { color: var(--ink-muted); }
+.holistic-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-top: 16px; }
+@media (max-width: 720px) { .holistic-grid { grid-template-columns: 1fr; } }
+.holistic-card-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.holistic-card-head h4 { margin: 0; font-size: 14px; }
+.holistic-card-head small { margin: 0; color: var(--ink-muted); font-size: 11px; }
+.holistic-text { white-space: pre-wrap; }
 .demo-lesson {
   display: flex;
   flex-wrap: wrap;

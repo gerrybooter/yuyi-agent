@@ -208,7 +208,10 @@ function setLang(nextLang, syncUrl = true) {
     renderWorkspace();
     renderSessions();
     renderMemories();
-    if (state.view === 'memories') loadProfile().catch(error => toast(error.message, true));
+    if (state.view === 'memories') {
+      loadProfile().catch(error => toast(error.message, true));
+      loadHolistic().catch(error => toast(error.message, true));
+    }
     renderTurnNote();
     updateHeaderTitle(state.view);
     for (const node of document.querySelectorAll('.message.assistant .message-name')) {
@@ -517,7 +520,7 @@ function setMode(nextMode, syncUrl = true) {
 }
 
 function renderWorkspace() {
-  $('#openProfile').hidden = state.workspace.strategy !== 'lifecycle';
+  $('#openProfile').hidden = !['lifecycle', 'holistic'].includes(state.workspace.strategy);
   const select = $('#workspaceSelect');
   select.replaceChildren();
   const optionsBox = $('#workspaceOptions');
@@ -1069,7 +1072,7 @@ async function loadMemories() {
   }
   $('#memoryCount').textContent = state.memories.filter((item) => item.status === 'active').length;
   renderMemories();
-  if (state.view === 'memories') await loadProfile();
+  if (state.view === 'memories') await Promise.all([loadProfile(), loadHolistic()]);
 }
 
 let profileSeq = 0;
@@ -1135,6 +1138,75 @@ async function loadProfile() {
       try {
         await api(path('/profile/' + source.message_id), { method: 'DELETE' });
         await loadProfile();
+      } catch (error) { toast(error.message, true); }
+    });
+    row.append(info, drop);
+    proof.append(row);
+  }
+}
+
+let holisticSeq = 0;
+async function loadHolistic() {
+  const seq = ++holisticSeq;
+  const wid = state.workspace.id;
+  const panel = $('#holisticPanel');
+  if (!panel) return;
+  panel.hidden = true;
+  if (state.workspace.strategy !== 'holistic') return;
+  const data = await api(path('/holistic'));
+  if (state.workspace?.id !== wid || seq !== holisticSeq) return;
+  panel.hidden = false;
+  $('#holisticMeta').textContent = tr('holistic_meta_fmt', {
+    used: data.budget.blocks_used,
+    total: data.budget.total_limit,
+    ver: data.version,
+    pending: data.pending_messages,
+    dirty: data.dirty ? tr('holistic_dirty_note') : '',
+  });
+  const grid = $('#holisticGrid');
+  grid.replaceChildren();
+  const blocks = [
+    ['user_model', 'holistic_user'],
+    ['relationship_model', 'holistic_rel'],
+    ['self_model', 'holistic_self'],
+    ['recent_digest', 'holistic_recent'],
+  ];
+  for (const [field, titleKey] of blocks) {
+    const card = el('section', '', 'profile-column holistic-card');
+    const head = el('div', '', 'holistic-card-head');
+    head.append(
+      el('h4', tr(titleKey)),
+      el('small', `${data.budget.blocks[field] || 0} / ${data.budget.block_caps[field]}`),
+    );
+    const body = el('p', data[field] || tr('holistic_empty_block'), 'holistic-text');
+    card.append(head, body);
+    grid.append(card);
+  }
+  const proof = $('#holisticEvidence');
+  proof.replaceChildren();
+  const evList = data.evidence || [];
+  $('#holisticDetails').hidden = !evList.length;
+  $('#holisticCount').textContent = tr('holistic_sources', { n: evList.length });
+  for (const ev of evList) {
+    const row = el('div', '', 'profile-proof');
+    const info = el('div');
+    const secLabel = tr(
+      ev.section === 'relationship_model' ? 'holistic_rel'
+        : ev.section === 'self_model' ? 'holistic_self'
+        : ev.section === 'recent_digest' ? 'holistic_recent'
+        : 'holistic_user',
+    );
+    info.append(
+      el('small', `${date(ev.created_at)} · ${secLabel} · ${ev.claim}`),
+      el('p', ev.quote),
+    );
+    const drop = el('button', tr('profile_drop'), 'subtle-button');
+    drop.type = 'button';
+    drop.addEventListener('click', async () => {
+      if (state.workspace?.id !== wid || !confirm(tr('holistic_confirm_drop'))) return;
+      try {
+        await api(path('/holistic/evidence/' + ev.message_id), { method: 'DELETE' });
+        await loadHolistic();
       } catch (error) { toast(error.message, true); }
     });
     row.append(info, drop);
@@ -1393,6 +1465,7 @@ function renderLesson(debug, days) {
   if (lesson.hidden) return;
   const recalled = debug?.selected_memories?.some(m => m.recalled_from_archive && m.source_quote);
   const step = state.workspace.name === '体验示例 · 跨话题理解' ? 'profile' :
+    state.workspace.name === '体验示例 · 整体认识协同' ? 'holistic' :
     recalled ? 'proof' : days >= 90 ? 'ask' : 'clock';
   $('#lessonTitle').textContent = tr('lesson_' + step);
   $('#lessonBody').textContent = tr('lesson_' + step + '_body');
@@ -1416,8 +1489,25 @@ async function loadResearch() {
   ]);
   if (wid !== state.workspace?.id || sid !== state.session?.id || inspected !== state.inspectedTurnId) return;
   renderLesson(debug, stats.clock_days);
-  $('#profileReason').hidden = !debug?.profile;
-  $('#profileReason').textContent = debug?.profile ? tr('profile_reason_' + debug.profile.reason) : '';
+  if (debug?.holistic) {
+    const h = debug.holistic;
+    const lk = h.lookup || {};
+    $('#profileReason').hidden = false;
+    $('#profileReason').textContent = lk.need_lookup
+      ? tr('holistic_reason_lookup', {
+          hits: (lk.hits || []).length,
+          queries: (lk.queries || []).join(' / ') || '-',
+          used: h.total_chars,
+          total: h.budget_limit,
+        })
+      : tr(h.temp_override ? 'holistic_reason_override' : 'holistic_reason_direct', {
+          used: h.total_chars,
+          total: h.budget_limit,
+        });
+  } else {
+    $('#profileReason').hidden = !debug?.profile;
+    $('#profileReason').textContent = debug?.profile ? tr('profile_reason_' + debug.profile.reason) : '';
+  }
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
   const values = [
     [tr('stat_active'), counts.active || 0],
@@ -1455,11 +1545,17 @@ async function loadResearch() {
   if (debug?.digital_life_context) ctxSections.push(`${tr('ctx_block_dlife')}\n${debug.digital_life_context}`);
   $('#contextText').textContent = ctxSections.length ? ctxSections.join('\n\n') : tr('ctx_none');
   $('#contextMeta').textContent = debug
-    ? tr('ctx_meta_fmt', {
-        strategy: trMap('strategy', debug.strategy, debug.strategy),
-        used: debug.memory_bytes,
-        budget: debug.budget_bytes,
-      })
+    ? (debug.strategy === 'holistic' && debug.holistic
+        ? tr('holistic_ctx_meta_fmt', {
+            strategy: trMap('strategy', debug.strategy, debug.strategy),
+            used: debug.holistic.total_chars,
+            budget: debug.holistic.budget_limit,
+          })
+        : tr('ctx_meta_fmt', {
+            strategy: trMap('strategy', debug.strategy, debug.strategy),
+            used: debug.memory_bytes,
+            budget: debug.budget_bytes,
+          }))
     : tr('ctx_no_turn');
   const suppressionEl = $('#contextSuppressionSummary');
   if (suppressionEl) {
@@ -1875,7 +1971,7 @@ handle('#maintenanceButton', 'click', () => advanceClock(Number($('#advanceDays'
 handle('#lessonAction', 'click', async () => {
   if (!state.workspace?.demo_only || state.busy) return;
   const step = $('#lessonAction').dataset.step;
-  if (step === 'profile') return showView('memories');
+  if (step === 'profile' || step === 'holistic') return showView('memories');
   if (step === 'clock' && state.workspace.clock_days === 0) return advanceClock(90);
   if (step === 'proof') {
     $('#memoryFilter').value = 'archived';
@@ -1942,6 +2038,20 @@ async function startDemo(endpoint) {
 }
 handle('#demoButton', 'click', () => startDemo('/api/demo'));
 handle('#profileDemo', 'click', () => startDemo('/api/demo/profile'));
+handle('#holisticDemo', 'click', () => startDemo('/api/demo/holistic'));
+handle('#holisticDemoAlt', 'click', () => startDemo('/api/demo/holistic'));
+handle('#holisticReviewBtn', 'click', async () => {
+  const btn = $('#holisticReviewBtn');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  try {
+    const res = await api(path('/holistic/review'), { method: 'POST', body: JSON.stringify({ force: true }) });
+    toast(tr('holistic_review_done', { ver: res.version }));
+    await loadHolistic();
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 (async function init() {
   try {

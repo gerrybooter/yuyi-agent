@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from .config import Settings
 from .models import (
     WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput,
-    ProactiveCheckInput, ReindexEmbeddingsInput, DigitalLifeRefreshInput, ProfileSetting,
+    ProactiveCheckInput, ReindexEmbeddingsInput, DigitalLifeRefreshInput, ProfileSetting, HolisticReviewInput,
 )
 from .store import Store, uid
 from .provider import Provider, ProviderError
@@ -141,6 +141,19 @@ def create_app(data_dir=None, transport=None):
             count = profile.import_legacy(store, wid)
         return {**read_profile(wid), "added": count}
 
+    @app.get("/api/workspaces/{wid}/holistic")
+    def read_holistic(wid: str):
+        with service.locks[wid]:
+            return service.holistic.get_state(wid)
+
+    @app.post("/api/workspaces/{wid}/holistic/review")
+    def run_holistic_review(wid: str, payload: HolisticReviewInput = HolisticReviewInput()):
+        return service.review_holistic(wid, force=payload.force)
+
+    @app.delete("/api/workspaces/{wid}/holistic/evidence/{message_id}")
+    def exclude_holistic_source(wid: str, message_id: str):
+        return service.exclude_holistic_evidence(wid, message_id)
+
     @app.delete("/api/workspaces/{wid}")
     def delete_workspace(wid: str):
         with service.locks[wid]:
@@ -150,6 +163,7 @@ def create_app(data_dir=None, transport=None):
                 raise ValueError("至少需要保留一个记忆空间。")
             with store.connect() as db:
                 db.execute("DELETE FROM digital_life_notes WHERE workspace_id=?", (wid,))
+                db.execute("DELETE FROM holistic_state WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM recall_ledger WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM memory_rejections WHERE workspace_id=?", (wid,))
@@ -354,6 +368,30 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/export")
     def export(wid: str):
         return Response(service.export(wid), media_type="text/markdown", headers={"Content-Disposition": "attachment; filename=yuyi-memory.md"})
+
+    @app.post("/api/demo/holistic", status_code=201)
+    def holistic_demo():
+        ws = store.create_workspace("体验示例 · 整体认识协同", "holistic", demo_only=True)
+        wid = ws["id"]
+        script = (
+            (0, "第 0 天 · 放弃老方案", "我决定放弃原来那个纯全文总结方案，因为改写几轮后老把细节搞偏，还找不到原话出处。"),
+            (2, "第 2 天 · 吐槽加班", "最近实习改需求好烦，每天加班到挺晚，真想放假。"),
+            (2, "第 4 天 · 主动钻研", "昨晚自己又熬夜把项目的数据库索引排查了一遍，顺手把推导逻辑补齐了，搞清楚原理还挺有成就感的。"),
+            (2, "第 6 天 · 追问依据", "这个结论有什么证据支持？我想核对一下因果逻辑。"),
+        )
+        for advance_days, title, line in script:
+            if advance_days:
+                service.memory.maintain(wid, advance_days)
+            session = store.create_session(wid, title)
+            service.chat(wid, session["id"], ChatInput(content=line, request_id=uid()))
+        service.review_holistic(wid, force=True)
+        service.memory.maintain(wid, 18)
+        new = store.create_session(wid, "翻库回忆与跨话题推荐")
+        return {
+            "workspace": store.workspace(wid),
+            "session": new,
+            "suggested_message": "你还记得我当初为什么放弃那个老方案吗？",
+        }
 
     @app.post("/api/demo/profile", status_code=201)
     def profile_demo():

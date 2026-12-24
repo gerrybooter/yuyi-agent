@@ -259,6 +259,29 @@
             <div class="profile-actions">
               <button type="button" class="subtle-button" id="profileImport" data-i18n="profile_import">从旧对话补充</button>
               <button type="button" class="subtle-button" id="profileDemo" data-i18n="profile_demo">体验跨话题示例</button>
+              <button type="button" class="subtle-button" id="holisticDemo" data-i18n="holistic_demo">体验整体认识示例</button>
+            </div>
+          </div>
+        </article>
+
+        <article class="panel portrait holistic-panel" id="holisticPanel" hidden>
+          <div class="portrait-header">
+            <div>
+              <h3 data-i18n="holistic_title">四块整体认识（v0.5.0 试验）</h3>
+              <p id="holisticMeta"></p>
+            </div>
+            <div class="profile-actions">
+              <button type="button" class="subtle-button" id="holisticReviewBtn" data-i18n="holistic_review_btn">立即复盘整理</button>
+            </div>
+          </div>
+          <div id="holisticGrid" class="holistic-grid" aria-live="polite"></div>
+          <div class="profile-controls">
+            <details id="holisticDetails">
+              <summary id="holisticCount"></summary>
+              <div id="holisticEvidence"></div>
+            </details>
+            <div class="profile-actions">
+              <button type="button" class="subtle-button" id="holisticDemoAlt" data-i18n="holistic_demo">体验整体认识示例</button>
             </div>
           </div>
         </article>
@@ -487,6 +510,7 @@
       <label><span data-i18n="lbl_ws_strategy">跨会话记忆策略</span>
         <select id="strategyInput">
           <option value="lifecycle" data-i18n="opt_strat_lifecycle">情景与生命周期 · 差异化淡化、试探习惯与累积印象</option>
+          <option value="holistic" data-i18n="opt_strat_holistic">整体认识协同（v0.5 试验）· 四块复盘、自主翻库与 1 万字预算</option>
           <option value="summary" data-i18n="opt_strat_summary">整理摘要 · 维护滚动摘要快照，不按时间归档</option>
           <option value="none" data-i18n="opt_strat_none">关闭跨会话记忆 · 仅使用当前会话近期窗口</option>
         </select>

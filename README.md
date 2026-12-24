@@ -4,7 +4,7 @@
 
 **When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.4.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
 
 ![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
@@ -28,6 +28,8 @@ Follow the three steps at the top of the demo workbench. The first button advanc
 
 To try the v0.4.0 cross-topic demo offline, open the top-right sliders → **Shared history · Developer view** → **Try cross-topic demo**. Send the pre-filled movie question (after three prior reasoning chats, with zero film cards), inspect the context, then turn off **Use across topics** to compare with card-only mode in a new chat.
 
+To try the v0.5.0 holistic synergy demo offline, open **Saved Memories** in developer mode and choose **Try holistic demo**. This creates an isolated `holistic` workspace containing 4 evolving understanding blocks (preserving both counter-evidence and situational boundaries) plus archived history; send the pre-filled recall query to observe controlled Agentic DB Lookup and inspect every verified source quote.
+
 Offline replies use fixed rules. For live chat, leave the sample workspace and configure an OpenAI-compatible chat endpoint in **Model settings**. An optional embedding endpoint supports semantic retrieval. Without embeddings, retrieval uses local lexical and topic matching.
 
 ## How memory works
@@ -35,6 +37,7 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 | Workspace | Cross-session behavior |
 | --- | --- |
 | `lifecycle` | Extract source-linked items, decay strength, consolidate related episodes and select context for each turn. |
+| `holistic` | *(v0.5.0 experimental)* Maintain 4 periodic evolving understanding blocks (user, relationship, self, recent digest) alongside decaying cards and controlled on-demand database lookup within a unified 10,000-character budget. |
 | `summary` | Rebuild a bounded summary from current candidates when they change. No time-based archiving. |
 | `none` | Keep the recent window of this conversation only. |
 
@@ -43,6 +46,13 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 - Repeated retrieval never strengthens an item. Automatic reinforcement requires a new source at least 12 hours after the previous independent one. Three distinct episodes on a topic, spaced at least 12 hours apart, may form an impression. These are engineering heuristics.
 - The long-term block is capped at 6,000 UTF-8 bytes. It can include implicit communication preferences, broad familiar topics, specific events and prior assistant views. A non-habit card normally cools down for up to three turns within two hours in the same conversation. Selection does not prove that the model mentioned a memory. Recent messages and optional timeline summaries have separate limits.
 - Editing, withdrawing or deleting a source episode invalidates dependent impressions. The remaining evidence can be reconsidered during a later chat. Archiving retains the record. Deleting a card leaves the original conversation and historical debug snapshots. Deleting a session removes that conversation and invalidates its derived impressions. This is not a guarantee of erasure from other conversations, exports, backups or provider logs.
+
+### What changed in 0.5.0
+
+- **Switchable holistic synergy strategy (`holistic`, `yuyi/holistic.py`)**: Adds an isolated fourth workspace strategy that combines four periodically reviewed free-form blocks (*User model with situational scope & counter-evidence*, *Relationship model*, *Self model*, and *Recent digest*) with the existing decaying/archiving card store. Existing `lifecycle` (v0.4.0 / v0.3.1), `summary`, and `none` workspaces remain unchanged and switchable.
+- **Unified 10,000-character budget & verbatim quote verification**: Every 5 turns (or on demand), a structured review updates the four blocks (`1,500 + 1,000 + 1,000 + 1,000` char caps) and attaches verbatim quotes verified against `messages`; unverified quotes are dropped with warnings. Already-reviewed history stays compressed in Block ④ while unreviewed cross-session turns dynamically share remaining space up to 10,000 characters.
+- **Controlled Agentic DB Lookup**: When compressed or archived history exists outside the active verbatim window, a bounded decision step can issue at most 2 queries (up to 1,500 chars returned) over active/archived cards and valid raw messages. Excluding an evidence quote, editing/retracting/deleting a source card, or deleting a session immediately clears stale holistic text and blocks leaked backflow across both blocks and lookup.
+- **Demo, tests & head-to-head replay**: Added `POST /api/demo/holistic`, `GET/POST /api/workspaces/{id}/holistic*`, `tests/test_holistic.py`, and `scripts/compare_holistic.py` with `experiments/holistic_eval.json` to compare `lifecycle` (v0.4.0) against `holistic` (v0.5.0) on identical synthetic histories—tracking both synthesis quality and the larger per-turn context/call trade-off.
 
 ### What changed in 0.4.0
 
@@ -66,6 +76,7 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --episode-fade binary
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --study mention
 .\.venv\Scripts\python.exe scripts/compare_profiles.py --seed 42
+.\.venv\Scripts\python.exe scripts/compare_holistic.py --seed 42
 ~~~
 
 Use `--study memory` for the four conditions, `--study lifecycle` to exercise just one strategy, or `--study mention` to hold the original dialogue fixed and vary one instruction about referring to the past. The last mode bypasses retrieval and rewriting. Offline it checks the prompt pair. With `--live` it requests two independent replies per question. Scoring user preferences requires a separate evaluation.
@@ -86,6 +97,7 @@ Optional live replay uses saved model credentials, sends synthetic data to confi
 ~~~powershell
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --live --max-calls 60 --seed 42
 .\.venv\Scripts\python.exe scripts/compare_profiles.py --live --max-calls 32 --seed 42
+.\.venv\Scripts\python.exe scripts/compare_holistic.py --live --max-calls 44 --seed 42
 ~~~
 
 Synthetic checks establish how the implementation behaves. They do not establish a human preference or an improvement in long-term interaction.
@@ -102,6 +114,7 @@ The server binds to loopback and has no multi-user authentication. Do not expose
 | `yuyi/store.py` | SQLite3 persistence layer separating raw messages, memories, verbatim sources, cooldowns, blocklists, and audit logs |
 | `yuyi/cues.py` | Communication preference alignment and repeated situational cues |
 | `yuyi/profile.py` | Source-backed cross-topic interaction profile, precedence rules, and legacy local import |
+| `yuyi/holistic.py` | *(v0.5.0 experimental)* Four-block holistic understanding review, unified 10k-char dynamic budget, and controlled Agentic DB Lookup |
 | `yuyi/memory.py` | Verbatim provenance check, decay/fading math, independent reinforcement, consolidation, hybrid retrieval, cooldown & blocklist gates |
 | `yuyi/timeline.py` | Recent cross-session temporal context (0–24h verbatim) and optional cached daily footprints (1–14d) |
 | `yuyi/proactive.py` | *(Optional extension)* Mind Buffer open-loop tracker and `SPEAK` / `NO_REPLY` restraint gate |

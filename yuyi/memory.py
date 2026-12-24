@@ -421,6 +421,21 @@ class MemoryEngine:
         self.invalidate_impressions(db, workspace_id, ids, at)
         db.execute("DELETE FROM profile_signals WHERE message_id IN (SELECT value FROM json_each(?))",
                    (dumps(list(ids)),))
+        # 若空间使用整体认识协同策略，来源变更后必须立即清空旧摘要并标脏等待安全重算。
+        hrow = db.execute("SELECT evidence_json FROM holistic_state WHERE workspace_id=?", (workspace_id,)).fetchone()
+        if hrow:
+            try:
+                old_ev = json.loads(hrow["evidence_json"] or "[]")
+            except ValueError:
+                old_ev = []
+            kept_ev = [ev for ev in old_ev if ev.get("message_id") not in ids]
+            db.execute(
+                """UPDATE holistic_state
+                   SET user_model='', relationship_model='', self_model='', recent_digest='',
+                       evidence_json=?, last_reviewed_msg_rowid=0, dirty=1, updated_at=?
+                   WHERE workspace_id=?""",
+                (dumps(kept_ev), at, workspace_id),
+            )
         # 独立于卡片的边界。以后删除旧卡不能令更早的聊天重新进入上下文。
         self.store.log(db, workspace_id, None, "context_reset", "来源变更，重新开始近期上下文", at=at)
         db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
@@ -691,7 +706,7 @@ class MemoryEngine:
             with self.store.connect() as db:
                 db.execute("UPDATE workspaces SET clock_days=clock_days+? WHERE id=?", (advance_days, workspace_id))
                 self.store.log(db, workspace_id, None, "clock_advanced", "研究者显式推进模拟时间", None, {"days": advance_days})
-        if workspace["strategy"] != "lifecycle":
+        if workspace["strategy"] not in {"lifecycle", "holistic"}:
             return []
         at = self.store.now(workspace_id)
         archived = []

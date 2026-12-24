@@ -6,6 +6,7 @@ from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags
 from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .profile import SELF_VOICE, compose, observe, overview, save_signals
+from .holistic import HolisticEngine, HOLISTIC_TOTAL_CHARS
 from .proactive import MindBuffer
 from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
 from .digital_life import DigitalLifeEngine, format_digital_life_context
@@ -49,6 +50,7 @@ class ChatService:
     def __init__(self, store, provider, settings):
         self.store, self.provider, self.settings = store, provider, settings
         self.memory = MemoryEngine(store)
+        self.holistic = HolisticEngine(store)
         self.proactive = MindBuffer(store)
         self.timeline = TimelineEngine(store)
         self.digital_life = DigitalLifeEngine(store)
@@ -155,6 +157,7 @@ class ChatService:
 
                 context, selected, retrieval_report = "", [], None
                 profile = None
+                holistic_debug = None
                 if workspace["strategy"] == "lifecycle":
                     card_budget = CONTEXT_BYTES
                     if use_profile:
@@ -228,10 +231,66 @@ class ChatService:
                     else:
                         context = workspace["summary"]
                     selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
+                elif workspace["strategy"] == "holistic":
+                    self.memory.maintain(workspace_id)
+                    corrected_this_turn = bool(
+                        workspace["strategy"] != "none" and not skip_extract
+                        and any(c for c in changed)
+                        and self.store.one(
+                            "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
+                            (workspace_id, at),
+                        )
+                    )
+                    need_rev, rev_reason = self.holistic.should_review(
+                        workspace_id,
+                        payload.content,
+                        exclude_message_id=message_id,
+                        corrected=corrected_this_turn,
+                    )
+                    reviewed_this_turn = False
+                    if need_rev:
+                        try:
+                            h_state, rev_warnings = self.holistic.review(
+                                workspace_id, payload.request_id, self.provider, self.memory, config,
+                                exclude_message_id=message_id, reason=rev_reason,
+                            )
+                            warnings += rev_warnings
+                            reviewed_this_turn = True
+                        except ProviderError as exc:
+                            warnings.append("整体复盘未更新：" + str(exc))
+                            h_state = self.holistic.get_state(workspace_id)
+                    else:
+                        h_state = self.holistic.get_state(workspace_id)
+
+                    lookup_info = self.holistic.decide_and_lookup(
+                        workspace_id, payload.request_id, payload.content, h_state, recent,
+                        self.provider, self.memory, config, exclude_message_id=message_id,
+                    )
+                    active_cards = [m for m in self.memory.list(workspace_id) if m["status"] == "active"]
+                    assembled = self.holistic.assemble_context(
+                        workspace_id, payload.content, h_state, recent, lookup_info,
+                        active_cards=active_cards, exclude_message_id=message_id,
+                    )
+                    context = assembled["context"]
+                    holistic_debug = {
+                        "version": assembled["version"],
+                        "reviewed_this_turn": reviewed_this_turn,
+                        "review_reason": rev_reason,
+                        "total_chars": assembled["total_chars"],
+                        "budget_limit": assembled["budget_limit"],
+                        "budget_used": assembled["budget_used"],
+                        "temp_override": assembled["temp_override"],
+                        "lookup": assembled["lookup"],
+                    }
+                    if workspace["demo_only"] and workspace["name"] == "体验示例 · 整体认识协同":
+                        config["demo_holistic_info"] = {
+                            "hits": lookup_info.get("hits") or [],
+                            "temp_override": assembled["temp_override"],
+                        }
                 cross_session_tail = []
                 timeline_footprints = []
                 question_key = companion_question_key(payload.content) if persona_mode != "v1_calm" else ""
-                if workspace["strategy"] != "none":
+                if workspace["strategy"] not in {"none", "holistic"}:
                     if persona_mode == "v1_calm":
                         if len(recent) < 6:
                             cross_session_tail = self.store.recent_cross_session_messages(
@@ -285,7 +344,7 @@ class ChatService:
                     )
                 stance_ids: list[str] = []
                 if (
-                    workspace["strategy"] == "lifecycle"
+                    workspace["strategy"] in {"lifecycle", "holistic"}
                     and reply_meta.get("scene") != "identity"
                     and should_extract_stance(text)
                 ):
@@ -320,7 +379,7 @@ class ChatService:
                     "temperature": reply_meta.get("temperature"),
                     "memory_context": context,
                     "memory_bytes": len(context.encode("utf-8")),
-                    "budget_bytes": CONTEXT_BYTES,
+                    "budget_bytes": HOLISTIC_TOTAL_CHARS if workspace["strategy"] == "holistic" else CONTEXT_BYTES,
                     "selected_memories": [
                         {k: m.get(k) for k in ["id", "kind", "content", "scope", "habit_mode", "relevance",
                                               "score", "strength", "recalled_from_archive", "admission_probability",
@@ -330,6 +389,7 @@ class ChatService:
                     "written_memory_ids": changed,
                     "habit_report": habit_report,
                     "profile": profile,
+                    "holistic": holistic_debug,
                     "consolidated_memory_ids": consolidated_ids,
                     "agent_stance_ids": stance_ids,
                     "buffered_open_loop_ids": opened_loops,
@@ -370,6 +430,8 @@ class ChatService:
                     if use_profile:
                         save_signals(db, message_id, observations)
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
+                if workspace["strategy"] == "holistic":
+                    self.holistic.bump_turn(workspace_id)
                 message = self.store.one("SELECT * FROM messages WHERE id=?", (response_id,))
                 return {"message": message, "debug": debug, "turn_id": turn_id, "cached": False}
             except ProviderError:
@@ -552,6 +614,7 @@ class ChatService:
                         (workspace_id, day_key),
                     )
                 db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
+                self.holistic.mark_dirty(db, workspace_id, msg_ids, clear_stale=True, at=at)
                 self.store.log(
                     db,
                     workspace_id,
@@ -622,6 +685,26 @@ class ChatService:
                 "model": emb_model,
             }
 
+    def review_holistic(self, workspace_id: str, *, force: bool = True, config_override=None) -> dict:
+        """手动或定时触发一次整体认识复盘整理。"""
+        with self.locks[workspace_id]:
+            workspace = self.store.workspace(workspace_id)
+            if workspace["strategy"] != "holistic":
+                raise ValueError("仅整体认识协同空间（holistic）支持四块复盘整理。")
+            config = self.workspace_config(workspace, config_override)
+            state, warnings = self.holistic.review(
+                workspace_id, f"review:{uid()}", self.provider, self.memory, config,
+                reason="manual" if force else "auto",
+            )
+            return {**state, "warnings": warnings}
+
+    def exclude_holistic_evidence(self, workspace_id: str, message_id: str) -> dict:
+        with self.locks[workspace_id]:
+            workspace = self.store.workspace(workspace_id)
+            if workspace["strategy"] != "holistic":
+                raise ValueError("仅整体认识协同空间（holistic）支持移除整体认识依据。")
+            return self.holistic.exclude_evidence(workspace_id, message_id)
+
     def detail(self, workspace_id, memory_id):
         memory = self.memory.get(workspace_id, memory_id)
         sources = self.store.rows("SELECT s.*,m.role AS source_role,m.content AS original_content,m.session_id,m.created_at FROM memory_sources s JOIN messages m ON m.id=s.message_id WHERE s.memory_id=? AND m.workspace_id=? ORDER BY m.rowid", (memory_id, workspace_id))
@@ -630,7 +713,17 @@ class ChatService:
 
     def export(self, workspace_id):
         workspace = self.store.workspace(workspace_id)
-        parts = ["# " + workspace["name"], "", "此文件是数据库的只读导出；修改文件不会写回应用。", "", "## 当前可用记忆", ""]
+        parts = ["# " + workspace["name"], "", "此文件是数据库的只读导出；修改文件不会写回应用。", ""]
+        if workspace["strategy"] == "holistic":
+            h = self.holistic.get_state(workspace_id)
+            parts += [
+                "## 四块整体认识（v0.5.0）", "",
+                "### ① 我眼中的你", h["user_model"] or "（尚未复盘）", "",
+                "### ② 我们之间的关系", h["relationship_model"] or "（尚未复盘）", "",
+                "### ③ 我对自己的认识", h["self_model"] or "（尚未复盘）", "",
+                "### ④ 近期发生了什么", h["recent_digest"] or "（尚未复盘）", "",
+            ]
+        parts += ["## 当前可用记忆", ""]
         for memory in self.memory.list(workspace_id):
             if memory["status"] == "active":
                 extra = f"（适用：{memory['scope']}）" if memory.get("scope") else ""

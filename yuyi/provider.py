@@ -7,6 +7,7 @@ import httpx
 from .models import (
     Extraction, Candidate, ConsolidationItem, DayFootprint, MemorySelection,
     DigitalLifeReflection, OpenLoopCandidate, ProactiveDecision, AgentStanceCandidate, AgentStanceExtraction,
+    HolisticEvidenceItem, HolisticLookupPlan, HolisticReviewOutput,
 )
 from .memory import topic_tags, normalized, is_temporary_habit_request, _bigram_overlap, EXPLICIT_HABIT_CUES, RETELLING_CUES, RECENT_DIALOGUE_RECALL_CUES
 from .proactive import CLOSURE_CUES, _shares_specific_topic, _text_overlap
@@ -23,6 +24,12 @@ from .persona import (
 from .store import uid, utcnow
 from .profile import OBSERVATION_PROMPT
 from .cues import listening_feedback
+from .holistic import (
+    HOLISTIC_LOOKUP_PROMPT,
+    HOLISTIC_REVIEW_PROMPT,
+    demo_decide_lookup,
+    demo_review_holistic,
+)
 
 DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_rewrite", "proactive_rewrite"}
 STANCE_TRIGGER_CUES = (
@@ -538,6 +545,14 @@ class Provider:
                 if config["demo_profile_used"]:
                     return "离线演示：这次有可参考的相处线索。点下方查看本轮依据。"
                 return "离线演示：这次没有使用整体印象。点下方查看本轮依据。"
+            if "demo_holistic_info" in config:
+                info = config["demo_holistic_info"]
+                hits = info.get("hits") or []
+                if hits:
+                    return f"离线演示（自主翻库命中 {len(hits)} 条）：查到原话「{hits[0]['content'][:90]}」。点下方查看本轮依据。"
+                if info.get("temp_override"):
+                    return "离线演示：检测到你当下想换轻松口味，已优先听从眼前要求。点下方查看本轮依据。"
+                return "离线演示：本轮直接凭四块整体认识回应，无需翻库。点下方查看本轮依据。"
             return demo_reply(text, selected, cross_session_tail=cross_session_tail)
 
         applied_temp = config.get("temperature")
@@ -597,6 +612,116 @@ class Provider:
             "temperature": applied_temp,
         }
         return reply_text
+
+    def review_holistic(
+        self,
+        workspace_id: str,
+        request_id: str,
+        prior_state: dict,
+        messages: list[dict],
+        cards: list[dict],
+        config: dict,
+    ) -> HolisticReviewOutput:
+        if config["provider"] == "demo":
+            return demo_review_holistic(prior_state, messages, cards)
+        payload = {
+            "existing_holistic_understanding": {
+                k: prior_state.get(k, "")
+                for k in ("user_model", "relationship_model", "self_model", "recent_digest")
+            },
+            "recent_dialogue_messages": [
+                {
+                    "id": m["id"],
+                    "role": m["role"],
+                    "date": m["created_at"][:10],
+                    "content": m["content"][:400],
+                }
+                for m in messages[-40:]
+            ],
+            "card_lifecycle_snapshot": [
+                {
+                    "kind": c["kind"],
+                    "status": c["status"],
+                    "date": c["created_at"][:10],
+                    "importance": c["importance"],
+                    "content": c["content"][:220],
+                }
+                for c in cards[:24]
+            ],
+        }
+        raw = self.complete(
+            workspace_id,
+            request_id,
+            "holistic_review",
+            [
+                {"role": "system", "content": HOLISTIC_REVIEW_PROMPT},
+                {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+            ],
+            config,
+            json_output=True,
+        )
+        raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+        try:
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("evidence"), list):
+                cleaned_ev = []
+                for item in data["evidence"][:12]:
+                    if isinstance(item, dict) and item.get("message_id") and item.get("quote") and item.get("claim"):
+                        sec = item.get("section", "user_model")
+                        if sec not in {"user_model", "relationship_model", "self_model", "recent_digest"}:
+                            sec = "user_model"
+                        cleaned_ev.append({
+                            "section": sec,
+                            "claim": str(item["claim"])[:200],
+                            "message_id": str(item["message_id"])[:100],
+                            "quote": str(item["quote"])[:500],
+                        })
+                data["evidence"] = cleaned_ev
+            return HolisticReviewOutput.model_validate(data)
+        except ValueError as exc:
+            raise ProviderError("整体复盘结果不符合 JSON 格式，已保留上一版整体认识。") from exc
+
+    def decide_holistic_lookup(
+        self,
+        workspace_id: str,
+        request_id: str,
+        query: str,
+        state: dict,
+        recent_messages: list[dict],
+        config: dict,
+        *,
+        has_older_history: bool = True,
+    ) -> HolisticLookupPlan:
+        if config["provider"] == "demo":
+            return demo_decide_lookup(query, has_older_history)
+        payload = {
+            "current_query": query,
+            "user_model_summary": (state.get("user_model") or "")[:600],
+            "recent_digest": (state.get("recent_digest") or "")[:600],
+            "recent_dialogue": [
+                {"role": m["role"], "content": m["content"][:220]}
+                for m in recent_messages[-6:]
+            ],
+        }
+        try:
+            raw = self.complete(
+                workspace_id,
+                request_id,
+                "holistic_lookup",
+                [
+                    {"role": "system", "content": HOLISTIC_LOOKUP_PROMPT},
+                    {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
+                ],
+                config,
+                json_output=True,
+            )
+            raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
+            data = json.loads(raw)
+            if isinstance(data, dict) and isinstance(data.get("queries"), list):
+                data["queries"] = [str(q).strip()[:80] for q in data["queries"] if str(q).strip()][:2]
+            return HolisticLookupPlan.model_validate(data)
+        except (ValueError, ProviderError):
+            return HolisticLookupPlan(need_lookup=False, queries=[], reason="查库门控解析跳过，直接凭整体认识回应。")
 
     def decide_proactive(
         self,

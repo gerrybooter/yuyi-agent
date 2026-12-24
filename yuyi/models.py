@@ -66,6 +66,36 @@ class ProfileSetting(BaseModel):
     enabled: bool
 
 
+class HolisticEvidenceItem(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    section: Literal["user_model", "relationship_model", "self_model", "recent_digest"] = "user_model"
+    claim: str = Field(min_length=1, max_length=200)
+    message_id: str = Field(min_length=1, max_length=100)
+    quote: str = Field(min_length=1, max_length=500)
+
+
+class HolisticReviewOutput(BaseModel):
+    """v0.5.0 整体认识定期复盘输出：四块可持续演化理解 + 原话证据。"""
+    model_config = ConfigDict(extra="ignore")
+    user_model: str = Field(default="", max_length=2000)
+    relationship_model: str = Field(default="", max_length=1400)
+    self_model: str = Field(default="", max_length=1400)
+    recent_digest: str = Field(default="", max_length=1400)
+    evidence: list[HolisticEvidenceItem] = Field(default_factory=list, max_length=12)
+
+
+class HolisticLookupPlan(BaseModel):
+    """v0.5.0 回答前自主翻库门控输出：限制最多 2 个查询词，防过度调用。"""
+    model_config = ConfigDict(extra="ignore")
+    need_lookup: bool = False
+    queries: list[str] = Field(default_factory=list, max_length=2)
+    reason: str = Field(default="", max_length=240)
+
+
+class HolisticReviewInput(BaseModel):
+    force: bool = True
+
+
 class ProactiveDecision(BaseModel):
     """Mind Buffer 主动发言门控输出：SPEAK 或显式 NO_REPLY 沉默。"""
     model_config = ConfigDict(extra="forbid")
@@ -121,7 +151,7 @@ class DigitalLifeRefreshInput(BaseModel):
 
 class WorkspaceCreate(BaseModel):
     name: str = Field(default="我的余忆", min_length=1, max_length=60)
-    strategy: Literal["lifecycle", "summary", "none"] = "lifecycle"
+    strategy: Literal["lifecycle", "summary", "none", "holistic"] = "lifecycle"
 
 
 class SessionCreate(BaseModel):

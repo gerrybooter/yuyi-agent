@@ -147,6 +147,18 @@ class Store:
               signal TEXT NOT NULL, scope TEXT NOT NULL, explicit INTEGER NOT NULL,
               quote TEXT NOT NULL, origin TEXT NOT NULL,
               PRIMARY KEY(message_id, signal, scope));
+            CREATE TABLE IF NOT EXISTS holistic_state (
+              workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id) ON DELETE CASCADE,
+              user_model TEXT NOT NULL DEFAULT '',
+              relationship_model TEXT NOT NULL DEFAULT '',
+              self_model TEXT NOT NULL DEFAULT '',
+              recent_digest TEXT NOT NULL DEFAULT '',
+              evidence_json TEXT NOT NULL DEFAULT '[]',
+              last_reviewed_msg_rowid INTEGER NOT NULL DEFAULT 0,
+              turns_since_review INTEGER NOT NULL DEFAULT 0,
+              dirty INTEGER NOT NULL DEFAULT 0,
+              version INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL);
             """)
             if "profile_enabled" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
                 db.execute("ALTER TABLE workspaces ADD COLUMN profile_enabled INTEGER NOT NULL DEFAULT 1")
