@@ -144,7 +144,12 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/holistic")
     def read_holistic(wid: str):
         with service.locks[wid]:
-            return {**service.holistic.get_state(wid), "reviewing": service.is_holistic_reviewing(wid)}
+            status = service.holistic_review_status(wid)
+            return {
+                **service.holistic.get_state(wid),
+                "reviewing": status["reviewing"],
+                "review_status": status,
+            }
 
     @app.post("/api/workspaces/{wid}/holistic/review")
     def run_holistic_review(wid: str, payload: HolisticReviewInput = HolisticReviewInput()):

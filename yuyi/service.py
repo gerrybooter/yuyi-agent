@@ -58,16 +58,39 @@ class ChatService:
         self._holistic_meta_lock = threading.Lock()
         self._holistic_threads: dict[str, threading.Thread] = {}
         self._holistic_reviewing: set[str] = set()
+        self._holistic_status: dict[str, dict] = {}
 
     def is_holistic_reviewing(self, workspace_id: str) -> bool:
         with self._holistic_meta_lock:
             return workspace_id in self._holistic_reviewing
 
-    def wait_holistic_review(self, workspace_id: str, timeout: float = 60.0) -> None:
+    def holistic_review_status(self, workspace_id: str) -> dict:
         with self._holistic_meta_lock:
-            thread = self._holistic_threads.get(workspace_id)
-        if thread and thread.is_alive():
+            status = dict(
+                self._holistic_status.get(
+                    workspace_id,
+                    {"state": "idle", "last_error": "", "last_reason": "", "last_succeeded_at": None, "last_warnings": []},
+                )
+            )
+            status["reviewing"] = workspace_id in self._holistic_reviewing
+            return status
+
+    def wait_holistic_review(self, workspace_id: str, timeout: float = 60.0) -> None:
+        deadline = threading.Event()
+        while True:
+            with self._holistic_meta_lock:
+                thread = self._holistic_threads.get(workspace_id)
+            if not thread or not thread.is_alive():
+                break
             thread.join(timeout=timeout)
+            if thread.is_alive():
+                break
+            # Check if a coalesced follow-up thread started right as the previous one exited.
+            with self._holistic_meta_lock:
+                next_thread = self._holistic_threads.get(workspace_id)
+                if next_thread is thread or not next_thread or not next_thread.is_alive():
+                    break
+        del deadline
 
     def _schedule_holistic_review(
         self,
@@ -77,28 +100,51 @@ class ChatService:
         reason: str,
         *,
         sync: bool = False,
+        allow_coalesce: bool = True,
     ) -> str:
-        """在回复完成后触发整体复盘：demo 或评测模式同步执行，真模型日常聊天转后台非阻塞线程。"""
+        """在回复完成后触发整体复盘：demo 或评测模式同步执行，真模型日常聊天转后台非阻塞线程（记录状态与脱敏失败）。"""
         if sync or config.get("provider") == "demo" or config.get("sync_holistic_review"):
             with self.locks[workspace_id]:
-                self.holistic.review(
+                state, rw = self.holistic.review(
                     workspace_id, request_id, self.provider, self.memory, config, reason=reason,
                 )
+            with self._holistic_meta_lock:
+                self._holistic_status[workspace_id] = {
+                    "state": "succeeded",
+                    "last_error": "",
+                    "last_reason": reason,
+                    "last_succeeded_at": state.get("updated_at"),
+                    "last_warnings": rw[:6],
+                }
             return "sync"
 
         with self._holistic_meta_lock:
             if workspace_id in self._holistic_reviewing:
                 return "already_running"
             self._holistic_reviewing.add(workspace_id)
+            prev_ok = (self._holistic_status.get(workspace_id) or {}).get("last_succeeded_at")
+            self._holistic_status[workspace_id] = {
+                "state": "queued",
+                "last_error": "",
+                "last_reason": reason,
+                "last_succeeded_at": prev_ok,
+                "last_warnings": [],
+            }
 
         cfg_copy = dict(config)
         req_id = f"{request_id}-bgrev"
 
         def _worker():
+            needs_coalesced_rerun = False
             try:
+                with self._holistic_meta_lock:
+                    if workspace_id in self._holistic_status:
+                        self._holistic_status[workspace_id]["state"] = "running"
                 with self.locks[workspace_id]:
                     prepared = self.holistic.prepare_review_inputs(workspace_id, self.memory)
                 if not prepared:
+                    with self._holistic_meta_lock:
+                        self._holistic_status[workspace_id]["state"] = "idle"
                     return
                 output = self.provider.review_holistic(
                     workspace_id,
@@ -110,14 +156,56 @@ class ChatService:
                     lifecycle_notices=prepared["lifecycle_notices"],
                 )
                 with self.locks[workspace_id]:
-                    self.holistic.apply_review_output(
+                    state, rw, outcome = self.holistic.apply_review_output(
                         workspace_id, prepared, output, reason=reason, check_guard=True,
                     )
-            except Exception:
-                pass
+                with self._holistic_meta_lock:
+                    if outcome == "applied":
+                        self._holistic_status[workspace_id] = {
+                            "state": "succeeded",
+                            "last_error": "",
+                            "last_reason": reason,
+                            "last_succeeded_at": state.get("updated_at"),
+                            "last_warnings": rw[:6],
+                        }
+                    else:
+                        self._holistic_status[workspace_id] = {
+                            "state": "discarded",
+                            "last_error": "",
+                            "last_reason": reason,
+                            "last_succeeded_at": prev_ok,
+                            "last_warnings": rw[:6],
+                        }
+                        # Schedule at most one coalesced rebuild when the workspace still exists & has valid messages.
+                        needs_coalesced_rerun = bool(allow_coalesce and state)
+            except Exception as exc:
+                err_tag = f"{type(exc).__name__}: {str(exc)[:120]}"
+                with self._holistic_meta_lock:
+                    self._holistic_status[workspace_id] = {
+                        "state": "failed",
+                        "last_error": err_tag,
+                        "last_reason": reason,
+                        "last_succeeded_at": prev_ok,
+                        "last_warnings": [],
+                    }
+                try:
+                    with self.locks[workspace_id]:
+                        if self.store.one("SELECT id FROM workspaces WHERE id=?", (workspace_id,)):
+                            with self.store.connect() as db:
+                                self.store.log(
+                                    db, workspace_id, None, "holistic_review_failed",
+                                    "后台整体复盘失败，已保留上一版有效认识",
+                                    None, {"reason": reason, "error": err_tag}, self.store.now(workspace_id),
+                                )
+                except Exception:
+                    pass
             finally:
                 with self._holistic_meta_lock:
                     self._holistic_reviewing.discard(workspace_id)
+            if needs_coalesced_rerun:
+                self._schedule_holistic_review(
+                    workspace_id, f"{request_id}-coalesced", cfg_copy, "coalesced_rebuild", allow_coalesce=False,
+                )
 
         thread = threading.Thread(target=_worker, name=f"holistic-rev-{workspace_id[:8]}", daemon=True)
         with self._holistic_meta_lock:
@@ -172,11 +260,20 @@ class ChatService:
                         {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
                         for item in self.proactive.list_pending(workspace_id)
                     ]
-                    known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]}
-                             for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
+                    known_cards = (
+                        self.holistic.eligible_cards(workspace_id, self.memory, include_archived=True)
+                        if workspace["strategy"] == "holistic"
+                        else [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
+                    )
+                    known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]} for m in known_cards]
+                    extract_recent = recent
+                    if workspace["strategy"] == "holistic":
+                        excl_ids = self.holistic.excluded_message_ids_with_paired(workspace_id)
+                        if excl_ids:
+                            extract_recent = [m for m in recent if m["id"] not in excl_ids]
                     try:
                         extraction = self.provider.extract(
-                            workspace_id, payload.request_id, payload.content, recent, known, config,
+                            workspace_id, payload.request_id, payload.content, extract_recent, known, config,
                             existing_open_loops=pending_loops,
                         )
                         if use_profile:
@@ -323,11 +420,14 @@ class ChatService:
                         active_cards=active_cards, exclude_message_id=message_id,
                     )
                     context = assembled["context"]
-                    if assembled.get("mention_policy") == "companion":
-                        config = {**config, "mention_policy": "companion"}
+                    if assembled.get("mention_policy") in {"companion", "no_past_mention"}:
+                        config = {**config, "mention_policy": assembled["mention_policy"]}
+                    if assembled.get("no_past_context"):
+                        recent = []
                     holistic_debug = {
                         "version": assembled["version"],
                         "reviewed_this_turn": False,
+                        "review_queued": False,
                         "review_mode": "pending_check",
                         "review_reason": "pending_check",
                         "scene_tier": assembled["scene_tier"],
@@ -506,7 +606,8 @@ class ChatService:
                                 warnings.append("整体复盘未更新：" + str(exc))
                                 review_mode = "failed"
                     if holistic_debug is not None:
-                        holistic_debug["reviewed_this_turn"] = review_mode in {"sync", "background"}
+                        holistic_debug["reviewed_this_turn"] = review_mode == "sync"
+                        holistic_debug["review_queued"] = review_mode == "background"
                         holistic_debug["review_mode"] = review_mode
                         holistic_debug["review_reason"] = rev_reason
                         with self.store.connect() as db:
@@ -562,12 +663,19 @@ class ChatService:
                             (workspace_id, session_id, old_asst["created_at"]),
                         )
                     db.execute("DELETE FROM messages WHERE workspace_id=? AND id=?", (workspace_id, old_assistant_id))
-                    # P0 FIX (v0.5.2): If holistic_state cited the deleted assistant reply (e.g. in self_model), clear stale blocks!
-                    hrow = db.execute("SELECT evidence_json FROM holistic_state WHERE workspace_id=?", (workspace_id,)).fetchone()
-                    if hrow and old_assistant_id in (hrow["evidence_json"] or ""):
-                        self.holistic.mark_dirty(
-                            db, workspace_id, {old_assistant_id}, clear_stale=True, at=self.store.now(workspace_id),
+                    # P0 FIX (Item C, v0.5.3): ALWAYS emit an invalidation event on retry_turn for holistic
+                    # spaces so any in-flight background review snapshot referencing old_assistant_id is rejected!
+                    ws_cur = db.execute("SELECT strategy FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
+                    if ws_cur and ws_cur["strategy"] == "holistic":
+                        stamp = self.store.now(workspace_id)
+                        self.store.log(
+                            db, workspace_id, None, "holistic_source_invalidated",
+                            "重新生成助手回复，使进行中的旧整体复盘快照失效",
+                            None, {"message_id": old_assistant_id, "reason": "retry_turn"}, stamp,
                         )
+                        hrow = db.execute("SELECT evidence_json FROM holistic_state WHERE workspace_id=?", (workspace_id,)).fetchone()
+                        if hrow and old_assistant_id in (hrow["evidence_json"] or ""):
+                            self.holistic.mark_dirty(db, workspace_id, {old_assistant_id}, clear_stale=True, at=stamp)
                 db.execute("UPDATE messages SET request_id=? WHERE id=?", (new_req_id, user_msg["id"]))
             return self.chat(
                 workspace_id,

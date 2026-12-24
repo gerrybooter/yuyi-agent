@@ -4,7 +4,7 @@
 
 **When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.2 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.3 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
 
 ![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
@@ -46,6 +46,12 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 - Repeated retrieval never strengthens an item. Automatic reinforcement requires a new source at least 12 hours after the previous independent one. Three distinct episodes on a topic, spaced at least 12 hours apart, may form an impression. These are engineering heuristics.
 - The long-term block is capped at 6,000 UTF-8 bytes. It can include implicit communication preferences, broad familiar topics, specific events and prior assistant views. A non-habit card normally cools down for up to three turns within two hours in the same conversation. Selection does not prove that the model mentioned a memory. Recent messages and optional timeline summaries have separate limits.
 - Editing, withdrawing or deleting a source episode invalidates dependent impressions. The remaining evidence can be reconsidered during a later chat. Archiving retains the record. Deleting a card leaves the original conversation and historical debug snapshots. Deleting a session removes that conversation and invalidates its derived impressions. This is not a guarantee of erasure from other conversations, exports, backups or provider logs.
+
+### What changed in 0.5.3
+
+- **Complete exclusion & race-proof background reviews (`yuyi/holistic.py`, `yuyi/service.py`)**: Unified excluded-source resolution (`_blocked_message_sets`) so excluding a user turn also blocks paired assistant replies and derived `agent_stance` cards across reviews, lookups, and extraction (while keeping manual card edits intact when independent sources remain). Background reviews now track a monotonic invalidation sequence, re-verify quotes against live database rows on commit, schedule one coalesced rebuild after mid-flight retries/exclusions, preserve concurrent unreviewed turn counts, and surface background status/errors in `GET /api/workspaces/{id}/holistic` and the UI.
+- **Explicit refusal precedence & single-source expression rules (`yuyi/holistic.py`, `yuyi/persona.py`)**: Explicit user requests not to mention or reference the past (`NO_PAST_MENTION_POLICY` / `no_past_context`), vent-only requests, concrete object issues, and casual dinner questions now strictly override reflective companion mentions, with non-contradictory single-source prompt rules.
+- **Strict malformed-quote handling, content-pure lookup, and audit integrity (`yuyi/provider.py`, `yuyi/models.py`, `yuyi/holistic.py`, `scripts/compare_holistic.py`)**: Quotes missing `message_id`/`quote` or exceeding limits are flagged instead of silently stripped, rejecting only the tainted claim (and flat `self_model` requires verified evidence). Exact DB lookup now distinguishes past recall containing movie/book words from new recommendations, supports role-labeled assistant recall, and removes the global `habit` 0.50 floor score so unrelated habits never leak into factual lookups. `scripts/compare_holistic.py` now records per-turn build and per-probe call failures/warnings separately.
 
 ### What changed in 0.5.2
 

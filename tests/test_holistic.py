@@ -8,6 +8,7 @@ from fastapi.testclient import TestClient
 
 from yuyi.app import create_app
 from yuyi.holistic import HOLISTIC_TOTAL_CHARS
+from yuyi.models import ChatInput
 from yuyi.store import uid
 
 
@@ -581,9 +582,343 @@ def test_holistic_background_review_does_not_block_reply_and_companion_policy_fi
         assert hs["version"] >= 1
         assert "后台复盘写入的观察" in hs["user_model"]
 
-        # Self-doubt query activates companion mention policy!
+        # Self-doubt query activates companion mention policy with single authoritative rule in persona.py!
         doubt = send(c, root, sid, "老是卡文写不出来，你说我是不是根本没写故事的天赋？")
         assert doubt["debug"]["holistic"]["mention_policy"] == "companion"
-        assert "朋友式自然回应" in doubt["debug"]["memory_context"]
         assert "不要只给泛泛的通用安慰" in seen_system_prompts[-1]
+        assert "绝对不要主动提及" not in seen_system_prompts[-1]
+
+
+def test_codex_b_excluded_user_message_blocks_paired_agent_stance_card_and_preserves_unrelated(tmp_path):
+    """Codex Item B (P0): excluding user turn MUST block paired assistant reply AND its agent_stance card,
+    while keeping unrelated cards retrievable."""
+    from yuyi.models import AgentStanceCandidate, AgentStanceExtraction, Candidate, Extraction, HolisticLookupPlan
+    from yuyi.service import ChatService
+    from yuyi.store import Store
+
+    class StubProvider:
+        answer = "好的。"
+        def extract(self, *args, **kw):
+            return Extraction(memories=[])
+        def reply(self, *args, **kw):
+            return self.answer
+        def extract_agent_stance(self, *args, **kw):
+            return AgentStanceExtraction(stances=[AgentStanceCandidate(
+                key="影院看法", content=self.answer, evidence_quote=self.answer, topics=["星砂影院"],
+            )])
+        def decide_holistic_lookup(self, *args, **kw):
+            return HolisticLookupPlan(need_lookup=False)
+
+    store = Store(tmp_path / "b.sqlite3")
+    p = StubProvider()
+    svc = ChatService(store, p, None)
+    cfg = dict(provider="api", model="offline-stub", persona_mode="v2_banter")
+    w = store.create_workspace("排除配对观点卡", "holistic")["id"]
+    sid = store.create_session(w)["id"]
+
+    # Add an unrelated card that MUST remain retrievable
+    r0 = svc.chat(w, sid, ChatInput(content="今天去植物园看了兰花展。", request_id=uid()), config_override=cfg)
+    u0 = store.one("SELECT user_message_id FROM turns WHERE id=?", (r0["turn_id"],))["user_message_id"]
+    svc.memory.ingest(w, u0, [Candidate(kind="episode", key="orchid", content="去植物园看了兰花展", evidence_quote="兰花展")], auto_confirm=True)
+
+    # Paired stance turn -> exclude user message
+    p.answer = "我觉得星砂影院的午夜场挺适合看老电影的。"
+    r1 = svc.chat(w, sid, ChatInput(content="你怎么看星砂影院？", request_id=uid()), config_override=cfg)
+    u1 = store.one("SELECT user_message_id FROM turns WHERE id=?", (r1["turn_id"],))["user_message_id"]
+    svc.holistic.exclude_evidence(w, u1)
+
+    snap = svc.holistic.prepare_review_inputs(w, svc.memory)
+    search_hits = svc.holistic.controlled_search(w, svc.memory, ["星砂影院"])
+    assert "星砂影院" not in str(snap["target_msgs"])
+    assert "星砂影院" not in str(snap["cards"])
+    assert "星砂影院" not in str(search_hits)
+    # Unrelated card remains intact & searchable
+    unrelated_hits = svc.holistic.controlled_search(w, svc.memory, ["兰花展"])
+    assert any("兰花展" in h["content"] for h in unrelated_hits)
+
+
+def test_codex_c_and_g_real_background_thread_retry_append_exclude_and_failure(tmp_path):
+    """Codex Items C (P0) & G (P1): real background thread race checks:
+    1. retry mid-review: discarded stale '我喜欢蓝色。' MUST NEVER appear in blocks/evidence/next prompt; coalesced rerun picks up '红色。'.
+    2. append mid-review: 2 new turns completed during review -> turns_since_review == 2, pending_messages == 4.
+    3. exclude mid-review: discarded stale excluded reply MUST NOT enter blocks.
+    4. background review failure: preserves prior valid blocks and exposes failure status + memory_changes log.
+    """
+    from threading import Event
+    from yuyi.models import Extraction, HolisticLookupPlan, HolisticReviewOutput
+    from yuyi.service import ChatService
+    from yuyi.store import Store
+
+    store = Store(tmp_path / "cg.sqlite3")
+    cfg = dict(provider="api", model="offline-stub", persona_mode="v2_banter")
+
+    def run_case(case_name: str):
+        entered, resume = Event(), Event()
+        review_calls = {"n": 0}
+
+        class Local:
+            answer = "好的。"
+            fail_review = False
+            def extract(self, *args, **kw):
+                return Extraction(memories=[])
+            def reply(self, *args, **kw):
+                return self.answer
+            def extract_agent_stance(self, *args, **kw):
+                from yuyi.models import AgentStanceExtraction
+                return AgentStanceExtraction(stances=[])
+            def decide_holistic_lookup(self, *args, **kw):
+                return HolisticLookupPlan(need_lookup=False)
+            def review_holistic(self, wid, rid, prior, msgs, *args, **kw):
+                review_calls["n"] += 1
+                if self.fail_review:
+                    raise RuntimeError("simulated upstream 503")
+                old = msgs[-1]
+                if review_calls["n"] == 1:
+                    entered.set()
+                    assert resume.wait(5), "background review never resumed"
+                return HolisticReviewOutput(claims=[{
+                    "section": "self_model",
+                    "text": "我之前回答过：" + old["content"],
+                    "quotes": [{"message_id": old["id"], "quote": old["content"]}],
+                }])
+
+        p = Local()
+        svc = ChatService(store, p, None)
+        w = store.create_workspace(f"bg-{case_name}", "holistic")["id"]
+        sid = store.create_session(w)["id"]
+        for i in range(4):
+            svc.chat(w, sid, ChatInput(content=f"记录日常进展{i}", request_id=uid()), config_override=cfg)
+        p.answer = "我喜欢蓝色。"
+        r = svc.chat(w, sid, ChatInput(content="你偏爱哪种颜色？", request_id=uid()), config_override=cfg)
+        assert r["debug"]["holistic"]["review_queued"] is True
+        assert r["debug"]["holistic"]["reviewed_this_turn"] is False
+        assert entered.wait(5)
+        try:
+            p.answer = "红色。"
+            if case_name == "retry":
+                svc.retry_turn(w, sid, r["turn_id"], config_override=cfg)
+            elif case_name == "append":
+                svc.chat(w, sid, ChatInput(content="记录日常进展五", request_id=uid()), config_override=cfg)
+                svc.chat(w, sid, ChatInput(content="记录日常进展六", request_id=uid()), config_override=cfg)
+            elif case_name == "exclude":
+                svc.holistic.exclude_evidence(w, r["message"]["id"])
+        finally:
+            resume.set()
+            svc.wait_holistic_review(w, timeout=8)
+        return svc, w, sid, p
+
+    # 1. retry: deleted "我喜欢蓝色。" MUST NOT appear anywhere; coalesced rerun captures "红色。"!
+    svc_r, w_r, sid_r, _ = run_case("retry")
+    st_r = svc_r.holistic.get_state(w_r)
+    assert "蓝色" not in st_r["self_model"]
+    assert all("蓝色" not in ev["quote"] for ev in st_r["evidence"])
+    assert "红色" in st_r["self_model"]
+    nxt_r = svc_r.chat(w_r, sid_r, ChatInput(content="早啊", request_id=uid()), config_override=cfg)
+    assert "蓝色" not in nxt_r["debug"]["memory_context"]
+
+    # 2. append: 2 new turns completed while review ran -> turns_since_review == 2, pending_messages == 4!
+    svc_a, w_a, sid_a, p_a = run_case("append")
+    st_a = svc_a.holistic.get_state(w_a)
+    assert st_a["turns_since_review"] == 2
+    assert st_a["pending_messages"] == 4
+    assert svc_a.holistic_review_status(w_a)["state"] == "succeeded"
+
+    # 3. exclude: excluded reply MUST NOT appear in blocks!
+    svc_e, w_e, _, _ = run_case("exclude")
+    st_e = svc_e.holistic.get_state(w_e)
+    assert "蓝色" not in st_e["self_model"]
+
+    # 4. failure visibility: failed background review keeps valid prior state & records error cleanly!
+    p_a.fail_review = True
+    prev_self = st_a["self_model"]
+    for i in range(3):
+        svc_a.chat(w_a, sid_a, ChatInput(content=f"继续测试失败保护{i}", request_id=uid()), config_override=cfg)
+    svc_a.wait_holistic_review(w_a, timeout=5)
+    assert svc_a.holistic.get_state(w_a)["self_model"] == prev_self
+    rs = svc_a.holistic_review_status(w_a)
+    assert rs["state"] == "failed"
+    assert "RuntimeError" in rs["last_error"]
+    assert store.one("SELECT 1 FROM memory_changes WHERE workspace_id=? AND action='holistic_review_failed'", (w_a,))
+
+
+def test_codex_d_explicit_refusal_overrides_companion_and_prevents_conflicting_prompt(client):
+    """Codex Item D (P0): explicit refusal / vent / concrete object fault / dinner ask MUST NOT trigger companion,
+    and final prompt sent to model has ZERO conflicting instructions."""
+    from yuyi.persona import build_v2_messages
+
+    sample = client.post("/api/demo/holistic").raise_for_status().json()
+    wid = sample["workspace"]["id"]
+    sid = sample["session"]["id"]
+    root = f"/api/workspaces/{wid}"
+
+    cases = [
+        ("别提以前的事，你觉得我适不适合写小说？", "no_past_mention", True),
+        ("不要聊过去的经历，你说我能不能坚持下来？", "no_past_mention", True),
+        ("别参考以前的事，你觉得我适不适合写小说？", "no_past_mention", False),
+        ("我今天只想吐槽，我是不是不适合写小说？", "restrained", True),
+        ("我电脑卡住了", "restrained", True),
+        ("拉链卡住了怎么办？", "restrained", True),
+        ("你觉得我晚饭吃什么？", "restrained", True),
+        ("老是卡文，我是不是没写故事的天赋？", "companion", True),
+    ]
+    for query, expected_policy, expect_ctx in cases:
+        res = send(client, root, sid, query)
+        h = res["debug"]["holistic"]
+        assert h["mention_policy"] == expected_policy, f"Wrong policy for {query}: {h}"
+        if not expect_ctx:
+            assert res["debug"]["memory_context"] == ""
+        msgs = build_v2_messages(query, [], res["debug"]["memory_context"], mention_policy=h["mention_policy"])
+        sys_prompt = msgs[0]["content"]
+        if expected_policy == "no_past_mention":
+            assert "不要主动提及" in sys_prompt
+            assert "提起这一件事" not in sys_prompt
+        elif expected_policy == "companion":
+            assert "提起这一件事" in sys_prompt
+            assert "不要主动提及" not in sys_prompt
+
+
+def test_codex_e_malformed_quote_missing_message_id_rejects_claim_and_keeps_valid_sibling(tmp_path):
+    """Codex Item E (P1): parser MUST NOT silently drop a quote missing message_id; tainted claim is rejected
+    while valid sibling claim in same batch is preserved, and flat self_model without evidence is blocked."""
+    from yuyi.provider import Provider
+    from yuyi.service import ChatService
+    from yuyi.store import Store
+
+    store = Store(tmp_path / "e.sqlite3")
+    cfg = dict(provider="api", model="offline-stub", persona_mode="v2_banter")
+    w = store.create_workspace("畸形引文拦截", "holistic")["id"]
+    sid = store.create_session(w)["id"]
+
+    class SeedProvider(Provider):
+        def complete(self, wid, rid, stage, messages, config, json_output=False):
+            if stage == "extract":
+                return json.dumps({"memories": [], "open_loops": []})
+            if stage == "holistic_review":
+                u = store.one("SELECT id FROM messages WHERE workspace_id=? AND role='user'", (w,))["id"]
+                return json.dumps({
+                    "claims": [
+                        {
+                            "section": "user_model",
+                            "text": "午饭是鸡蛋，还讨厌电影",
+                            "quotes": [{"message_id": u, "quote": "鸡蛋"}, {"quote": "我讨厌电影"}],
+                        },
+                        {
+                            "section": "recent_digest",
+                            "text": "午饭吃了鸡蛋。",
+                            "quotes": [{"message_id": u, "quote": "鸡蛋"}],
+                        },
+                    ]
+                }, ensure_ascii=False)
+            return "好的。"
+
+    svc = ChatService(store, SeedProvider(None, store), None)
+    svc.chat(w, sid, ChatInput(content="午饭吃了鸡蛋。", request_id=uid()), config_override={**cfg, "provider": "demo"})
+    state, warnings = svc.holistic.review(w, uid(), SeedProvider(None, store), svc.memory, cfg)
+    assert "讨厌电影" not in state["user_model"]
+    assert state["user_model"] == ""
+    assert "鸡蛋" in state["recent_digest"]
+    assert any("格式残缺" in warn for warn in warnings)
+
+    # Also test legacy flat response with ONLY self_model and zero evidence -> blocked!
+    class FlatSelfOnly(Provider):
+        def complete(self, *args, **kw):
+            return json.dumps({"self_model": "编造的过往自我认识。", "evidence": []}, ensure_ascii=False)
+
+    st2, w2 = svc.holistic.review(w, uid(), FlatSelfOnly(None, store), svc.memory, cfg)
+    assert "编造的过往自我认识" not in st2["self_model"]
+    assert w2
+
+
+def test_codex_f_past_recall_with_movie_book_words_and_no_unrelated_habit_leakage(tmp_path):
+    """Codex Item F (P1):
+    1. Past recall questions containing 电影/书单/推荐 MUST reach lookup judge & support assistant-reply search.
+    2. Unrelated global habit card MUST NOT leak into exact lookup for '纸质手账'.
+    3. New recommendation '有什么悬疑片推荐？' still skips unnecessary lookup.
+    """
+    from yuyi.models import Candidate, Extraction, HolisticLookupPlan
+    from yuyi.service import ChatService
+    from yuyi.store import Store
+
+    lookup_reached = []
+
+    class LookupSpy:
+        def extract(self, *args, **kw):
+            return Extraction(memories=[])
+        def reply(self, *args, **kw):
+            return "之前我给你推荐过《三体》和《银河帝国》。"
+        def extract_agent_stance(self, *args, **kw):
+            from yuyi.models import AgentStanceExtraction
+            return AgentStanceExtraction(stances=[])
+        def decide_holistic_lookup(self, wid, rid, query, *args, **kw):
+            lookup_reached.append(query)
+            return HolisticLookupPlan(need_lookup=True, queries=["三体"], reason="spy")
+
+    store = Store(tmp_path / "f.sqlite3")
+    spy = LookupSpy()
+    svc = ChatService(store, spy, None)
+    cfg = dict(provider="api", model="offline-stub", persona_mode="v2_banter")
+    w = store.create_workspace("精准翻查", "holistic")["id"]
+    sid = store.create_session(w)["id"]
+
+    t = "这阵子把作息往前调了一小时，早上清醒多了。"
+    r = svc.chat(w, sid, ChatInput(content=t, request_id=uid()), config_override=cfg)
+    u = store.one("SELECT user_message_id FROM turns WHERE id=?", (r["turn_id"],))["user_message_id"]
+    svc.memory.ingest(w, u, [Candidate(kind="habit", key="作息", content=t, evidence_quote=t, scope="general")], auto_confirm=True)
+    svc.memory.maintain(w, 95)
+    svc.holistic.review(w, uid(), svc.provider if False else type("D", (), {
+        "review_holistic": lambda *a, **k: __import__("yuyi.holistic", fromlist=["demo_review_holistic"]).demo_review_holistic(a[3], a[4], a[5])
+    })(), svc.memory, {**cfg, "provider": "demo"})
+
+    # 1. Unrelated global habit MUST NOT return on '纸质手账'!
+    assert svc.holistic.controlled_search(w, svc.memory, ["纸质手账"]) == []
+
+    # 2. Past recall queries with 电影 / 书单 / 推荐 MUST reach lookup judge; new recommendation MUST skip!
+    state = svc.holistic.get_state(w)
+    for q in ("我上回看的电影是哪部？", "去年我发你的书单有哪几本？", "你以前推荐过哪本书？"):
+        lk = svc.holistic.decide_and_lookup(w, uid(), q, state, [], spy, svc.memory, cfg)
+        assert q in lookup_reached, f"Past recall was wrongly skipped before lookup judge: {q}"
+        if "你以前推荐过" in q:
+            assert any(h["source_type"] == "assistant_message" and "三体" in h["content"] for h in lk["hits"])
+
+    lookup_reached.clear()
+    lk_new = svc.holistic.decide_and_lookup(w, uid(), "有什么悬疑片推荐？", state, [], spy, svc.memory, cfg)
+    assert lk_new["need_lookup"] is False
+    assert "有什么悬疑片推荐？" not in lookup_reached
+
+
+def test_codex_a_compare_holistic_reports_injected_extract_failure_honestly(tmp_path):
+    """Codex Item A: injecting 1 extract failure MUST surface in build_summary.failed & failures (never hidden)."""
+    from scripts.compare_holistic import SharedBudget, SharedCappedProvider, run_strategy
+    from yuyi.provider import ProviderError
+
+    fixture = {
+        "sessions": [{"day": 0, "title": "s0", "messages": ["记录一条测试消息。"]}],
+        "advance_to_day": 5,
+        "probes": [{"id": "p0", "name": "p0", "query": "早啊"}],
+    }
+
+    class FlakyExtractProvider(SharedCappedProvider):
+        def extract(self, workspace_id, request_id, *args, **kwargs):
+            with self.store.connect() as db:
+                db.execute(
+                    "INSERT INTO llm_calls(id,workspace_id,request_id,stage,provider,model,input_tokens,output_tokens,latency_ms,success,created_at) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                    (uid(), workspace_id, request_id, "extract", "api", "stub", 10, 0, 12.0, 0, self.store.now(workspace_id)),
+                )
+            raise ProviderError("SimulatedTimeout")
+
+    budget = SharedBudget(0)
+    out = run_strategy(
+        "holistic",
+        fixture,
+        {"provider": "demo", "persona_mode": "v2_banter", "embedding_model": "", "sync_holistic_review": True},
+        tmp_path,
+        42,
+        budget,
+        provider_factory=lambda s, st, j, b: FlakyExtractProvider(s, st, j, b),
+    )
+    assert out["build_summary"]["failed"] == 1
+    assert out["build_summary"]["failures"][0]["stage"] == "extract"
+    assert out["build_summary"]["warnings"]
+
 

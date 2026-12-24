@@ -690,14 +690,24 @@ class Provider:
                     sec = item.get("section", "user_model")
                     if sec not in valid_sections:
                         sec = "user_model"
-                    raw_quotes = item.get("quotes") if isinstance(item.get("quotes"), list) else []
+                    raw_quotes = item.get("quotes")
                     cleaned_quotes = []
-                    for qr in raw_quotes[:4]:
-                        if isinstance(qr, dict) and qr.get("message_id") and qr.get("quote"):
-                            cleaned_quotes.append({
-                                "message_id": str(qr["message_id"])[:100],
-                                "quote": str(qr["quote"])[:500],
-                            })
+                    malformed_q = 0
+                    if not isinstance(raw_quotes, list):
+                        malformed_q = 1
+                    else:
+                        if len(raw_quotes) > 4:
+                            malformed_q += len(raw_quotes) - 4
+                        for qr in raw_quotes[:4]:
+                            if not isinstance(qr, dict):
+                                malformed_q += 1
+                                continue
+                            mid = str(qr.get("message_id") or "").strip() if isinstance(qr.get("message_id"), str) else ""
+                            qt = str(qr.get("quote") or "").strip() if isinstance(qr.get("quote"), str) else ""
+                            if not mid or not qt or len(mid) > 100 or len(qt) > 500:
+                                malformed_q += 1
+                                continue
+                            cleaned_quotes.append({"message_id": mid, "quote": qt})
                     raw_cids = item.get("card_ids") if isinstance(item.get("card_ids"), list) else []
                     cleaned_claims.append({
                         "section": sec,
@@ -705,22 +715,37 @@ class Provider:
                         "scope": str(item.get("scope") or "").strip()[:80],
                         "card_ids": [str(cid)[:100] for cid in raw_cids[:6] if str(cid).strip()],
                         "quotes": cleaned_quotes,
+                        "malformed_quotes": malformed_q,
                     })
                 data["claims"] = cleaned_claims
             if isinstance(data, dict) and isinstance(data.get("evidence"), list):
                 cleaned_ev = []
+                malformed_ev = []
+                if len(data["evidence"]) > 16:
+                    malformed_ev.append("__all__")
                 for item in data["evidence"][:16]:
-                    if isinstance(item, dict) and item.get("message_id") and item.get("quote") and item.get("claim"):
-                        sec = item.get("section", "user_model")
-                        if sec not in valid_sections:
-                            sec = "user_model"
-                        cleaned_ev.append({
-                            "section": sec,
-                            "claim": str(item["claim"])[:200],
-                            "message_id": str(item["message_id"])[:100],
-                            "quote": str(item["quote"])[:500],
-                        })
+                    if not isinstance(item, dict):
+                        malformed_ev.append("__all__")
+                        continue
+                    sec = item.get("section", "user_model")
+                    if sec not in valid_sections:
+                        malformed_ev.append("__all__")
+                        continue
+                    mid = str(item.get("message_id") or "").strip() if isinstance(item.get("message_id"), str) else ""
+                    qt = str(item.get("quote") or "").strip() if isinstance(item.get("quote"), str) else ""
+                    cl = str(item.get("claim") or "").strip() if isinstance(item.get("claim"), str) else ""
+                    if not mid or not qt or not cl or len(mid) > 100 or len(qt) > 500:
+                        malformed_ev.append(sec)
+                        continue
+                    cleaned_ev.append({
+                        "section": sec,
+                        "claim": cl[:200],
+                        "message_id": mid,
+                        "quote": qt,
+                    })
                 data["evidence"] = cleaned_ev
+                if malformed_ev:
+                    data["malformed_evidence"] = malformed_ev
             return HolisticReviewOutput.model_validate(data)
         except ValueError as exc:
             raise ProviderError("整体复盘结果不符合 JSON 格式，已保留上一版整体认识。") from exc

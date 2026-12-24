@@ -1160,12 +1160,20 @@ async function loadHolistic() {
   const data = await api(path('/holistic'));
   if (state.workspace?.id !== wid || seq !== holisticSeq) return;
   panel.hidden = false;
+  const rs = data.review_status || {};
+  const statusNote = data.reviewing
+    ? tr('holistic_reviewing_note')
+    : rs.state === 'failed'
+      ? tr('holistic_failed_note')
+      : data.dirty
+        ? tr('holistic_dirty_note')
+        : '';
   $('#holisticMeta').textContent = tr('holistic_meta_fmt', {
     used: data.budget.blocks_used,
     total: data.budget.total_limit,
     ver: data.version,
     pending: data.pending_messages,
-    dirty: data.dirty ? tr('holistic_dirty_note') : '',
+    dirty: statusNote,
   });
   const grid = $('#holisticGrid');
   grid.replaceChildren();

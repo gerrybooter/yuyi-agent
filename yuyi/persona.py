@@ -26,9 +26,14 @@ MENTION_POLICIES = {
 
 COMPANION_MENTION_POLICY = (
     "对方此刻正在自我怀疑、纠结选择或向你寻求看法，不要只给泛泛的通用安慰；"
-    "如果你了解的过往里确实有一件真实发生过的相关具体经历能作为依据或反例，"
-    "请像熟悉的朋友一样自然、轻巧地提起这一件事（一两句就够，不要说「根据你的记录」，也不要一次罗列多件旧事），"
-    "同时留出空间让对方反驳。普通闲聊和单纯吐槽时依然保持克制。"
+    "如果你了解的过往里确实有一件明确相关且可靠的真实经历能作为依据或反例，"
+    "可以像熟悉的朋友一样自然、轻巧地提起这一件事（一两句就够，不要说「根据你的记录」，也不要一次罗列多件旧事），"
+    "同时留出空间让对方反驳；如果没有明确相关的可靠往事，完全可以不提。"
+)
+
+NO_PAST_MENTION_POLICY = (
+    "用户本轮明确要求不要提以前的事。请只针对眼前这句话自然回应，"
+    "绝对不要主动提及、引用或暗示任何过去的经历与旧对话。"
 )
 
 _AI_CLICHE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -125,14 +130,21 @@ def build_v2_messages(
         digital_life_notes=digital_life_notes,
         now_iso=now_iso,
     )
-    # 放在历史之后，防止过去的建议、反问或摘要风格变成当前回复模板。
-    policy_text = COMPANION_MENTION_POLICY if mention_policy == "companion" else MENTION_POLICIES[mention_policy]
+    # 放在历史之后，防止过去的建议、反问或摘要风格变成当前回复模板。单一表达指令源，避免冲突。
+    if mention_policy == "companion":
+        policy_text = COMPANION_MENTION_POLICY
+    elif mention_policy == "no_past_mention":
+        policy_text = NO_PAST_MENTION_POLICY
+    else:
+        policy_text = MENTION_POLICIES[mention_policy]
     prompt += "\n\n" + policy_text
     if mention_policy == "companion":
         prompt += (
             "\n只回应对方此刻这句话，直接说出你的真实判断和理由，不端客服架子、不堆大道理；"
             "如果提起了一件过往具体经历，点到为止，像朋友随口带一句，最后把判断权留给对方。"
         )
+    elif mention_policy == "no_past_mention":
+        prompt += "\n只回应对方此刻这句话，直接表达你对眼前问题的看法，不带任何旧事或历史暗示。"
     else:
         prompt += (
             "\n只回应对方此刻这句话。对方跳到轻松的话题就顺着聊，不强拉回刚才的烦心事。"
