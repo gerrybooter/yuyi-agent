@@ -208,6 +208,7 @@ function setLang(nextLang, syncUrl = true) {
     renderWorkspace();
     renderSessions();
     renderMemories();
+    if (state.view === 'memories') loadProfile().catch(error => toast(error.message, true));
     renderTurnNote();
     updateHeaderTitle(state.view);
     for (const node of document.querySelectorAll('.message.assistant .message-name')) {
@@ -516,6 +517,7 @@ function setMode(nextMode, syncUrl = true) {
 }
 
 function renderWorkspace() {
+  $('#openProfile').hidden = state.workspace.strategy !== 'lifecycle';
   const select = $('#workspaceSelect');
   select.replaceChildren();
   const optionsBox = $('#workspaceOptions');
@@ -1055,9 +1057,11 @@ async function retryTurn({ turnId, content = '', requestId = '', isFailedUser = 
 }
 
 async function loadMemories() {
+  const wid = state.workspace.id;
   const fetches = [api(path('/memories'))];
   if (state.workspace?.strategy === 'summary') fetches.push(api('/api/workspaces'));
   const [memories, workspaces] = await Promise.all(fetches);
+  if (state.workspace?.id !== wid) return;
   state.memories = memories;
   if (workspaces) {
     state.workspaces = workspaces;
@@ -1065,6 +1069,77 @@ async function loadMemories() {
   }
   $('#memoryCount').textContent = state.memories.filter((item) => item.status === 'active').length;
   renderMemories();
+  if (state.view === 'memories') await loadProfile();
+}
+
+let profileSeq = 0;
+async function loadProfile() {
+  const seq = ++profileSeq;
+  const wid = state.workspace.id;
+  const panel = $('#profilePanel');
+  panel.hidden = true;
+  if (state.workspace.strategy !== 'lifecycle') return;
+  const data = await api(path('/profile'));
+  if (state.workspace?.id !== wid || seq !== profileSeq) return;
+  panel.hidden = false;
+  $('#profileEnabled').checked = data.enabled;
+  $('#profileImport').hidden = !data.enabled || Boolean(state.workspace.demo_only);
+  $('#profileInfo').textContent = tr(!data.enabled ? 'profile_off' :
+    state.settings.persona_mode === 'v1_calm' && !state.workspace.demo_only ? 'profile_v1' : 'profile_info');
+  const columns = $('#profileSummary');
+  const proof = $('#profileEvidence');
+  columns.replaceChildren();
+  proof.replaceChildren();
+  $('#profileDetails').hidden = !data.enabled || !data.items.length;
+  if (!data.enabled) return;
+  const column = (title) => {
+    const section = el('section', '', 'profile-column');
+    section.append(el('h4', tr(title)));
+    columns.append(section);
+    return section;
+  };
+  const about = column('profile_about');
+  const us = column('profile_us');
+  const voice = column('profile_voice');
+  const evidence = new Map();
+  for (const item of data.items) {
+    const label = tr('signal_' + item.signal);
+    const scope = item.scope !== 'general' ? tr('domain_' + item.scope) + ' · ' : '';
+    const line = scope + label;
+    const target = ['approach', 'taste'].includes(item.group) ? about : us;
+    if (item.basis === 'inferred' || item.basis === 'stated') {
+      target.append(el('small', tr('profile_' + item.basis, { n: item.count })), el('p', line));
+    }
+    for (const source of item.sources) {
+      if (!evidence.has(source.message_id)) evidence.set(source.message_id, { source, labels: [] });
+      const desc = item.basis === 'pending' ? tr('profile_pending', { n: item.count, min: data.required })
+        : item.basis === 'previous' ? tr('profile_previous') : '';
+      evidence.get(source.message_id).labels.push(line + desc);
+    }
+  }
+  for (const target of [about, us]) {
+    if (target.childElementCount === 1) target.append(el('p', tr('profile_empty')));
+  }
+  voice.append(el('p', tr('profile_self')));
+  const stance = state.memories.find(m => m.kind === 'agent_stance' && m.status === 'active');
+  if (stance) voice.append(el('small', tr('profile_stance')), el('p', stance.content));
+  $('#profileCount').textContent = tr('profile_sources', { n: evidence.size });
+  for (const { source, labels } of evidence.values()) {
+    const row = el('div', '', 'profile-proof');
+    const info = el('div');
+    info.append(el('small', date(source.created_at) + ' · ' + labels.join(' / ')), el('p', source.quote));
+    const drop = el('button', tr('profile_drop'), 'subtle-button');
+    drop.type = 'button';
+    drop.addEventListener('click', async () => {
+      if (state.workspace?.id !== wid || !confirm(tr('profile_confirm'))) return;
+      try {
+        await api(path('/profile/' + source.message_id), { method: 'DELETE' });
+        await loadProfile();
+      } catch (error) { toast(error.message, true); }
+    });
+    row.append(info, drop);
+    proof.append(row);
+  }
 }
 
 function utf8Bytes(text) {
@@ -1317,7 +1392,8 @@ function renderLesson(debug, days) {
   lesson.hidden = !state.workspace?.demo_only;
   if (lesson.hidden) return;
   const recalled = debug?.selected_memories?.some(m => m.recalled_from_archive && m.source_quote);
-  const step = recalled ? 'proof' : days >= 90 ? 'ask' : 'clock';
+  const step = state.workspace.name === '体验示例 · 跨话题理解' ? 'profile' :
+    recalled ? 'proof' : days >= 90 ? 'ask' : 'clock';
   $('#lessonTitle').textContent = tr('lesson_' + step);
   $('#lessonBody').textContent = tr('lesson_' + step + '_body');
   const action = $('#lessonAction');
@@ -1340,6 +1416,8 @@ async function loadResearch() {
   ]);
   if (wid !== state.workspace?.id || sid !== state.session?.id || inspected !== state.inspectedTurnId) return;
   renderLesson(debug, stats.clock_days);
+  $('#profileReason').hidden = !debug?.profile;
+  $('#profileReason').textContent = debug?.profile ? tr('profile_reason_' + debug.profile.reason) : '';
   const counts = Object.fromEntries(stats.memories.map((item) => [item.status, item.count]));
   const values = [
     [tr('stat_active'), counts.active || 0],
@@ -1797,6 +1875,7 @@ handle('#maintenanceButton', 'click', () => advanceClock(Number($('#advanceDays'
 handle('#lessonAction', 'click', async () => {
   if (!state.workspace?.demo_only || state.busy) return;
   const step = $('#lessonAction').dataset.step;
+  if (step === 'profile') return showView('memories');
   if (step === 'clock' && state.workspace.clock_days === 0) return advanceClock(90);
   if (step === 'proof') {
     $('#memoryFilter').value = 'archived';
@@ -1822,21 +1901,47 @@ handle('#digitalLifeRefreshButton', 'click', async () => {
     btn.disabled = false;
   }
 });
-handle('#demoButton', 'click', async () => {
+handle('#openProfile', 'click', () => {
+  setMode('dev');
+  showView('memories');
+});
+handle('#profileEnabled', 'change', async e => {
+  const box = e.target;
+  box.disabled = true;
+  const wid = state.workspace.id;
+  try {
+    const data = await api(path('/profile'), { method: 'PUT', body: JSON.stringify({enabled: box.checked}) });
+    if (state.workspace.id === wid) {
+      state.workspace.profile_enabled = Number(data.enabled);
+      await loadProfile();
+    }
+  } catch (error) {
+    box.checked = !box.checked;
+    throw error;
+  } finally { box.disabled = false; }
+});
+handle('#profileImport', 'click', async () => {
+  if (!confirm(tr('profile_import_confirm'))) return;
+  const data = await api(path('/profile/import'), {method: 'POST'});
+  toast(tr('profile_import_done', {n: data.added}));
+  await loadProfile();
+});
+async function startDemo(endpoint) {
   if (state.busy) return;
   lock(true);
   try {
-    const result = await api('/api/demo', { method: 'POST' });
+    const result = await api(endpoint, { method: 'POST' });
     state.workspaces.push(result.workspace);
     await selectWorkspace(result.workspace.id, result.session.id, true);
     $('#messageInput').value = result.suggested_message;
     autoResizeInput();
     $('#messageInput').focus();
-    // The persistent, localized demo banner already explains the offline workspace.
   } finally {
     lock(false);
   }
-});
+}
+handle('#demoButton', 'click', () => startDemo('/api/demo'));
+handle('#profileDemo', 'click', () => startDemo('/api/demo/profile'));
 
 (async function init() {
   try {

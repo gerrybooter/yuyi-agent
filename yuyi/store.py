@@ -142,7 +142,14 @@ class Store:
               thought TEXT NOT NULL,
               created_at TEXT NOT NULL);
             CREATE INDEX IF NOT EXISTS digital_life_scope ON digital_life_notes(workspace_id,day_key,created_at);
+            CREATE TABLE IF NOT EXISTS profile_signals (
+              message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+              signal TEXT NOT NULL, scope TEXT NOT NULL, explicit INTEGER NOT NULL,
+              quote TEXT NOT NULL, origin TEXT NOT NULL,
+              PRIMARY KEY(message_id, signal, scope));
             """)
+            if "profile_enabled" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
+                db.execute("ALTER TABLE workspaces ADD COLUMN profile_enabled INTEGER NOT NULL DEFAULT 1")
             if "demo_only" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
                 db.execute("ALTER TABLE workspaces ADD COLUMN demo_only INTEGER NOT NULL DEFAULT 0")
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}

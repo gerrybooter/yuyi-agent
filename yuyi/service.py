@@ -5,6 +5,7 @@ from .store import uid, dumps
 from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags
 from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
+from .profile import SELF_VOICE, compose, observe, overview, save_signals
 from .proactive import MindBuffer
 from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
 from .digital_life import DigitalLifeEngine, format_digital_life_context
@@ -57,6 +58,7 @@ class ChatService:
         config = override or self.settings.snapshot()
         if workspace["demo_only"]:
             return {**config, "provider": "demo", "embedding_model": "", "digital_life_enabled": False,
+                    "persona_mode": "v2_banter",
                     "llm_memory_selector": False}
         return config
 
@@ -85,6 +87,10 @@ class ChatService:
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
                       if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
+            use_profile = bool(workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
+                               and persona_mode == "v2_banter")
+            config = {**config, "profile_enabled": use_profile}
+            observations = []
             warnings, changed, consolidated_ids = [], [], []
             habit_report = {}
             opened_loops, ext_resolved, auto_resolved = [], [], []
@@ -102,6 +108,8 @@ class ChatService:
                             workspace_id, payload.request_id, payload.content, recent, known, config,
                             existing_open_loops=pending_loops,
                         )
+                        if use_profile:
+                            observations = observe(payload.content, extraction.observations)
                         cand_embeddings = None
                         if extraction.memories and config.get("embedding_model", "").strip():
                             try:
@@ -146,7 +154,14 @@ class ChatService:
                                 warnings.append(str(exc))
 
                 context, selected, retrieval_report = "", [], None
+                profile = None
                 if workspace["strategy"] == "lifecycle":
+                    card_budget = CONTEXT_BYTES
+                    if use_profile:
+                        # 本轮只能用先前成功的对话。当前用户消息在回复成功后才参与下次计算。
+                        profile = compose(overview(self.store, workspace_id, exclude=message_id), payload.content)
+                        if profile["context"]:
+                            card_budget -= len(profile["context"].encode("utf-8")) + 2
                     query_emb = None
                     retrieval_report = {}
                     has_searchable = any(m["status"] in {"active", "archived"} for m in self.memory.list(workspace_id))
@@ -177,7 +192,7 @@ class ChatService:
                                 config,
                             )
                             context, selected = self.memory.finalize_llm_selection(
-                                workspace_id, prepared, selection, budget=CONTEXT_BYTES, report=retrieval_report, for_reply=True,
+                                workspace_id, prepared, selection, budget=card_budget, report=retrieval_report, for_reply=True,
                             )
                             used_llm_selector = True
                         except ProviderError as sel_exc:
@@ -188,10 +203,12 @@ class ChatService:
                             exclude_message_id=message_id, query_embedding=query_emb,
                             session_id=session_id,
                             episode_admission_seed=turn_id if smooth_episode_fade else None,
-                            report=retrieval_report, for_reply=True,
+                            budget=card_budget, report=retrieval_report, for_reply=True,
                         )
                         if retrieval_report is not None:
                             retrieval_report.setdefault("selector_mode", "vector" if query_emb else "local")
+                    if profile and profile["context"]:
+                        context = "\n\n".join(filter(None, (profile["context"], context)))
                 elif workspace["strategy"] == "summary":
                     records = [m for m in self.memory.list(workspace_id) if m["status"] == "active"]
                     workspace = self.store.workspace(workspace_id)
@@ -240,8 +257,12 @@ class ChatService:
                 if workspace["strategy"] != "none" and persona_mode != "v1_calm":
                     familiarity = self.memory.interaction_profile(workspace_id)
                     familiarity_text = format_familiarity_context(familiarity)
+                    if use_profile:
+                        familiarity_text += "\n" + SELF_VOICE
                     if config.get("digital_life_enabled", False):
                         digital_life_notes = self.digital_life.recent_notes_for_prompt(workspace_id, at)
+                if workspace["demo_only"] and workspace["name"] == "体验示例 · 跨话题理解":
+                    config["demo_profile_used"] = bool(profile and profile["used"])
                 text = self.provider.reply(
                     workspace_id, payload.request_id, payload.content, recent, context, selected, config,
                     cross_session_tail=cross_session_tail,
@@ -308,6 +329,7 @@ class ChatService:
                     ] if workspace["strategy"] == "lifecycle" else [],
                     "written_memory_ids": changed,
                     "habit_report": habit_report,
+                    "profile": profile,
                     "consolidated_memory_ids": consolidated_ids,
                     "agent_stance_ids": stance_ids,
                     "buffered_open_loop_ids": opened_loops,
@@ -345,6 +367,8 @@ class ChatService:
                     "rewritten": reply_meta.get("rewritten", False),
                 }
                 with self.store.connect() as db:
+                    if use_profile:
+                        save_signals(db, message_id, observations)
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
                 message = self.store.one("SELECT * FROM messages WHERE id=?", (response_id,))
                 return {"message": message, "debug": debug, "turn_id": turn_id, "cached": False}

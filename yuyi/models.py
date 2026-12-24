@@ -58,6 +58,12 @@ class Extraction(BaseModel):
     model_config = ConfigDict(extra="forbid")
     memories: list[Candidate] = Field(default_factory=list, max_length=6)
     open_loops: list[OpenLoopCandidate] = Field(default_factory=list, max_length=3)
+    # Optional observations are checked separately so a bad label cannot discard valid cards.
+    observations: list = Field(default_factory=list)
+
+
+class ProfileSetting(BaseModel):
+    enabled: bool
 
 
 class ProactiveDecision(BaseModel):

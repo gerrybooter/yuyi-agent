@@ -21,6 +21,7 @@ from .persona import (
     strip_accidental_tags,
 )
 from .store import uid, utcnow
+from .profile import OBSERVATION_PROMPT
 from .cues import listening_feedback
 
 DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_rewrite", "proactive_rewrite"}
@@ -275,7 +276,7 @@ class Provider:
         if config["provider"] == "demo":
             return demo_extract(text, known, existing_open_loops=existing_open_loops)
         raw = self.complete(workspace_id, request_id, "extract", [
-            {"role": "system", "content": EXTRACT_PROMPT},
+            {"role": "system", "content": EXTRACT_PROMPT + (OBSERVATION_PROMPT if config.get("profile_enabled") else "")},
             {"role": "user", "content": json.dumps({
                 "current_user_text": text,
                 "recent_dialogue": recent[-6:],
@@ -285,7 +286,10 @@ class Provider:
         ], config, json_output=True)
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
         try:
-            return Extraction.model_validate_json(raw)
+            payload = json.loads(raw)
+            if isinstance(payload, dict) and not isinstance(payload.get("observations"), list):
+                payload.pop("observations", None)
+            return Extraction.model_validate(payload)
         except ValueError as exc:
             raise ProviderError("记忆抽取结果不符合格式，本轮未自动写入新记忆。回复仍可继续。") from exc
 
@@ -530,6 +534,10 @@ class Provider:
                 "persona_version": "rule-demo-v0.4",
                 "temperature": None,
             }
+            if "demo_profile_used" in config:
+                if config["demo_profile_used"]:
+                    return "离线演示：这次有可参考的相处线索。点下方查看本轮依据。"
+                return "离线演示：这次没有使用整体印象。点下方查看本轮依据。"
             return demo_reply(text, selected, cross_session_tail=cross_session_tail)
 
         applied_temp = config.get("temperature")

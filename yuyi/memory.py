@@ -419,6 +419,8 @@ class MemoryEngine:
         """, (workspace_id, dumps(list(affected)))))
         self.invalidate_stances(db, workspace_id, ids, affected, at)
         self.invalidate_impressions(db, workspace_id, ids, at)
+        db.execute("DELETE FROM profile_signals WHERE message_id IN (SELECT value FROM json_each(?))",
+                   (dumps(list(ids)),))
         # 独立于卡片的边界。以后删除旧卡不能令更早的聊天重新进入上下文。
         self.store.log(db, workspace_id, None, "context_reset", "来源变更，重新开始近期上下文", at=at)
         db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))

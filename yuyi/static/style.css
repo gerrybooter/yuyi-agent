@@ -1483,6 +1483,34 @@ input, select, textarea {
   font-variant-numeric: tabular-nums;
 }
 
+#openProfile { margin-bottom: 9px; }
+.portrait { margin-bottom: 22px; }
+.portrait-header, .profile-controls, .profile-actions, .portrait-mode, .profile-proof {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+}
+.portrait-header, .profile-controls { justify-content: space-between; }
+.portrait-header > div { flex: 1 1 300px; }
+.portrait-header h3 { font-size: 18px; margin: 0; }
+.portrait-header p { font-size: 13px; color: var(--ink-secondary); margin: 5px 0 0; line-height: 1.6; }
+.portrait-mode { color: var(--accent); font-weight: 550; font-size: 13px; cursor: pointer; }
+#profileEnabled { width: 19px; height: 19px; margin: 0; accent-color: var(--action); }
+.profile-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(195px,100%),1fr)); gap: 10px; }
+.profile-columns:not(:empty) { margin-top: 17px; }
+.profile-column { padding: 14px 16px; border-radius: 13px; background: var(--bg-sidebar); }
+.profile-column:first-child { background: var(--accent-soft); }
+.profile-column h4 { margin: 0 0 8px; font-size: 14px; }
+.profile-column p, .profile-reason { margin: 5px 0; font-size: 13px; line-height: 1.72; color: var(--ink-secondary); overflow-wrap: anywhere; }
+.profile-column small { color: var(--accent); font-size: 11px; display: block; margin-top: 9px; }
+.profile-reason { margin-bottom: 12px; padding: 10px 13px; color: var(--accent); border-radius: 8px; background: var(--accent-soft); }
+.profile-controls { margin-top: 15px; font-size: 13px; }
+.profile-controls details[open] { width: 100%; }
+.profile-controls summary { cursor: pointer; color: var(--accent); font-weight: 550; }
+.profile-actions { margin-left: auto; }
+.profile-actions button { white-space: normal; }
+.profile-proof { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.profile-proof div { flex: 1 1 220px; min-width: 0; }
+.profile-proof p { margin: 5px 0; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
+.profile-proof small { color: var(--ink-muted); }
 .demo-lesson {
   display: flex;
   flex-wrap: wrap;

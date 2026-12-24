@@ -1,5 +1,6 @@
 import json
 from . import __version__
+from . import profile
 from pathlib import Path
 from urllib.parse import urlsplit
 from fastapi import FastAPI, Request
@@ -9,7 +10,7 @@ from pydantic import BaseModel, Field
 from .config import Settings
 from .models import (
     WorkspaceCreate, SessionCreate, ChatInput, MemoryEdit, SettingsInput,
-    ProactiveCheckInput, ReindexEmbeddingsInput, DigitalLifeRefreshInput,
+    ProactiveCheckInput, ReindexEmbeddingsInput, DigitalLifeRefreshInput, ProfileSetting,
 )
 from .store import Store, uid
 from .provider import Provider, ProviderError
@@ -100,6 +101,45 @@ def create_app(data_dir=None, transport=None):
         workspace = store.create_workspace(payload.name, payload.strategy)
         store.create_session(workspace["id"])
         return workspace
+
+    @app.get("/api/workspaces/{wid}/profile")
+    def read_profile(wid: str):
+        with service.locks[wid]:
+            workspace = store.workspace(wid)
+            enabled = bool(workspace["profile_enabled"] and workspace["strategy"] == "lifecycle")
+            return {"enabled": enabled, "items": profile.overview(store, wid) if enabled else [],
+                    "required": profile.MIN_OBSERVATIONS, "voice": profile.SELF_VOICE}
+
+    @app.put("/api/workspaces/{wid}/profile")
+    def switch_profile(wid: str, payload: ProfileSetting):
+        with service.locks[wid]:
+            if store.workspace(wid)["strategy"] != "lifecycle":
+                raise ValueError("仅生命周期空间支持整体印象。")
+            with store.connect() as db:
+                db.execute("UPDATE workspaces SET profile_enabled=? WHERE id=?", (int(payload.enabled), wid))
+        return read_profile(wid)
+
+    @app.delete("/api/workspaces/{wid}/profile/{message_id}")
+    def exclude_profile_source(wid: str, message_id: str):
+        with service.locks[wid], store.connect() as db:
+            deleted = db.execute("""
+                DELETE FROM profile_signals WHERE message_id=? AND message_id IN
+                  (SELECT id FROM messages WHERE workspace_id=? AND role='user')
+            """, (message_id, wid))
+            if not deleted.rowcount:
+                raise LookupError("该空间没有这条印象依据。")
+            store.log(db, wid, None, "profile_excluded", "从整体印象中移除该句的观察依据",
+                      after={"message_id": message_id})
+        return read_profile(wid)
+
+    @app.post("/api/workspaces/{wid}/profile/import")
+    def import_profile(wid: str):
+        with service.locks[wid]:
+            ws = store.workspace(wid)
+            if ws["strategy"] != "lifecycle" or not ws["profile_enabled"]:
+                raise ValueError("请先启用整体印象。")
+            count = profile.import_legacy(store, wid)
+        return {**read_profile(wid), "added": count}
 
     @app.delete("/api/workspaces/{wid}")
     def delete_workspace(wid: str):
@@ -314,6 +354,23 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/export")
     def export(wid: str):
         return Response(service.export(wid), media_type="text/markdown", headers={"Content-Disposition": "attachment; filename=yuyi-memory.md"})
+
+    @app.post("/api/demo/profile", status_code=201)
+    def profile_demo():
+        ws = store.create_workspace("体验示例 · 跨话题理解", "lifecycle", demo_only=True)
+        wid = ws["id"]
+        for day, line in enumerate((
+            "帮我检查这份方案，结论有什么证据？",
+            "这个公式是怎么推导出来的？不要省略过程。",
+            "这次实验怎么排除其他解释？我想核对证据。",
+        )):
+            if day:
+                service.memory.maintain(wid, 2)
+            session = store.create_session(wid, f"第 {day * 2} 天")
+            service.chat(wid, session["id"], ChatInput(content=line, request_id=uid()))
+        service.memory.maintain(wid, 16)
+        new = store.create_session(wid, "第一次聊电影")
+        return {"workspace": store.workspace(wid), "session": new, "suggested_message": "有什么悬疑片推荐？"}
 
     @app.post("/api/demo", status_code=201)
     def create_demo():
