@@ -682,6 +682,8 @@ class Provider:
         try:
             data = json.loads(raw)
             valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
+            if not isinstance(data, dict) or not (set(data) & (valid_sections | {"claims"})):
+                raise ValueError("No recognized review fields")
             if isinstance(data, dict) and isinstance(data.get("claims"), list):
                 cleaned_claims = []
                 for item in data["claims"][:20]:
@@ -717,6 +719,8 @@ class Provider:
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,
                     })
+                if data["claims"] and not cleaned_claims:
+                    raise ValueError("No readable observations in nonempty review")
                 data["claims"] = cleaned_claims
             if isinstance(data, dict) and isinstance(data.get("evidence"), list):
                 cleaned_ev = []

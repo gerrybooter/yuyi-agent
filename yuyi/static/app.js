@@ -2061,7 +2061,8 @@ handle('#holisticReviewBtn', 'click', async () => {
   btn.disabled = true;
   try {
     const res = await api(path('/holistic/review'), { method: 'POST', body: JSON.stringify({ force: true }) });
-    toast(tr('holistic_review_done', { ver: res.version }));
+    toast(res.review_mode === 'rejected' ? tr('holistic_review_rejected')
+      : tr('holistic_review_done', { ver: res.version }));
     await loadHolistic();
   } finally {
     btn.disabled = false;

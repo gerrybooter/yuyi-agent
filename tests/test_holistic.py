@@ -440,7 +440,10 @@ def test_holistic_mixed_real_and_fake_quote_drops_entire_claim_and_blocks_flat_b
         stage["mode"] = "mixed_claims"
         v2 = c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status().json()
         assert "讨厌所有电影" not in v2["user_model"]
-        assert v2["user_model"] == ""
+        # A fully rejected batch must not erase the previously verified record.
+        assert v2["user_model"] == v1["user_model"]
+        assert v2["version"] == v1["version"]
+        assert v2["review_mode"] == "rejected"
 
         # Re-seed v1, then try legacy flat smuggling without new verified evidence -> blocked!
         stage["mode"] = "seed"
@@ -874,10 +877,12 @@ def test_codex_f_past_recall_with_movie_book_words_and_no_unrelated_habit_leakag
 
     # 2. Past recall queries with 电影 / 书单 / 推荐 MUST reach lookup judge; new recommendation MUST skip!
     state = svc.holistic.get_state(w)
-    for q in ("我上回看的电影是哪部？", "去年我发你的书单有哪几本？", "你以前推荐过哪本书？"):
+    for q in ("我上回看的电影是哪部？", "去年我发你的书单有哪几本？", "你以前推荐过哪本书？",
+              "我忘了之前为什么不用手账了，你还记得吗？", "上次你推荐的书叫什么？",
+              "我忘了以前推荐的书名了，能再说一次吗？"):
         lk = svc.holistic.decide_and_lookup(w, uid(), q, state, [], spy, svc.memory, cfg)
         assert q in lookup_reached, f"Past recall was wrongly skipped before lookup judge: {q}"
-        if "你以前推荐过" in q:
+        if "推荐" in q:
             assert any(h["source_type"] == "assistant_message" and "三体" in h["content"] for h in lk["hits"])
 
     lookup_reached.clear()

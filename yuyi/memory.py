@@ -1057,7 +1057,7 @@ class MemoryEngine:
             self._enforce_agent_stance_cap(workspace_id, at)
         return changed, rejected
 
-    def attach_recall_quotes(self, workspace_id, records):
+    def attach_recall_quotes(self, workspace_id, records, *, allowed_message_ids=None):
         """只为追问附原话。用户已经手改的卡以修订文本为准，不能重新展示被纠正的引文。"""
         cards = {m["id"]: m for m in records if m["kind"] in {"episode", "fact"}
                  and m["status"] in {"active", "archived"}}
@@ -1074,6 +1074,8 @@ class MemoryEngine:
             ORDER BY msg.created_at, msg.rowid
         """, (workspace_id, dumps(list(cards))))
         for row in rows:
+            if allowed_message_ids is not None and row["message_id"] not in allowed_message_ids:
+                continue
             card = cards.get(row["memory_id"])
             quote = row["quote"].strip()
             if card and quote and quote in row["content"]:

@@ -6,7 +6,7 @@ from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags
 from .provider import ProviderError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .profile import SELF_VOICE, compose, observe, overview, save_signals
-from .holistic import HolisticEngine, HOLISTIC_TOTAL_CHARS
+from .holistic import HolisticEngine, HOLISTIC_TOTAL_CHARS, past_policy
 from .proactive import MindBuffer
 from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
 from .digital_life import DigitalLifeEngine, format_digital_life_context
@@ -76,7 +76,6 @@ class ChatService:
             return status
 
     def wait_holistic_review(self, workspace_id: str, timeout: float = 60.0) -> None:
-        deadline = threading.Event()
         while True:
             with self._holistic_meta_lock:
                 thread = self._holistic_threads.get(workspace_id)
@@ -90,7 +89,6 @@ class ChatService:
                 next_thread = self._holistic_threads.get(workspace_id)
                 if next_thread is thread or not next_thread or not next_thread.is_alive():
                     break
-        del deadline
 
     def _schedule_holistic_review(
         self,
@@ -105,18 +103,21 @@ class ChatService:
         """在回复完成后触发整体复盘：demo 或评测模式同步执行，真模型日常聊天转后台非阻塞线程（记录状态与脱敏失败）。"""
         if sync or config.get("provider") == "demo" or config.get("sync_holistic_review"):
             with self.locks[workspace_id]:
+                previous_version = self.holistic.get_state(workspace_id)["version"]
                 state, rw = self.holistic.review(
                     workspace_id, request_id, self.provider, self.memory, config, reason=reason,
                 )
+                rejected = bool(rw) and state["version"] == previous_version
             with self._holistic_meta_lock:
+                prev_ok = self._holistic_status.get(workspace_id, {}).get("last_succeeded_at")
                 self._holistic_status[workspace_id] = {
-                    "state": "succeeded",
-                    "last_error": "",
+                    "state": "failed" if rejected else "succeeded",
+                    "last_error": "review_validation_failed" if rejected else "",
                     "last_reason": reason,
-                    "last_succeeded_at": state.get("updated_at"),
+                    "last_succeeded_at": prev_ok if rejected else state.get("updated_at"),
                     "last_warnings": rw[:6],
                 }
-            return "sync"
+            return "rejected" if rejected else "sync"
 
         with self._holistic_meta_lock:
             if workspace_id in self._holistic_reviewing:
@@ -168,6 +169,14 @@ class ChatService:
                             "last_succeeded_at": state.get("updated_at"),
                             "last_warnings": rw[:6],
                         }
+                    elif outcome == "rejected":
+                        self._holistic_status[workspace_id] = {
+                            "state": "failed",
+                            "last_error": "review_validation_failed",
+                            "last_reason": reason,
+                            "last_succeeded_at": prev_ok,
+                            "last_warnings": rw[:6],
+                        }
                     else:
                         self._holistic_status[workspace_id] = {
                             "state": "discarded",
@@ -179,7 +188,7 @@ class ChatService:
                         # Schedule at most one coalesced rebuild when the workspace still exists & has valid messages.
                         needs_coalesced_rerun = bool(allow_coalesce and state)
             except Exception as exc:
-                err_tag = f"{type(exc).__name__}: {str(exc)[:120]}"
+                err_tag = type(exc).__name__
                 with self._holistic_meta_lock:
                     self._holistic_status[workspace_id] = {
                         "state": "failed",
@@ -242,9 +251,15 @@ class ChatService:
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (message_id, workspace_id, session_id, "user", payload.content, at, payload.request_id))
                     db.execute("INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,created_at) VALUES(?,?,?,?,?,'pending',?)", (turn_id, workspace_id, session_id, payload.request_id, message_id, at))
                     db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (payload.content[:24], session_id))
+            current_only = workspace["strategy"] == "holistic" and past_policy(payload.content) == "current_only"
             context_cutoff = self.store.context_cutoff(workspace_id)
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
                       if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
+            if current_only:
+                recent = []
+            elif workspace["strategy"] == "holistic":
+                excluded = self.holistic.excluded_message_ids_with_paired(workspace_id)
+                recent = [m for m in recent if m["id"] not in excluded]
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
             use_profile = bool(workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
                                and persona_mode == "v2_banter")
@@ -254,7 +269,7 @@ class ChatService:
             habit_report = {}
             opened_loops, ext_resolved, auto_resolved = [], [], []
             try:
-                if workspace["strategy"] != "none" and not skip_extract:
+                if workspace["strategy"] != "none" and not skip_extract and not current_only:
                     auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, payload.content, at)
                     pending_loops = [
                         {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
@@ -266,14 +281,9 @@ class ChatService:
                         else [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
                     )
                     known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]} for m in known_cards]
-                    extract_recent = recent
-                    if workspace["strategy"] == "holistic":
-                        excl_ids = self.holistic.excluded_message_ids_with_paired(workspace_id)
-                        if excl_ids:
-                            extract_recent = [m for m in recent if m["id"] not in excl_ids]
                     try:
                         extraction = self.provider.extract(
-                            workspace_id, payload.request_id, payload.content, extract_recent, known, config,
+                            workspace_id, payload.request_id, payload.content, recent, known, config,
                             existing_open_loops=pending_loops,
                         )
                         if use_profile:
@@ -422,8 +432,6 @@ class ChatService:
                     context = assembled["context"]
                     if assembled.get("mention_policy") in {"companion", "no_past_mention"}:
                         config = {**config, "mention_policy": assembled["mention_policy"]}
-                    if assembled.get("no_past_context"):
-                        recent = []
                     holistic_debug = {
                         "version": assembled["version"],
                         "reviewed_this_turn": False,
@@ -470,7 +478,7 @@ class ChatService:
                 familiarity = None
                 familiarity_text = ""
                 digital_life_notes = []
-                if workspace["strategy"] != "none" and persona_mode != "v1_calm":
+                if workspace["strategy"] != "none" and persona_mode != "v1_calm" and not current_only:
                     familiarity = self.memory.interaction_profile(workspace_id)
                     familiarity_text = format_familiarity_context(familiarity)
                     if use_profile:
@@ -502,13 +510,16 @@ class ChatService:
                 stance_ids: list[str] = []
                 if (
                     workspace["strategy"] in {"lifecycle", "holistic"}
+                    and not current_only
                     and reply_meta.get("scene") != "identity"
                     and should_extract_stance(text)
                 ):
                     try:
+                        stance_cards = (self.holistic.eligible_cards(workspace_id, self.memory)
+                                        if workspace["strategy"] == "holistic" else self.memory.list(workspace_id))
                         existing_stances = [
                             {k: m[k] for k in ["id", "memory_key", "content", "status"]}
-                            for m in self.memory.list(workspace_id)
+                            for m in stance_cards
                             if m["kind"] == "agent_stance" and m["status"] in {"active", "archived"}
                         ]
                         stance_ext = self.provider.extract_agent_stance(
@@ -590,8 +601,8 @@ class ChatService:
                 if workspace["strategy"] == "holistic":
                     self.holistic.bump_turn(workspace_id)
                     review_mode = "skipped"
-                    rev_reason = "skip_extract" if skip_extract else "not_due"
-                    if not skip_extract:
+                    rev_reason = "current_only" if current_only else ("skip_extract" if skip_extract else "not_due")
+                    if not skip_extract and not current_only:
                         need_rev, rev_reason = self.holistic.should_review(
                             workspace_id,
                             payload.content,
@@ -605,6 +616,15 @@ class ChatService:
                             except ProviderError as exc:
                                 warnings.append("整体复盘未更新：" + str(exc))
                                 review_mode = "failed"
+                    if review_mode in {"sync", "rejected", "failed"}:
+                        if review_mode != "failed":
+                            warnings.extend(self.holistic_review_status(workspace_id)["last_warnings"])
+                        # In synchronous replays the review runs after the first audit snapshot.
+                        debug["calls"] = self.store.rows(
+                            """SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success
+                               FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid""",
+                            (workspace_id, payload.request_id),
+                        )
                     if holistic_debug is not None:
                         holistic_debug["reviewed_this_turn"] = review_mode == "sync"
                         holistic_debug["review_queued"] = review_mode == "background"
@@ -885,11 +905,11 @@ class ChatService:
             if workspace["strategy"] != "holistic":
                 raise ValueError("仅整体认识协同空间（holistic）支持四块复盘整理。")
             config = self.workspace_config(workspace, config_override)
-            state, warnings = self.holistic.review(
-                workspace_id, f"review:{uid()}", self.provider, self.memory, config,
-                reason="manual" if force else "auto",
+            mode = self._schedule_holistic_review(
+                workspace_id, f"review:{uid()}", config, "manual" if force else "auto", sync=True,
             )
-            return {**state, "warnings": warnings}
+            return {**self.holistic.get_state(workspace_id), "review_mode": mode,
+                    "warnings": self.holistic_review_status(workspace_id)["last_warnings"]}
 
     def exclude_holistic_evidence(self, workspace_id: str, message_id: str) -> dict:
         with self.locks[workspace_id]:

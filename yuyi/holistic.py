@@ -1,16 +1,16 @@
-"""v0.5.1 整体认识与卡片协同引擎（Holistic + Card Lifecycle）。
+"""整体认识与卡片协同引擎（Holistic + Card Lifecycle）。
 
 核心设计（四层协同）：
 1. 原始聊天库：保存全部真实原话，作为核实与重算的唯一真相源。
 2. 记忆卡片层：负责时间衰减、自动归档、更正替换（superseded）、撤回（retracted）与拒绝黑名单。
 3. 整体认识层（四块定期复盘）：每条判断都必须逐条绑定真实原话依据（claims + verbatim quotes）；
-   无通过原文校验依据的判断会被服务端直接丢弃，绝不留存错误认识；
+   逐字检查引文，不能保证模型对引文的解释一定正确；
    同时继承底层卡片的衰减、归档与改口变化，避免旧偏见永久滞留。
 4. 场景分级调用与受控自主翻库：
    - minimal（日常寒暄）：仅带极简关系与自我锚点，跳过翻库调用，降低打扰感与开销；
    - focused（轻问答/推荐/临时换口味）：强制隐晦克制（不点破画像），临时要求优先暂停旧习惯；
    - full（深度讨论/自我怀疑/追问旧事）：完整四块 + 受控自主翻库（严守排除/撤回/替代边界）。
-所有额外注入共享 10,000 字符统一动态预算。
+此模块拼装的记忆背景共享 10,000 字符预算，当前会话消息另计。
 """
 from __future__ import annotations
 
@@ -58,21 +58,27 @@ LOOKUP_CUE_RE = re.compile(
     r"上回|上次|那回|那次|去年|前年|上个月|那阵子|曾经|之前|以前|最早|"
     r"发给你|发你的|哪部|哪本|哪家|哪几|叫什么|叫啥|来着|"
     r"遇到.{0,5}问题|踩.{0,3}坑|换掉|放弃|还记得|记得|"
-    r"earlier|last time|why did i|remember|前に話した|覚えている|覚えてる",
+    r"(?:我|自己)(?:又|都)?忘了|想不起来|记不清|earlier|last time|why did i|remember|前に話した|覚えている|覚えてる",
     re.I,
 )
 ASSISTANT_RECALL_RE = re.compile(
-    r"你(?:以前|之前|上次|上回|曾经|那次|去年|最早).{0,8}(?:推荐|说过|提过|聊过|讲过|答过|给过|写过|说)",
+    r"(?:(?:以前|之前|上次|上回|曾经|那次|去年|最早)你|你(?:以前|之前|上次|上回|曾经|那次|去年|最早))"
+    r".{0,8}(?:推荐|说过|提过|聊过|讲过|答过|给过|写过|说)|(?:以前|上次|之前)推荐的|you (?:recommended|suggested|said)|勧めてくれた",
     re.I,
 )
 NO_PAST_CONTEXT_RE = re.compile(
-    r"(?:别|不要|不用)参考.{0,8}(?:以前|之前|过去|旧|历史)|忘了(?:之前|以前|过去)|当我们第一次聊|"
-    r"(?:别|不要)用.{0,6}(?:记忆|历史)|ignore (?:my )?(?:past|history)|don't use (?:my )?(?:past|history)",
+    r"(?:别|不要|不用|不许)(?:参考|使用|考虑|依据|用).{0,8}(?:以前|之前|过去|旧|历史|记忆)|"
+    r"(?:请你?|希望你|麻烦你|你先|你给我)(?:忘掉|忘了|忘记)(?:之前|以前|过去)|"
+    r"(?:^|[。！？,，]\s*)忘掉(?:之前|以前|过去)|当我们第一次聊|"
+    r"(?:只|仅)(?:根据|依据|参考|看|用).{0,5}(?:这段|这句|这条|本文|当前|本轮)|"
+    r"(?:ignore|don['’]t use|do not use) (?:my |the |our )?(?:past|history|previous|earlier)|"
+    r"(?:過去|以前|前の).{0,10}(?:参照|参考に|使わ|使うな).{0,4}(?:ない|ず|な|で)",
     re.I,
 )
 NO_PAST_MENTION_RE = re.compile(
-    r"(?:别|不要|不用)(?:提|聊|说|讲|翻|扯).{0,8}(?:以前|之前|过去|旧事|往事|旧账|历史|经历)|"
-    r"don't mention (?:the )?past",
+    r"(?:别|不要|不用|不想|不许)(?:再|你|再跟我)?(?:提|聊|说|讲|翻|扯|拿).{0,8}(?:以前|之前|过去|旧事|往事|旧账|历史|经历)|"
+    r"(?:don['’]t|do not) (?:mention|bring up|refer to) (?:the |my |our )?(?:past|previous|earlier)|"
+    r"(?:過去|以前|前の).{0,10}(?:持ち出さ|言わ|話さ|触れ)ない",
     re.I,
 )
 VENT_ONLY_RE = re.compile(
@@ -104,7 +110,7 @@ DEEP_SCENE_RE = re.compile(
 REFLECTIVE_SUPPORT_RE = re.compile(
     r"不适合|适不适合|有没有天赋|没.{0,4}天赋|坚持不下来|迷茫|纠结|挫败|卡文|弃坑|怀疑自己|"
     r"(?:写.{0,4}|思路|创作)卡住|怎么看我|有什么变化|和以前|适合读研|读研吗|"
-    r"你觉得我.{0,4}(?:适不适合|是不是|有没有|行不行|能不能|怎么样|变化|坚持)|"
+    r"你觉得我.{0,4}(?:适不适合|是不是(?:不行|太|没|不适合)|有没有(?:天赋|能力|进步)|行不行|怎么样|变化|坚持)|"
     r"我感觉我.{0,6}(?:不适合|不行|坚持|没|总是|老是)",
     re.I,
 )
@@ -203,6 +209,16 @@ def _clean_lookup_terms(text: str) -> list[str]:
     return terms[:6]
 
 
+def past_policy(query: str) -> str:
+    """Separate a request for recall ('我忘了…') from a restriction on this reply."""
+    text = (query or "").strip()
+    if NO_PAST_CONTEXT_RE.search(text):
+        return "current_only"
+    if NO_PAST_MENTION_RE.search(text):
+        return "implicit_only"
+    return "normal"
+
+
 def classify_holistic_scene(
     query: str,
     *,
@@ -213,9 +229,10 @@ def classify_holistic_scene(
     明确拒绝与临时吐槽优先于深层反思；仅对明确寒暄启用 minimal；实体故障不被误判为自我怀疑。
     """
     q = (query or "").strip()
-    if NO_PAST_CONTEXT_RE.search(q):
+    policy = past_policy(q)
+    if policy == "current_only":
         return "focused", "用户明确要求本轮不参考过去信息，已关闭历史上下文注入"
-    if NO_PAST_MENTION_RE.search(q):
+    if policy == "implicit_only":
         return "focused", "用户明确要求本轮不提以前的事，只针对眼前问题自然回应"
     if VENT_ONLY_RE.search(q) or temp_override:
         return "focused", "当前为吐槽或临时要求，优先接住眼前状态并暂停旧习惯"
@@ -543,13 +560,15 @@ class HolisticEngine:
         valid_message_ids: set[str] | None = None,
     ) -> list[dict]:
         """返回对整体认识与自主翻库合规的底层卡片：统一封堵被排除用户原话及配对助手回复衍生的卡片（含 agent_stance）。"""
-        excluded_all, _, all_rows = self._blocked_message_sets(workspace_id)
+        excluded_all, blocked, all_rows = self._blocked_message_sets(workspace_id)
         source_map = self._card_source_map(workspace_id)
         existing_msg_ids = {r["id"] for r in all_rows}
         edited_ids = {
             r["memory_id"]
             for r in self.store.rows(
-                "SELECT DISTINCT memory_id FROM memory_changes WHERE workspace_id=? AND action='user_edited' AND memory_id IS NOT NULL",
+                """SELECT DISTINCT memory_id FROM memory_changes
+                   WHERE workspace_id=? AND action='user_edited' AND memory_id IS NOT NULL
+                     AND json_type(after_json, '$.content')='text'""",
                 (workspace_id,),
             )
         }
@@ -561,11 +580,17 @@ class HolisticEngine:
             src_ids = source_map.get(card["id"], set())
             if src_ids and not (src_ids & existing_msg_ids):
                 continue
-            if src_ids & excluded_all:
-                # Preserve user's explicit manual edits only if independent non-excluded sources remain.
-                remaining_valid = (src_ids - excluded_all) & existing_msg_ids
-                if not (card["id"] in edited_ids and remaining_valid):
+            # A source can support the topic without supporting every detail of a
+            # merged card. Keep valid raw messages searchable, not the old summary.
+            if card["id"] in edited_ids:
+                # Manual replacement text supersedes its quotes. A metadata edit
+                # alone never qualifies. attach_recall_quotes also skips rewrites.
+                if src_ids and not ((src_ids - excluded_all) & existing_msg_ids):
                     continue
+            elif src_ids & (excluded_all | blocked) or (
+                valid_message_ids is not None and src_ids - valid_message_ids
+            ):
+                continue
             result.append(card)
         return result
 
@@ -848,7 +873,7 @@ class HolisticEngine:
         check_guard: bool = False,
     ) -> tuple[dict, list[str], str]:
         """对复盘输出按实时数据库消息做全量逐字核验（单条含残缺或假引文即整条丢弃），精确保留并发新轮数。
-        返回 (state, warnings, outcome)，其中 outcome 为 'applied' 或 'discarded_stale'。
+        返回 (state, warnings, outcome)，区分应用、过期和核验全失败。
         """
         warnings: list[str] = []
         if check_guard:
@@ -931,6 +956,7 @@ class HolisticEngine:
                             "scope": (claim.scope or "").strip(),
                             "card_ids": linked_cards,
                         })
+            all_rejected = not verified_claims
             rendered = _render_blocks_from_claims(verified_claims)
             u_txt = rendered["user_model"]
             r_txt = rendered["relationship_model"]
@@ -980,10 +1006,20 @@ class HolisticEngine:
                 if raw_blocks[sec] and (sec in section_had_rejected or (sec not in newly_verified_sections and not unchanged_prior)):
                     warnings.append(f"整体复盘拦截了缺少有效新依据或含畸形/假引文的 {sec} 判断，未写入整体认识。")
                     raw_blocks[sec] = "" if state["dirty"] else prior.get(sec, "")
+            all_rejected = bool(warnings) and not (newly_verified_sections - section_had_rejected)
             u_txt = raw_blocks["user_model"]
             r_txt = raw_blocks["relationship_model"]
             s_txt = raw_blocks["self_model"]
             d_txt = raw_blocks["recent_digest"]
+
+        # Deliberately empty output can retire old observations. A batch with
+        # only invalid claims must not advance the cursor or restore dirty data.
+        if all_rejected:
+            warnings.append("本次复盘没有通过核验的判断，保留当前有效状态和待复盘消息。")
+            with self.store.connect() as db:
+                self.store.log(db, workspace_id, None, "holistic_review_rejected",
+                               "引文核验未通过", None, {"reason": reason}, at)
+            return self.get_state(workspace_id), warnings, "rejected"
 
         max_rowid = max(m["rowid"] for m in prepared_msgs)
         # P1 FIX (Item G): Preserve turns that arrived concurrently AFTER this snapshot's max_rowid!
@@ -1080,7 +1116,7 @@ class HolisticEngine:
         cards = self.eligible_cards(
             workspace_id, memory_engine, include_archived=True, valid_message_ids=valid_ids,
         )
-        memory_engine.attach_recall_quotes(workspace_id, cards)
+        memory_engine.attach_recall_quotes(workspace_id, cards, allowed_message_ids=valid_ids)
 
         scored: list[tuple[float, dict]] = []
         seen_keys: set[str] = set()
@@ -1176,7 +1212,7 @@ class HolisticEngine:
     ) -> dict:
         """场景门控 + AI 自主判断是否需要翻查历史数据库；明确拒绝/寒暄/纯新推荐跳过翻库，过去追问一律放行。"""
         q_str = query or ""
-        if NO_PAST_CONTEXT_RE.search(q_str) or NO_PAST_MENTION_RE.search(q_str):
+        if past_policy(q_str) != "normal":
             return {
                 "need_lookup": False,
                 "queries": [],
@@ -1281,8 +1317,9 @@ class HolisticEngine:
     ) -> dict:
         """在 10,000 字符统一动态预算内，按对话场景分级拼装上下文；明确拒绝优先且表达指令仅在 persona.py 单点定义。"""
         q_str = query or ""
-        no_past_context = bool(NO_PAST_CONTEXT_RE.search(q_str))
-        no_past_mention = bool(NO_PAST_MENTION_RE.search(q_str))
+        policy = past_policy(q_str)
+        no_past_context = policy == "current_only"
+        no_past_mention = policy == "implicit_only"
         vent_only = bool(VENT_ONLY_RE.search(q_str))
         temp_override = bool(TEMP_RELAX_RE.search(q_str) or vent_only)
         has_hits = bool(lookup.get("hits"))
