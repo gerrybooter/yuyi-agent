@@ -1072,7 +1072,7 @@ async function loadMemories() {
   }
   $('#memoryCount').textContent = state.memories.filter((item) => item.status === 'active').length;
   renderMemories();
-  if (state.view === 'memories') await Promise.all([loadProfile(), loadHolistic()]);
+  await Promise.all([loadProfile(), loadHolistic()]);
 }
 
 let profileSeq = 0;
@@ -1080,8 +1080,10 @@ async function loadProfile() {
   const seq = ++profileSeq;
   const wid = state.workspace.id;
   const panel = $('#profilePanel');
-  panel.hidden = true;
-  if (state.workspace.strategy !== 'lifecycle') return;
+  if (state.workspace.strategy !== 'lifecycle') {
+    panel.hidden = true;
+    return;
+  }
   const data = await api(path('/profile'));
   if (state.workspace?.id !== wid || seq !== profileSeq) return;
   panel.hidden = false;
@@ -1151,8 +1153,10 @@ async function loadHolistic() {
   const wid = state.workspace.id;
   const panel = $('#holisticPanel');
   if (!panel) return;
-  panel.hidden = true;
-  if (state.workspace.strategy !== 'holistic') return;
+  if (state.workspace.strategy !== 'holistic') {
+    panel.hidden = true;
+    return;
+  }
   const data = await api(path('/holistic'));
   if (state.workspace?.id !== wid || seq !== holisticSeq) return;
   panel.hidden = false;
@@ -1773,7 +1777,7 @@ for (const id of ['appearanceButton', 'emojiToggle']) {
     }
   });
 }
-for (const emoji of ['😂','🥹','🙃','😭','😎','🫠','😴','👀','🤝','👍','🫶','🎧','💙','✨','🎉','☕','🍜','🐱']) {
+for (const emoji of ['😂','😊','🙃','😭','😎','😅','😴','👀','🤝','👍','🤗','🎧','💙','✨','🎉','☕','🍜','🐱']) {
   const button = el('button', emoji);
   button.type = 'button';
   button.addEventListener('click', () => {
