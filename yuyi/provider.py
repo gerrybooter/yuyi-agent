@@ -588,6 +588,7 @@ class Provider:
             timeline_footprints=timeline_footprints,
             digital_life_notes=digital_life_notes,
             now_iso=now_iso,
+            mention_policy=config.get("mention_policy", "restrained"),
         )
         raw = self.complete(workspace_id, request_id, "reply", messages, config)
         reply_text = strip_accidental_tags(raw)

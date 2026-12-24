@@ -4,7 +4,7 @@
 
 **When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.1 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.2 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
 
 ![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
@@ -46,6 +46,12 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 - Repeated retrieval never strengthens an item. Automatic reinforcement requires a new source at least 12 hours after the previous independent one. Three distinct episodes on a topic, spaced at least 12 hours apart, may form an impression. These are engineering heuristics.
 - The long-term block is capped at 6,000 UTF-8 bytes. It can include implicit communication preferences, broad familiar topics, specific events and prior assistant views. A non-habit card normally cools down for up to three turns within two hours in the same conversation. Selection does not prove that the model mentioned a memory. Recent messages and optional timeline summaries have separate limits.
 - Editing, withdrawing or deleting a source episode invalidates dependent impressions. The remaining evidence can be reconsidered during a later chat. Archiving retains the record. Deleting a card leaves the original conversation and historical debug snapshots. Deleting a session removes that conversation and invalidates its derived impressions. This is not a guarantee of erasure from other conversations, exports, backups or provider logs.
+
+### What changed in 0.5.2
+
+- **Colloquial recall & strict greeting classification (`yuyi/holistic.py`)**: Restricted the `minimal` tier strictly to explicit greetings and short acknowledgments so substantive short messages (such as milestone news or self-doubt) never downgrade to minimal, and expanded colloquial recall detection so everyday phrasings (like `"我为啥不用纸质手账了？"`) reach Agentic DB Lookup cleanly.
+- **Atomic claim verification & full exclusion isolation (`yuyi/holistic.py`, `yuyi/service.py`)**: Every quote attached to a claim must pass verbatim verification—if even one quote fails, the entire claim is dropped (and legacy flat responses cannot borrow stale evidence across edits). Excluding a user message also blocks its paired assistant reply from re-entering reviews, retracted card text never appears in lifecycle notices, and regenerating a cited assistant reply (`retry_turn`) immediately invalidates stale holistic blocks.
+- **Balanced companion mention policy & non-blocking background review (`yuyi/persona.py`, `yuyi/service.py`, `yuyi/app.py`)**: Added a dedicated `COMPANION_MENTION_POLICY` for self-doubt and reflective turns in `holistic` spaces (allowing natural mention of one concrete prior experience as friend-style counter-evidence while keeping recommendations implicit and `lifecycle` unchanged). Routine live reviews now run asynchronously in a background thread after the reply returns (with race-condition guards) so users never wait on 30-second periodic consolidations.
 
 ### What changed in 0.5.1
 
@@ -103,7 +109,7 @@ Optional live replay uses saved model credentials, sends synthetic data to confi
 ~~~powershell
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --live --max-calls 60 --seed 42
 .\.venv\Scripts\python.exe scripts/compare_profiles.py --live --max-calls 32 --seed 42
-.\.venv\Scripts\python.exe scripts/compare_holistic.py --live --max-calls 92 --seed 42
+.\.venv\Scripts\python.exe scripts/compare_holistic.py --live --max-calls 96 --seed 42
 ~~~
 
 Synthetic checks establish how the implementation behaves. They do not establish a human preference or an improvement in long-term interaction.

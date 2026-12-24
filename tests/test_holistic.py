@@ -323,3 +323,267 @@ def test_non_holistic_workspace_rejects_holistic_review(client, strategy):
     root = f"/api/workspaces/{ws['id']}"
     assert client.get(f"{root}/holistic").json()["enabled"] is False
     assert client.post(f"{root}/holistic/review", json={"force": True}).status_code == 400
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "你还记得我最早为什么换掉原来那套纸质手账法吗？",
+        "我为什么不用纸质手账了？",
+        "我为啥不用纸质手账了？",
+        "手账那会儿为啥换掉的？",
+        "我记手账遇到了什么问题？",
+    ],
+)
+def test_holistic_colloquial_recall_variants_all_trigger_lookup(client, query):
+    """P0 regression (Codex v0.5.2): all colloquial recall phrasings MUST reach lookup and recover Day 0."""
+    ws = client.post("/api/workspaces", json={"name": "口语翻库", "strategy": "holistic"}).raise_for_status().json()
+    wid = ws["id"]
+    root = f"/api/workspaces/{wid}"
+    sid0 = client.get(f"{root}/sessions").json()[0]["id"]
+    send(client, root, sid0, "今天顺手把原来那套按颜色分类的纸质手账法换掉了，每次抄写太耗时，翻找旧笔记也老对不上日期。")
+    client.post(f"{root}/maintenance", json={"advance_days": 95}).raise_for_status()
+    client.post(f"{root}/holistic/review", json={"force": True}).raise_for_status()
+
+    sid1 = client.post(f"{root}/sessions", json={"title": "口语追问"}).json()["id"]
+    res = send(client, root, sid1, query)
+    lk = res["debug"]["holistic"]["lookup"]
+    assert lk["need_lookup"] is True, f"Failed to trigger lookup for: {query}"
+    assert any("纸质手账" in h["content"] for h in lk["hits"]), f"Failed to recover notebook note for: {query}"
+
+
+@pytest.mark.parametrize(
+    "utterance",
+    [
+        "我拿到录取了！",
+        "我又没考过",
+        "我是不是不适合写东西",
+        "我又卡住了",
+        "我到底适不适合写小说？",
+    ],
+)
+def test_holistic_substantive_short_utterances_never_downgrade_to_minimal(client, utterance):
+    """P0 regression (Codex v0.5.2): only true greetings use minimal; real life/emotion lines MUST NOT."""
+    from yuyi.holistic import classify_holistic_scene
+
+    tier, _ = classify_holistic_scene(utterance)
+    assert tier != "minimal", f"Misclassified as minimal: {utterance}"
+    assert tier == "full"
+
+
+def test_holistic_mixed_real_and_fake_quote_drops_entire_claim_and_blocks_flat_borrowing(tmp_path):
+    """P0 regression (Codex v0.5.2): mixing 1 real quote + 1 fake quote MUST drop the ENTIRE claim."""
+    stage = {"mode": "seed"}
+
+    def mock(req):
+        body = json.loads(req.content)
+        sys_msg = body["messages"][0]["content"]
+        if "定期复盘整理模块" in sys_msg:
+            payload = json.loads(body["messages"][-1]["content"])
+            real_msg = next(m for m in payload["recent_dialogue_messages"] if m["role"] == "user")
+            if stage["mode"] == "seed":
+                out = {
+                    "claims": [
+                        {
+                            "section": "user_model",
+                            "text": "午饭吃了鸡蛋。",
+                            "quotes": [{"message_id": real_msg["id"], "quote": "鸡蛋"}],
+                        }
+                    ]
+                }
+            elif stage["mode"] == "mixed_claims":
+                out = {
+                    "claims": [
+                        {
+                            "section": "user_model",
+                            "text": "用户今天吃了鸡蛋，而且讨厌所有电影。",
+                            "quotes": [
+                                {"message_id": real_msg["id"], "quote": "鸡蛋"},
+                                {"message_id": real_msg["id"], "quote": "我讨厌电影"},
+                            ],
+                        }
+                    ]
+                }
+            else:
+                # Legacy flat mode trying to smuggle hallucinated text by borrowing prior valid evidence
+                out = {
+                    "user_model": "用户今天吃了鸡蛋，而且讨厌所有电影。",
+                    "relationship_model": "",
+                    "self_model": "",
+                    "recent_digest": "",
+                    "evidence": [],
+                }
+            content = json.dumps(out, ensure_ascii=False)
+        elif "回忆检索决策器" in sys_msg:
+            content = json.dumps({"need_lookup": False, "queries": [], "reason": "mock"}, ensure_ascii=False)
+        elif "response_format" in body:
+            content = json.dumps({"memories": [], "open_loops": []}, ensure_ascii=False)
+        else:
+            content = "挺清淡的。"
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(mock))) as c:
+        c.put("/api/settings", json={"provider": "api", "model": "mock-model"}).raise_for_status()
+        ws = c.post("/api/workspaces", json={"name": "原子核验", "strategy": "holistic"}).raise_for_status().json()
+        wid = ws["id"]
+        root = f"/api/workspaces/{wid}"
+        sid = c.get(f"{root}/sessions").json()[0]["id"]
+        send(c, root, sid, "今天午饭吃的鸡蛋。")
+
+        # Seed valid v1 state
+        stage["mode"] = "seed"
+        v1 = c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status().json()
+        assert "鸡蛋" in v1["user_model"]
+
+        # Mixed 1 real + 1 fake quote -> entire tainted claim MUST be dropped!
+        stage["mode"] = "mixed_claims"
+        v2 = c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status().json()
+        assert "讨厌所有电影" not in v2["user_model"]
+        assert v2["user_model"] == ""
+
+        # Re-seed v1, then try legacy flat smuggling without new verified evidence -> blocked!
+        stage["mode"] = "seed"
+        c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status()
+        stage["mode"] = "flat_borrow"
+        v3 = c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status().json()
+        assert "讨厌所有电影" not in v3["user_model"]
+
+
+def test_holistic_exclusion_blocks_paired_assistant_reply_and_retract_hides_notice(tmp_path):
+    """P0 regression (Codex v0.5.2):
+    1. Excluding user message MUST also exclude its paired assistant reply from review inputs.
+    2. Retracted card old_content MUST NOT enter recent_lifecycle_notices.
+    3. Regenerating (retry_turn) a cited assistant reply MUST invalidate stale holistic_state.
+    """
+    seen_review_payloads = []
+
+    def mock(req):
+        body = json.loads(req.content)
+        sys_msg = body["messages"][0]["content"]
+        if "定期复盘整理模块" in sys_msg:
+            payload = json.loads(body["messages"][-1]["content"])
+            seen_review_payloads.append(payload)
+            asst_msgs = [m for m in payload["recent_dialogue_messages"] if m["role"] == "assistant"]
+            user_msgs = [m for m in payload["recent_dialogue_messages"] if m["role"] == "user"]
+            claims = []
+            if user_msgs:
+                claims.append({
+                    "section": "user_model",
+                    "text": "近期聊了日常。",
+                    "quotes": [{"message_id": user_msgs[-1]["id"], "quote": user_msgs[-1]["content"][:6]}],
+                })
+            if asst_msgs:
+                claims.append({
+                    "section": "self_model",
+                    "text": "回应了对方的话题。",
+                    "quotes": [{"message_id": asst_msgs[-1]["id"], "quote": asst_msgs[-1]["content"][:6]}],
+                })
+            content = json.dumps({"claims": claims}, ensure_ascii=False)
+        elif "回忆检索决策器" in sys_msg:
+            content = json.dumps({"need_lookup": False, "queries": [], "reason": "mock"}, ensure_ascii=False)
+        elif "response_format" in body:
+            text = json.loads(body["messages"][-1]["content"]).get("user_message", "")
+            if "星砂影院" in text:
+                content = json.dumps({
+                    "memories": [{
+                        "operation": "add", "kind": "episode", "key": "cinema_visit",
+                        "content": "上次去星砂影院看了场午夜电影", "quote": "星砂影院",
+                        "importance": 0.7, "topics": ["电影"],
+                    }],
+                    "open_loops": [],
+                }, ensure_ascii=False)
+            else:
+                content = json.dumps({"memories": [], "open_loops": []}, ensure_ascii=False)
+        else:
+            user_q = body["messages"][-1]["content"]
+            content = "星砂影院午夜场挺有气氛的。" if "星砂影院" in user_q else "这是另一段普通对话回复。"
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(mock))) as c:
+        c.put("/api/settings", json={"provider": "api", "model": "mock-model"}).raise_for_status()
+        ws = c.post("/api/workspaces", json={"name": "隔离全链路", "strategy": "holistic"}).raise_for_status().json()
+        wid = ws["id"]
+        root = f"/api/workspaces/{wid}"
+        sid = c.get(f"{root}/sessions").json()[0]["id"]
+        send(c, root, sid, "上次去星砂影院看了场午夜电影，印象特别深。")
+        t2 = send(c, root, sid, "今天天气挺好的，散了会儿步。")
+        c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status()
+
+        # 1. Exclude cinema user message -> paired assistant reply ("星砂影院午夜场...") MUST NOT reach next review!
+        st = c.app.state.store
+        cinema_msg = st.one("SELECT id FROM messages WHERE workspace_id=? AND content LIKE '%星砂影院%' AND role='user'", (wid,))
+        c.delete(f"{root}/holistic/evidence/{cinema_msg['id']}").raise_for_status()
+        seen_review_payloads.clear()
+        c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status()
+        assert seen_review_payloads
+        assert "星砂影院" not in json.dumps(seen_review_payloads[-1], ensure_ascii=False)
+
+        # 2. Retracting a card MUST NOT leak its old_content in recent_lifecycle_notices!
+        cards = c.get(f"{root}/memories").json()
+        if cards:
+            c.patch(f"{root}/memories/{cards[0]['id']}", json={"status": "retracted"}).raise_for_status()
+            seen_review_payloads.clear()
+            c.post(f"{root}/holistic/review", json={"force": True}).raise_for_status()
+            assert "星砂影院" not in json.dumps(seen_review_payloads[-1]["recent_lifecycle_notices"], ensure_ascii=False)
+
+        # 3. Retrying/regenerating a cited assistant reply MUST clear stale holistic_state & mark dirty!
+        before_retry = c.get(f"{root}/holistic").json()
+        assert before_retry["self_model"] != ""
+        c.post(f"{root}/sessions/{sid}/turns/{t2['turn_id']}/retry").raise_for_status()
+        # Wait if background rebuild ran, or check that old assistant message id is gone from evidence
+        c.app.state.service.wait_holistic_review(wid, timeout=5.0)
+        after_retry = c.get(f"{root}/holistic").json()
+        assert all(ev["message_id"] != t2["message"]["id"] for ev in after_retry["evidence"])
+
+
+def test_holistic_background_review_does_not_block_reply_and_companion_policy_fires(tmp_path):
+    """P1 regression (Codex v0.5.2):
+    1. Routine live review runs in background after reply returns (review_mode == 'background').
+    2. Self-doubt query activates mention_policy == 'companion'.
+    """
+    seen_system_prompts = []
+
+    def mock(req):
+        body = json.loads(req.content)
+        sys_msg = body["messages"][0]["content"]
+        if "定期复盘整理模块" in sys_msg:
+            payload = json.loads(body["messages"][-1]["content"])
+            u = next(m for m in payload["recent_dialogue_messages"] if m["role"] == "user")
+            content = json.dumps({
+                "claims": [{
+                    "section": "user_model",
+                    "text": "后台复盘写入的观察。",
+                    "quotes": [{"message_id": u["id"], "quote": u["content"][:6]}],
+                }]
+            }, ensure_ascii=False)
+        elif "回忆检索决策器" in sys_msg:
+            content = json.dumps({"need_lookup": False, "queries": [], "reason": "mock"}, ensure_ascii=False)
+        elif "response_format" in body:
+            content = json.dumps({"memories": [], "open_loops": []}, ensure_ascii=False)
+        else:
+            seen_system_prompts.append(sys_msg)
+            content = "自然的朋友回应。"
+        return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(mock))) as c:
+        c.put("/api/settings", json={"provider": "api", "model": "mock-model"}).raise_for_status()
+        ws = c.post("/api/workspaces", json={"name": "后台复盘测试", "strategy": "holistic"}).raise_for_status().json()
+        wid = ws["id"]
+        root = f"/api/workspaces/{wid}"
+        sid = c.get(f"{root}/sessions").json()[0]["id"]
+        # Send 5 turns -> 5th turn schedules background holistic review AFTER reply!
+        last = None
+        for i in range(5):
+            last = send(c, root, sid, f"第 {i + 1} 轮测试记录一下日常进展，慢慢摸索节奏。")
+        assert last["debug"]["holistic"]["review_mode"] == "background"
+        c.app.state.service.wait_holistic_review(wid, timeout=5.0)
+        hs = c.get(f"{root}/holistic").json()
+        assert hs["version"] >= 1
+        assert "后台复盘写入的观察" in hs["user_model"]
+
+        # Self-doubt query activates companion mention policy!
+        doubt = send(c, root, sid, "老是卡文写不出来，你说我是不是根本没写故事的天赋？")
+        assert doubt["debug"]["holistic"]["mention_policy"] == "companion"
+        assert "朋友式自然回应" in doubt["debug"]["memory_context"]
+        assert "不要只给泛泛的通用安慰" in seen_system_prompts[-1]
+

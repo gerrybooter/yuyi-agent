@@ -55,6 +55,75 @@ class ChatService:
         self.timeline = TimelineEngine(store)
         self.digital_life = DigitalLifeEngine(store)
         self.locks = defaultdict(threading.RLock)
+        self._holistic_meta_lock = threading.Lock()
+        self._holistic_threads: dict[str, threading.Thread] = {}
+        self._holistic_reviewing: set[str] = set()
+
+    def is_holistic_reviewing(self, workspace_id: str) -> bool:
+        with self._holistic_meta_lock:
+            return workspace_id in self._holistic_reviewing
+
+    def wait_holistic_review(self, workspace_id: str, timeout: float = 60.0) -> None:
+        with self._holistic_meta_lock:
+            thread = self._holistic_threads.get(workspace_id)
+        if thread and thread.is_alive():
+            thread.join(timeout=timeout)
+
+    def _schedule_holistic_review(
+        self,
+        workspace_id: str,
+        request_id: str,
+        config: dict,
+        reason: str,
+        *,
+        sync: bool = False,
+    ) -> str:
+        """在回复完成后触发整体复盘：demo 或评测模式同步执行，真模型日常聊天转后台非阻塞线程。"""
+        if sync or config.get("provider") == "demo" or config.get("sync_holistic_review"):
+            with self.locks[workspace_id]:
+                self.holistic.review(
+                    workspace_id, request_id, self.provider, self.memory, config, reason=reason,
+                )
+            return "sync"
+
+        with self._holistic_meta_lock:
+            if workspace_id in self._holistic_reviewing:
+                return "already_running"
+            self._holistic_reviewing.add(workspace_id)
+
+        cfg_copy = dict(config)
+        req_id = f"{request_id}-bgrev"
+
+        def _worker():
+            try:
+                with self.locks[workspace_id]:
+                    prepared = self.holistic.prepare_review_inputs(workspace_id, self.memory)
+                if not prepared:
+                    return
+                output = self.provider.review_holistic(
+                    workspace_id,
+                    req_id,
+                    prepared["prior"],
+                    prepared["target_msgs"],
+                    prepared["enriched_cards"],
+                    cfg_copy,
+                    lifecycle_notices=prepared["lifecycle_notices"],
+                )
+                with self.locks[workspace_id]:
+                    self.holistic.apply_review_output(
+                        workspace_id, prepared, output, reason=reason, check_guard=True,
+                    )
+            except Exception:
+                pass
+            finally:
+                with self._holistic_meta_lock:
+                    self._holistic_reviewing.discard(workspace_id)
+
+        thread = threading.Thread(target=_worker, name=f"holistic-rev-{workspace_id[:8]}", daemon=True)
+        with self._holistic_meta_lock:
+            self._holistic_threads[workspace_id] = thread
+        thread.start()
+        return "background"
 
     def workspace_config(self, workspace, override=None):
         config = override or self.settings.snapshot()
@@ -241,27 +310,9 @@ class ChatService:
                             (workspace_id, at),
                         )
                     )
-                    need_rev, rev_reason = self.holistic.should_review(
-                        workspace_id,
-                        payload.content,
-                        exclude_message_id=message_id,
-                        corrected=corrected_this_turn,
-                    )
-                    reviewed_this_turn = False
-                    if need_rev:
-                        try:
-                            h_state, rev_warnings = self.holistic.review(
-                                workspace_id, payload.request_id, self.provider, self.memory, config,
-                                exclude_message_id=message_id, reason=rev_reason,
-                            )
-                            warnings += rev_warnings
-                            reviewed_this_turn = True
-                        except ProviderError as exc:
-                            warnings.append("整体复盘未更新：" + str(exc))
-                            h_state = self.holistic.get_state(workspace_id)
-                    else:
-                        h_state = self.holistic.get_state(workspace_id)
-
+                    # P1-2 (v0.5.2): Never block the reply for 30+ seconds waiting on routine review!
+                    # Stale blocks are already synchronously cleared inside the DB on deletion/retraction/correction.
+                    h_state = self.holistic.get_state(workspace_id)
                     lookup_info = self.holistic.decide_and_lookup(
                         workspace_id, payload.request_id, payload.content, h_state, recent,
                         self.provider, self.memory, config, exclude_message_id=message_id,
@@ -272,12 +323,16 @@ class ChatService:
                         active_cards=active_cards, exclude_message_id=message_id,
                     )
                     context = assembled["context"]
+                    if assembled.get("mention_policy") == "companion":
+                        config = {**config, "mention_policy": "companion"}
                     holistic_debug = {
                         "version": assembled["version"],
-                        "reviewed_this_turn": reviewed_this_turn,
-                        "review_reason": rev_reason,
+                        "reviewed_this_turn": False,
+                        "review_mode": "pending_check",
+                        "review_reason": "pending_check",
                         "scene_tier": assembled["scene_tier"],
                         "scene_reason": assembled["scene_reason"],
+                        "mention_policy": assembled["mention_policy"],
                         "total_chars": assembled["total_chars"],
                         "budget_limit": assembled["budget_limit"],
                         "budget_used": assembled["budget_used"],
@@ -434,6 +489,28 @@ class ChatService:
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
                 if workspace["strategy"] == "holistic":
                     self.holistic.bump_turn(workspace_id)
+                    review_mode = "skipped"
+                    rev_reason = "skip_extract" if skip_extract else "not_due"
+                    if not skip_extract:
+                        need_rev, rev_reason = self.holistic.should_review(
+                            workspace_id,
+                            payload.content,
+                            corrected=corrected_this_turn,
+                        )
+                        if need_rev:
+                            try:
+                                review_mode = self._schedule_holistic_review(
+                                    workspace_id, payload.request_id, config, rev_reason,
+                                )
+                            except ProviderError as exc:
+                                warnings.append("整体复盘未更新：" + str(exc))
+                                review_mode = "failed"
+                    if holistic_debug is not None:
+                        holistic_debug["reviewed_this_turn"] = review_mode in {"sync", "background"}
+                        holistic_debug["review_mode"] = review_mode
+                        holistic_debug["review_reason"] = rev_reason
+                        with self.store.connect() as db:
+                            db.execute("UPDATE turns SET debug_json=? WHERE id=?", (dumps(debug), turn_id))
                 message = self.store.one("SELECT * FROM messages WHERE id=?", (response_id,))
                 return {"message": message, "debug": debug, "turn_id": turn_id, "cached": False}
             except ProviderError:
@@ -485,6 +562,12 @@ class ChatService:
                             (workspace_id, session_id, old_asst["created_at"]),
                         )
                     db.execute("DELETE FROM messages WHERE workspace_id=? AND id=?", (workspace_id, old_assistant_id))
+                    # P0 FIX (v0.5.2): If holistic_state cited the deleted assistant reply (e.g. in self_model), clear stale blocks!
+                    hrow = db.execute("SELECT evidence_json FROM holistic_state WHERE workspace_id=?", (workspace_id,)).fetchone()
+                    if hrow and old_assistant_id in (hrow["evidence_json"] or ""):
+                        self.holistic.mark_dirty(
+                            db, workspace_id, {old_assistant_id}, clear_stale=True, at=self.store.now(workspace_id),
+                        )
                 db.execute("UPDATE messages SET request_id=? WHERE id=?", (new_req_id, user_msg["id"]))
             return self.chat(
                 workspace_id,

@@ -155,6 +155,7 @@ def main():
             proactive_enabled=False,
             digital_life_enabled=False,
             llm_memory_selector=False,
+            sync_holistic_review=True,
         )
         budget = SharedBudget(args.max_calls if args.live else 0)
         runs = {}
