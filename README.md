@@ -4,7 +4,7 @@
 
 **When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.5.1 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine.
 
 ![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
@@ -46,6 +46,12 @@ Offline replies use fixed rules. For live chat, leave the sample workspace and c
 - Repeated retrieval never strengthens an item. Automatic reinforcement requires a new source at least 12 hours after the previous independent one. Three distinct episodes on a topic, spaced at least 12 hours apart, may form an impression. These are engineering heuristics.
 - The long-term block is capped at 6,000 UTF-8 bytes. It can include implicit communication preferences, broad familiar topics, specific events and prior assistant views. A non-habit card normally cools down for up to three turns within two hours in the same conversation. Selection does not prove that the model mentioned a memory. Recent messages and optional timeline summaries have separate limits.
 - Editing, withdrawing or deleting a source episode invalidates dependent impressions. The remaining evidence can be reconsidered during a later chat. Archiving retains the record. Deleting a card leaves the original conversation and historical debug snapshots. Deleting a session removes that conversation and invalidates its derived impressions. This is not a guarantee of erasure from other conversations, exports, backups or provider logs.
+
+### What changed in 0.5.1
+
+- **Grounded claims & strict exclusion boundaries (`yuyi/holistic.py`, `yuyi/models.py`, `yuyi/memory.py`)**: Holistic reviews now output per-claim objects (`claims`) where each claim is bound directly to 1–3 verbatim message quotes; any claim whose quotes fail verbatim verification is dropped before storage (and legacy flat responses without verified section evidence are also blocked). Excluding a message now blocks both the raw message and cards derived from it across reviews and lookups, while retracting or superseding one card blocks only that card's source messages instead of wiping unrelated earlier history.
+- **Card lifecycle inheritance & scene-tiered context (`minimal` / `focused` / `full`)**: Periodic reviews receive card strength, age, archived status, and recent revision notices so decayed trivia fades out of Block ④ and revised habits supersede outdated claims. Context injection adapts to the turn: greetings (`minimal`) skip heavy user blocks and lookup calls, recommendations (`focused`) enforce implicitness restraint and suspend past habits on temporary overrides, and deep reflection or recall queries (`full`) use all four blocks plus controlled DB lookup.
+- **Uncontaminated 95-day comparison benchmark**: Replaced domain-hinted prompts with general epistemic rules, fixed `--max-calls` in `scripts/compare_holistic.py` to enforce a strict shared budget across strategies, and updated `experiments/holistic_eval.json` to a 95-day 12-session benchmark testing zero-film-mention cross-topic transfer, true archived Day 0 lookup, unhinted counter-evidence, and belief revision.
 
 ### What changed in 0.5.0
 
@@ -97,7 +103,7 @@ Optional live replay uses saved model credentials, sends synthetic data to confi
 ~~~powershell
 .\.venv\Scripts\python.exe scripts/compare_strategies.py --live --max-calls 60 --seed 42
 .\.venv\Scripts\python.exe scripts/compare_profiles.py --live --max-calls 32 --seed 42
-.\.venv\Scripts\python.exe scripts/compare_holistic.py --live --max-calls 44 --seed 42
+.\.venv\Scripts\python.exe scripts/compare_holistic.py --live --max-calls 92 --seed 42
 ~~~
 
 Synthetic checks establish how the implementation behaves. They do not establish a human preference or an improvement in long-term interaction.

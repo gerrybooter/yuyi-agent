@@ -1496,15 +1496,18 @@ async function loadResearch() {
   if (debug?.holistic) {
     const h = debug.holistic;
     const lk = h.lookup || {};
+    const tierLabel = tr('holistic_scene_' + (h.scene_tier || 'full'));
     $('#profileReason').hidden = false;
     $('#profileReason').textContent = lk.need_lookup
       ? tr('holistic_reason_lookup', {
+          tier: tierLabel,
           hits: (lk.hits || []).length,
           queries: (lk.queries || []).join(' / ') || '-',
           used: h.total_chars,
           total: h.budget_limit,
         })
       : tr(h.temp_override ? 'holistic_reason_override' : 'holistic_reason_direct', {
+          tier: tierLabel,
           used: h.total_chars,
           total: h.budget_limit,
         });

@@ -621,6 +621,8 @@ class Provider:
         messages: list[dict],
         cards: list[dict],
         config: dict,
+        *,
+        lifecycle_notices: list[dict] | None = None,
     ) -> HolisticReviewOutput:
         if config["provider"] == "demo":
             return demo_review_holistic(prior_state, messages, cards)
@@ -629,6 +631,17 @@ class Provider:
                 k: prior_state.get(k, "")
                 for k in ("user_model", "relationship_model", "self_model", "recent_digest")
             },
+            "existing_verified_evidence": [
+                {
+                    "section": ev.get("section", "user_model"),
+                    "message_id": ev.get("message_id", ""),
+                    "date": str(ev.get("created_at") or "")[:10],
+                    "quote": str(ev.get("quote") or "")[:200],
+                    "claim": str(ev.get("claim") or "")[:120],
+                }
+                for ev in (prior_state.get("evidence") or [])[:16]
+                if ev.get("message_id") and ev.get("quote")
+            ],
             "recent_dialogue_messages": [
                 {
                     "id": m["id"],
@@ -640,14 +653,18 @@ class Provider:
             ],
             "card_lifecycle_snapshot": [
                 {
+                    "id": c["id"],
                     "kind": c["kind"],
                     "status": c["status"],
                     "date": c["created_at"][:10],
+                    "age_days": c.get("age_days"),
+                    "strength": c.get("current_strength", c.get("strength")),
                     "importance": c["importance"],
                     "content": c["content"][:220],
                 }
                 for c in cards[:24]
             ],
+            "recent_lifecycle_notices": (lifecycle_notices or [])[:8],
         }
         raw = self.complete(
             workspace_id,
@@ -663,12 +680,38 @@ class Provider:
         raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
         try:
             data = json.loads(raw)
+            valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
+            if isinstance(data, dict) and isinstance(data.get("claims"), list):
+                cleaned_claims = []
+                for item in data["claims"][:20]:
+                    if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+                        continue
+                    sec = item.get("section", "user_model")
+                    if sec not in valid_sections:
+                        sec = "user_model"
+                    raw_quotes = item.get("quotes") if isinstance(item.get("quotes"), list) else []
+                    cleaned_quotes = []
+                    for qr in raw_quotes[:4]:
+                        if isinstance(qr, dict) and qr.get("message_id") and qr.get("quote"):
+                            cleaned_quotes.append({
+                                "message_id": str(qr["message_id"])[:100],
+                                "quote": str(qr["quote"])[:500],
+                            })
+                    raw_cids = item.get("card_ids") if isinstance(item.get("card_ids"), list) else []
+                    cleaned_claims.append({
+                        "section": sec,
+                        "text": str(item["text"]).strip()[:600],
+                        "scope": str(item.get("scope") or "").strip()[:80],
+                        "card_ids": [str(cid)[:100] for cid in raw_cids[:6] if str(cid).strip()],
+                        "quotes": cleaned_quotes,
+                    })
+                data["claims"] = cleaned_claims
             if isinstance(data, dict) and isinstance(data.get("evidence"), list):
                 cleaned_ev = []
-                for item in data["evidence"][:12]:
+                for item in data["evidence"][:16]:
                     if isinstance(item, dict) and item.get("message_id") and item.get("quote") and item.get("claim"):
                         sec = item.get("section", "user_model")
-                        if sec not in {"user_model", "relationship_model", "self_model", "recent_digest"}:
+                        if sec not in valid_sections:
                             sec = "user_model"
                         cleaned_ev.append({
                             "section": sec,

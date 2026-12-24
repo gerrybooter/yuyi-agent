@@ -266,7 +266,7 @@ class ChatService:
                         workspace_id, payload.request_id, payload.content, h_state, recent,
                         self.provider, self.memory, config, exclude_message_id=message_id,
                     )
-                    active_cards = [m for m in self.memory.list(workspace_id) if m["status"] == "active"]
+                    active_cards = self.holistic.eligible_cards(workspace_id, self.memory, include_archived=False)
                     assembled = self.holistic.assemble_context(
                         workspace_id, payload.content, h_state, recent, lookup_info,
                         active_cards=active_cards, exclude_message_id=message_id,
@@ -276,6 +276,8 @@ class ChatService:
                         "version": assembled["version"],
                         "reviewed_this_turn": reviewed_this_turn,
                         "review_reason": rev_reason,
+                        "scene_tier": assembled["scene_tier"],
+                        "scene_reason": assembled["scene_reason"],
                         "total_chars": assembled["total_chars"],
                         "budget_limit": assembled["budget_limit"],
                         "budget_used": assembled["budget_used"],

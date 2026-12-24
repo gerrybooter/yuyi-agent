@@ -421,7 +421,14 @@ class MemoryEngine:
         self.invalidate_impressions(db, workspace_id, ids, at)
         db.execute("DELETE FROM profile_signals WHERE message_id IN (SELECT value FROM json_each(?))",
                    (dumps(list(ids)),))
-        # 若空间使用整体认识协同策略，来源变更后必须立即清空旧摘要并标脏等待安全重算。
+        # 若空间使用整体认识协同策略，仅阻断受影响的来源消息并清空旧摘要标脏重算（绝不抹除无关早期历史）。
+        ws_row = db.execute("SELECT strategy FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
+        if ws_row and ws_row["strategy"] == "holistic" and ids:
+            self.store.log(
+                db, workspace_id, memory_id, "holistic_source_blocked",
+                "来源卡片已更正、撤回或删除，仅阻断对应旧原话进入整体认识与翻库",
+                None, {"message_ids": sorted(ids)}, at,
+            )
         hrow = db.execute("SELECT evidence_json FROM holistic_state WHERE workspace_id=?", (workspace_id,)).fetchone()
         if hrow:
             try:

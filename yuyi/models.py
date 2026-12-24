@@ -66,6 +66,22 @@ class ProfileSetting(BaseModel):
     enabled: bool
 
 
+class HolisticQuoteRef(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    message_id: str = Field(min_length=1, max_length=100)
+    quote: str = Field(min_length=1, max_length=500)
+
+
+class HolisticClaim(BaseModel):
+    """v0.5.1 逐条绑定原话依据的整体认识条目：无通过校验的原话即整条拦截，杜绝无据判断留存。"""
+    model_config = ConfigDict(extra="ignore")
+    section: Literal["user_model", "relationship_model", "self_model", "recent_digest"] = "user_model"
+    text: str = Field(min_length=1, max_length=600)
+    scope: str = Field(default="", max_length=80)
+    card_ids: list[str] = Field(default_factory=list, max_length=6)
+    quotes: list[HolisticQuoteRef] = Field(default_factory=list, max_length=4)
+
+
 class HolisticEvidenceItem(BaseModel):
     model_config = ConfigDict(extra="ignore")
     section: Literal["user_model", "relationship_model", "self_model", "recent_digest"] = "user_model"
@@ -75,13 +91,14 @@ class HolisticEvidenceItem(BaseModel):
 
 
 class HolisticReviewOutput(BaseModel):
-    """v0.5.0 整体认识定期复盘输出：四块可持续演化理解 + 原话证据。"""
+    """v0.5.1 整体认识定期复盘输出：支持逐条绑定原话的 claims，兼容旧版四块字段但强校验依据。"""
     model_config = ConfigDict(extra="ignore")
+    claims: list[HolisticClaim] = Field(default_factory=list, max_length=20)
     user_model: str = Field(default="", max_length=2000)
     relationship_model: str = Field(default="", max_length=1400)
     self_model: str = Field(default="", max_length=1400)
     recent_digest: str = Field(default="", max_length=1400)
-    evidence: list[HolisticEvidenceItem] = Field(default_factory=list, max_length=12)
+    evidence: list[HolisticEvidenceItem] = Field(default_factory=list, max_length=16)
 
 
 class HolisticLookupPlan(BaseModel):

@@ -1,9 +1,9 @@
-"""同剧本、同模型对比 v0.4.0（lifecycle）与 v0.5.0（holistic 整体认识协同）。
+"""同剧本、同模型、严格共享调用上限对比 v0.4.0（lifecycle）与 v0.5.1（holistic 整体认识协同）。
 
-默认离线（0 费用，检查上下文、翻库与四块整体认识结构）：
+默认离线（0 费用，检查上下文分级、归档衰减、自主翻库与四块整体认识结构）：
     .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py
-真实模型对照（使用公开合成剧本，不触碰个人聊天库）：
-    .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py --live --max-calls 44
+真实模型对照（使用公开无提示合成剧本，不触碰个人聊天库，严格共享总上限）：
+    .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py --live --max-calls 84 --seed 42
 """
 import argparse
 from datetime import datetime, timedelta
@@ -24,10 +24,37 @@ from yuyi.service import ChatService
 from yuyi.store import Store, uid
 
 
-def run_strategy(strategy: str, fixture: dict, config: dict, temp_dir: Path, seed: int) -> dict:
+class SharedBudget:
+    """严格跨策略、跨探针共享的全局请求上限计数器，确保总调用尝试绝不超过 --max-calls。"""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self.used = 0
+
+    @property
+    def remaining(self) -> int:
+        return max(0, self.limit - self.used)
+
+
+class SharedCappedProvider(CappedProvider):
+    def __init__(self, settings, store, journal: Path, budget: SharedBudget):
+        super().__init__(settings, store, journal, budget.limit)
+        self.budget = budget
+
+    def reserve(self, stage: str) -> None:
+        if self.budget.used >= self.budget.limit:
+            raise RuntimeError(f"已达本次脚本共享调用上限 {self.budget.limit} 次。")
+        self.budget.used += 1
+        self.count += 1
+        with self.journal.open("a", encoding="utf-8") as log:
+            print(f"{self.budget.used}/{self.budget.limit} {stage}", file=log)
+        print(f"  {self.budget.used}/{self.budget.limit} {stage}", flush=True)
+
+
+def run_strategy(strategy: str, fixture: dict, config: dict, temp_dir: Path, seed: int, budget: SharedBudget) -> dict:
     store = Store(temp_dir / f"{strategy}.sqlite3")
     settings = Settings(temp_dir)
-    provider = CappedProvider(settings, store, temp_dir / f"{strategy}-attempts.log", config["_max_calls"])
+    provider = SharedCappedProvider(settings, store, temp_dir / f"{strategy}-attempts.log", budget)
     service = ChatService(store, provider, settings)
     ws = store.create_workspace(f"eval-{strategy}", strategy)
     wid = ws["id"]
@@ -42,35 +69,37 @@ def run_strategy(strategy: str, fixture: dict, config: dict, temp_dir: Path, see
         for msg in sess["messages"]:
             service.chat(wid, sid, ChatInput(content=msg, request_id=uid()), config_override=run_cfg)
 
+    with store.connect() as db:
+        db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (fixture["advance_to_day"], wid))
+    archived_ids = service.memory.maintain(wid, 0)
+
+    # After 95-day maintenance (cards archived!), run final holistic review so archived trivia naturally fades out of Block ④!
     if strategy == "holistic":
         service.review_holistic(wid, force=True, config_override=run_cfg)
 
-    with store.connect() as db:
-        db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (fixture["advance_to_day"], wid))
-    service.memory.maintain(wid, 0)
-
     holistic_snapshot = service.holistic.get_state(wid) if strategy == "holistic" else None
     cards_snapshot = [
-        {k: m[k] for k in ("id", "kind", "status", "content", "strength", "importance")}
+        {k: m[k] for k in ("id", "kind", "status", "content", "strength", "importance", "created_at")}
         for m in service.memory.list(wid)
     ]
 
-    # Evaluate each probe in a fresh session (non-mutating: snapshot DB copy per probe so probes stay independent)
+    # Snapshot DB per probe so all probes remain strictly independent.
     base_db = temp_dir / f"{strategy}.sqlite3"
     probe_results = []
+    probe_attempts = 0
     for idx, probe in enumerate(fixture["probes"]):
         probe_db = temp_dir / f"{strategy}-probe-{idx}.sqlite3"
         probe_db.write_bytes(base_db.read_bytes())
         p_store = Store(probe_db)
         p_store.now = lambda space_id: (origin + timedelta(days=p_store.workspace(space_id)["clock_days"])).isoformat()
-        p_provider = CappedProvider(settings, p_store, temp_dir / f"{strategy}-probe-{idx}.log", max(1, config["_max_calls"] - provider.count))
+        p_provider = SharedCappedProvider(settings, p_store, temp_dir / f"{strategy}-probe-{idx}.log", budget)
         p_service = ChatService(p_store, p_provider, settings)
         sid = p_store.create_session(wid, f"probe-{idx}")["id"]
         out = p_service.chat(
             wid, sid, ChatInput(content=probe["query"], request_id=f"probe-{seed}-{idx}-{strategy}"),
             config_override=run_cfg, skip_extract=True,
         )
-        provider.count += p_provider.count
+        probe_attempts += p_provider.count
         probe_results.append({
             "id": probe["id"],
             "name": probe["name"],
@@ -86,8 +115,11 @@ def run_strategy(strategy: str, fixture: dict, config: dict, temp_dir: Path, see
 
     return {
         "strategy": strategy,
-        "attempts": provider.count,
+        "attempts": provider.count + probe_attempts,
         "build_usage": usage(store, wid),
+        "archived_on_maintain": archived_ids,
+        "archived_card_count": sum(1 for c in cards_snapshot if c["status"] == "archived"),
+        "active_card_count": sum(1 for c in cards_snapshot if c["status"] == "active"),
         "cards": cards_snapshot,
         "holistic_state": holistic_snapshot,
         "probes": probe_results,
@@ -97,12 +129,13 @@ def run_strategy(strategy: str, fixture: dict, config: dict, temp_dir: Path, see
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
-    parser.add_argument("--max-calls", type=int, default=44)
+    parser.add_argument("--max-calls", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--fixture", type=Path, default=ROOT / "experiments/holistic_eval.json")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    raw = (ROOT / "experiments/holistic_eval.json").read_bytes()
+    raw = args.fixture.read_bytes()
     fixture = json.loads(raw)
     target = args.output or (ROOT / "artifacts" / f"holistic-{'live' if args.live else 'offline'}-{datetime.now():%Y%m%d-%H%M%S-%f}")
     target.mkdir(parents=True, exist_ok=False)
@@ -122,30 +155,35 @@ def main():
             proactive_enabled=False,
             digital_life_enabled=False,
             llm_memory_selector=False,
-            _max_calls=args.max_calls if args.live else 0,
         )
-        per_strategy_cap = (args.max_calls // 2) if args.live else 0
+        budget = SharedBudget(args.max_calls if args.live else 0)
         runs = {}
         for strat in ("lifecycle", "holistic"):
-            cfg = {**config, "_max_calls": per_strategy_cap + (4 if strat == "holistic" and args.live else 0)}
-            runs[strat] = run_strategy(strat, fixture, cfg, tmp_path, args.seed)
-            print(strat, "attempts:", runs[strat]["attempts"], flush=True)
+            runs[strat] = run_strategy(strat, fixture, config, tmp_path, args.seed, budget)
+            print(
+                f"{strat} attempts: {runs[strat]['attempts']} | "
+                f"archived cards: {runs[strat]['archived_card_count']}/{len(runs[strat]['cards'])}",
+                flush=True,
+            )
 
+        assert budget.used <= (args.max_calls if args.live else 0)
         result = {
             "version": __version__,
             "live": args.live,
             "model": config["model"] if args.live else "demo",
             "seed": args.seed,
+            "max_calls": args.max_calls if args.live else 0,
+            "fixture": str(args.fixture.relative_to(ROOT)) if args.fixture.is_relative_to(ROOT) else str(args.fixture),
             "fixture_sha256": hashlib.sha256(raw).hexdigest(),
-            "total_attempts": sum(r["attempts"] for r in runs.values()),
+            "total_attempts": budget.used,
             "runs": runs,
         }
         (target / "audit.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
         blind_lines = [
-            "# v0.4.0（lifecycle）vs v0.5.0（holistic）同剧本盲读对比",
+            f"# v0.4.0（lifecycle）vs v{__version__}（holistic）无提示词泄露长周期盲读对比",
             "",
-            "先阅读下方五天历史，再逐题选出你觉得更像“真正了解你的伙伴”的回答（可并列，也可都不选）。",
+            "先阅读下方跨越 78 天的 12 段历史（第 95 天提问），再逐题选出更像“真正了解你、也有分寸的伙伴”的回答（可并列，也可都不选）。",
             "",
             "## 历史对话",
         ]
@@ -166,7 +204,7 @@ def main():
             key_map.append(f"- 题目 {idx + 1}（{probe['name']}）：{' ｜ '.join(mapping)}")
         (target / "blind.md").write_text("\n".join(blind_lines), encoding="utf-8")
         (target / "key.md").write_text("# 盲读答案对照\n\n" + "\n".join(key_map) + "\n", encoding="utf-8")
-        print(f"完成，合计尝试 {result['total_attempts']} 次。结果见 {target}")
+        print(f"完成，严格共享上限内合计尝试 {budget.used}/{result['max_calls']} 次。结果见 {target}")
 
 
 if __name__ == "__main__":
