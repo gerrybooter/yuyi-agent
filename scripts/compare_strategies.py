@@ -51,6 +51,10 @@ class CappedProvider(Provider):
         self.reserve(stage)
         return super().complete(workspace_id, request_id, stage, messages, config, json_output)
 
+    def complete_message(self, workspace_id, request_id, stage, messages, config, *, tools=None, tool_choice=None):
+        self.reserve(stage)
+        return super().complete_message(workspace_id, request_id, stage, messages, config, tools=tools, tool_choice=tool_choice)
+
     def embed(self, workspace_id, request_id, texts, config):
         if texts and config["provider"] == "api" and config.get("embedding_model", "").strip():
             self.reserve("embed")

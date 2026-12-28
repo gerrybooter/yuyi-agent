@@ -482,3 +482,15 @@ def test_compare_holistic_notes_and_mention_ablations_offline(tmp_path):
     res_mention = run_ablation("mention", fixture, cfg, tmp_path / "mention", 42, SharedBudget(0))
     assert res_mention["conditions"] == ["free", "restrained"]
     assert all(c["prompt_equal_except_mention_policy"] for c in res_mention["comparisons"])
+
+
+def test_capped_provider_counts_complete_message_calls(tmp_path):
+    from scripts.compare_holistic import SharedCappedProvider
+    from yuyi.config import Settings
+
+    store = Store(tmp_path / "cap.sqlite3")
+    budget = SharedBudget(0)
+    provider = SharedCappedProvider(Settings(tmp_path), store, tmp_path / "cap.log", budget)
+    with pytest.raises(RuntimeError, match="上限"):
+        provider.complete_message("w", "r", "reply", [{"role": "user", "content": "hi"}], {"provider": "api"})
+
