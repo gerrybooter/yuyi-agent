@@ -45,10 +45,10 @@ def test_holistic_demo_counter_evidence_and_agentic_lookup(client):
     assert len(state["evidence"]) >= 3
     assert state["budget"]["blocks_used"] <= HOLISTIC_TOTAL_CHARS
 
-    # 1. Explicit past-decision query triggers controlled Agentic DB Lookup and retrieves Day 0 reason
+    # 1. Explicit past-decision query triggers controlled lookup and retrieves Day 0 reason
     recall = send(client, root, sid, "你还记得我当初为什么放弃那个老方案吗？")
     h_dbg = recall["debug"]["holistic"]
-    assert h_dbg["scene_tier"] == "full"
+    assert h_dbg["scene_tier"] == "holistic"
     assert h_dbg["lookup"]["need_lookup"] is True
     assert h_dbg["lookup"]["hits"]
     assert any("老方案" in h["content"] or "纯全文总结" in h["content"] for h in h_dbg["lookup"]["hits"])
@@ -62,20 +62,16 @@ def test_holistic_demo_counter_evidence_and_agentic_lookup(client):
     assert hi["debug"]["holistic"]["budget_used"]["recent_digest"] == 0
     assert hi["debug"]["holistic"]["total_chars"] < 550
 
-    # 3. New-topic casual recommendation uses focused tier with implicitness restraint & skips DB lookup
+    # 3. New-topic casual recommendation uses unified holistic tier (no hardcoded focused regex) & skips offline lookup
     casual = send(client, root, sid, "有什么悬疑片推荐？")
-    assert casual["debug"]["holistic"]["scene_tier"] == "focused"
+    assert casual["debug"]["holistic"]["scene_tier"] == "holistic"
     assert casual["debug"]["holistic"]["lookup"]["need_lookup"] is False
-    assert casual["debug"]["holistic"]["temp_override"] is False
-    assert "严禁点破" in casual["debug"]["memory_context"]
-    assert casual["debug"]["holistic"]["budget_used"]["recent_digest"] == 0
+    assert "严禁像背档案一样" in casual["debug"]["memory_context"]
 
-    # 4. Temporary relax request suspends user_model habits cleanly
+    # 4. Temporary relax request no longer wipes other rapport cues via regex; model receives current-turn priority rule
     relax = send(client, root, sid, "今天不想动脑，推荐部轻松的电影。")
-    assert relax["debug"]["holistic"]["scene_tier"] == "focused"
-    assert relax["debug"]["holistic"]["temp_override"] is True
-    assert relax["debug"]["holistic"]["budget_used"]["user_model"] == 0
-    assert "完全放下过往" in relax["debug"]["memory_context"]
+    assert relax["debug"]["holistic"]["scene_tier"] == "holistic"
+    assert "当下要求永远最高优先" in relax["debug"]["memory_context"]
 
     # Demo workspace never invokes paid LLM APIs
     assert client.get(f"{root}/stats").json()["llm"]["calls"] == 0
@@ -287,7 +283,24 @@ def test_holistic_live_claims_protocol_verifies_quotes_and_rejects_hallucination
                 ]
             }
             content = json.dumps(out, ensure_ascii=False)
-        elif "回忆检索决策器" in sys_msg:
+        elif "tools" in body and body["messages"][-1]["role"] == "user" and "手账" in body["messages"][-1]["content"]:
+            return httpx.Response(200, json={
+                "choices": [{
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [{
+                            "id": "call_notebook_1",
+                            "type": "function",
+                            "function": {
+                                "name": "search_past_memory",
+                                "arguments": json.dumps({"queries": ["纸质手账法"], "reason": "核实换掉纸质手账法的原因"}, ensure_ascii=False),
+                            },
+                        }],
+                    }
+                }]
+            })
+        elif "回忆检索决策器" in sys_msg or "历史补查决策器" in sys_msg:
             q = json.loads(body["messages"][-1]["content"])["current_query"]
             need = "手账" in q
             content = json.dumps({"need_lookup": need, "queries": ["纸质手账法"] if need else [], "reason": "mock"}, ensure_ascii=False)
@@ -369,7 +382,7 @@ def test_holistic_substantive_short_utterances_never_downgrade_to_minimal(client
 
     tier, _ = classify_holistic_scene(utterance)
     assert tier != "minimal", f"Misclassified as minimal: {utterance}"
-    assert tier == "full"
+    assert tier == "holistic"
 
 
 def test_holistic_mixed_real_and_fake_quote_drops_entire_claim_and_blocks_flat_borrowing(tmp_path):
@@ -585,10 +598,10 @@ def test_holistic_background_review_does_not_block_reply_and_companion_policy_fi
         assert hs["version"] >= 1
         assert "后台复盘写入的观察" in hs["user_model"]
 
-        # Self-doubt query activates companion mention policy with single authoritative rule in persona.py!
+        # Normal holistic turn hands semantic expression judgment to the model (HOLISTIC_MENTION_POLICY) without hardcoded companion regex
         doubt = send(c, root, sid, "老是卡文写不出来，你说我是不是根本没写故事的天赋？")
-        assert doubt["debug"]["holistic"]["mention_policy"] == "companion"
-        assert "不要只给泛泛的通用安慰" in seen_system_prompts[-1]
+        assert doubt["debug"]["holistic"]["mention_policy"] == "holistic"
+        assert "少给泛泛安慰" in seen_system_prompts[-1]
         assert "绝对不要主动提及" not in seen_system_prompts[-1]
 
 
@@ -745,8 +758,8 @@ def test_codex_c_and_g_real_background_thread_retry_append_exclude_and_failure(t
 
 
 def test_codex_d_explicit_refusal_overrides_companion_and_prevents_conflicting_prompt(client):
-    """Codex Item D (P0): explicit refusal / vent / concrete object fault / dinner ask MUST NOT trigger companion,
-    and final prompt sent to model has ZERO conflicting instructions."""
+    """Codex Item D (P0) + v0.6.0 semantic routing: explicit refusal MUST enforce no_past_mention / current_only
+    with ZERO conflicting instructions; non-refusal utterances hand semantic nuance to unified holistic policy."""
     from yuyi.persona import build_v2_messages
 
     sample = client.post("/api/demo/holistic").raise_for_status().json()
@@ -758,11 +771,11 @@ def test_codex_d_explicit_refusal_overrides_companion_and_prevents_conflicting_p
         ("别提以前的事，你觉得我适不适合写小说？", "no_past_mention", True),
         ("不要聊过去的经历，你说我能不能坚持下来？", "no_past_mention", True),
         ("别参考以前的事，你觉得我适不适合写小说？", "no_past_mention", False),
-        ("我今天只想吐槽，我是不是不适合写小说？", "restrained", True),
-        ("我电脑卡住了", "restrained", True),
-        ("拉链卡住了怎么办？", "restrained", True),
-        ("你觉得我晚饭吃什么？", "restrained", True),
-        ("老是卡文，我是不是没写故事的天赋？", "companion", True),
+        ("我今天只想吐槽，我是不是不适合写小说？", "holistic", True),
+        ("我电脑卡住了", "holistic", True),
+        ("拉链卡住了怎么办？", "holistic", True),
+        ("你觉得我晚饭吃什么？", "holistic", True),
+        ("老是卡文，我是不是没写故事的天赋？", "holistic", True),
     ]
     for query, expected_policy, expect_ctx in cases:
         res = send(client, root, sid, query)
@@ -774,9 +787,8 @@ def test_codex_d_explicit_refusal_overrides_companion_and_prevents_conflicting_p
         sys_prompt = msgs[0]["content"]
         if expected_policy == "no_past_mention":
             assert "不要主动提及" in sys_prompt
-            assert "提起这一件事" not in sys_prompt
-        elif expected_policy == "companion":
-            assert "提起这一件事" in sys_prompt
+            assert "不要只给泛泛安慰" not in sys_prompt
+        else:
             assert "不要主动提及" not in sys_prompt
 
 
@@ -854,6 +866,8 @@ def test_codex_f_past_recall_with_movie_book_words_and_no_unrelated_habit_leakag
             return AgentStanceExtraction(stances=[])
         def decide_holistic_lookup(self, wid, rid, query, *args, **kw):
             lookup_reached.append(query)
+            if "悬疑片推荐" in query:
+                return HolisticLookupPlan(need_lookup=False, queries=[], reason="new_rec")
             return HolisticLookupPlan(need_lookup=True, queries=["三体"], reason="spy")
 
     store = Store(tmp_path / "f.sqlite3")
@@ -886,9 +900,14 @@ def test_codex_f_past_recall_with_movie_book_words_and_no_unrelated_habit_leakag
             assert any(h["source_type"] == "assistant_message" and "三体" in h["content"] for h in lk["hits"])
 
     lookup_reached.clear()
+    # v0.6.0: no regex pre-blocks non-greeting queries; model judge decides need_lookup=False cleanly, while bare greetings skip!
     lk_new = svc.holistic.decide_and_lookup(w, uid(), "有什么悬疑片推荐？", state, [], spy, svc.memory, cfg)
     assert lk_new["need_lookup"] is False
-    assert "有什么悬疑片推荐？" not in lookup_reached
+    assert "有什么悬疑片推荐？" in lookup_reached
+    lookup_reached.clear()
+    lk_hi = svc.holistic.decide_and_lookup(w, uid(), "早啊", state, [], spy, svc.memory, cfg)
+    assert lk_hi["need_lookup"] is False
+    assert lookup_reached == []
 
 
 def test_codex_a_compare_holistic_reports_injected_extract_failure_honestly(tmp_path):

@@ -24,8 +24,35 @@ const state = {
   busy: false,
   detail: null,
   retry: null,
+  historyMode: 'auto',
   inFlight: new Map(),
 };
+
+function renderHistoryModeControls() {
+  const bar = $('#turnControlBar');
+  if (!bar) return;
+  bar.hidden = state.workspace?.strategy === 'none';
+  for (const btn of bar.querySelectorAll('[data-history-mode]')) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.historyMode === state.historyMode));
+  }
+  const hint = $('#historyModeHint');
+  if (!hint) return;
+  if (state.historyMode === 'no_past_mention') {
+    hint.textContent = tr('turn_hint_no_past');
+    hint.hidden = false;
+  } else if (state.historyMode === 'current_only') {
+    hint.textContent = tr('turn_hint_current_only');
+    hint.hidden = false;
+  } else {
+    hint.textContent = '';
+    hint.hidden = true;
+  }
+}
+
+function setHistoryMode(nextMode) {
+  state.historyMode = state.historyMode === nextMode ? 'auto' : (nextMode || 'auto');
+  renderHistoryModeControls();
+}
 
 let toastTimer;
 let pendingOperations = 0;
@@ -504,7 +531,7 @@ function setMode(nextMode, syncUrl = true) {
   resetSessionSearch();
   if (smallScreen.matches && state.mode === 'dev') setSidebar(true);
   closeWorkspacePopover();
-  if (state.mode === 'user' && (!$('#memoriesView').hidden || !$('#researchView').hidden)) {
+  if (state.mode === 'user' && !$('#researchView').hidden) {
     showView('chat');
   }
   renderModeCopy();
@@ -521,6 +548,7 @@ function setMode(nextMode, syncUrl = true) {
 
 function renderWorkspace() {
   $('#openProfile').hidden = !['lifecycle', 'holistic'].includes(state.workspace.strategy);
+  renderHistoryModeControls();
   const select = $('#workspaceSelect');
   select.replaceChildren();
   const optionsBox = $('#workspaceOptions');
@@ -981,8 +1009,11 @@ async function send() {
   const requestId = state.retry?.content === content ? state.retry.requestId : crypto.randomUUID();
   const currentWorkspace = state.workspace.id;
   const currentSession = state.session.id;
+  const historyMode = state.historyMode || 'auto';
 
   clearComposerInput();
+  state.historyMode = 'auto';
+  renderHistoryModeControls();
   state.retry = null;
   state.inFlight.set(currentSession, {
     workspaceId: currentWorkspace,
@@ -1003,7 +1034,7 @@ async function send() {
   try {
     const result = await api(`/api/workspaces/${currentWorkspace}/sessions/${currentSession}/chat`, {
       method: 'POST',
-      body: JSON.stringify({ content, request_id: requestId }),
+      body: JSON.stringify({ content, request_id: requestId, history_mode: historyMode }),
     });
     await finalizeBackgroundChat(currentWorkspace, currentSession, result, null);
   } catch (error) {
@@ -1188,7 +1219,7 @@ async function loadHolistic() {
     const head = el('div', '', 'holistic-card-head');
     head.append(
       el('h4', tr(titleKey)),
-      el('small', `${data.budget.blocks[field] || 0} / ${data.budget.block_caps[field]}`),
+      el('small', `${data.budget.blocks[field] || 0} / ${data.budget.block_caps[field]}`, 'dev-only'),
     );
     const body = el('p', data[field] || tr('holistic_empty_block'), 'holistic-text');
     card.append(head, body);
@@ -1282,7 +1313,7 @@ function renderMemories() {
       );
     } else {
       const pct = Math.round(Math.max(0, Math.min(1, memory.strength || 0)) * 100);
-      middleRow = el('div', '', 'strength-row');
+      middleRow = el('div', '', 'strength-row dev-only');
       const track = el('div', '', 'strength-track');
       const fill = el('div', '', `strength-fill${memory.status !== 'active' ? ' archived' : ''}`);
       fill.style.width = `${pct}%`;
@@ -1504,18 +1535,22 @@ async function loadResearch() {
   if (debug?.holistic) {
     const h = debug.holistic;
     const lk = h.lookup || {};
-    const tierLabel = tr('holistic_scene_' + (h.scene_tier || 'full'));
+    const tierKey = 'holistic_scene_' + (h.scene_tier || 'holistic');
+    const tierLabel = tr(tierKey);
+    const modeLabel = lk.mode || 'direct';
     $('#profileReason').hidden = false;
     $('#profileReason').textContent = lk.need_lookup
       ? tr('holistic_reason_lookup', {
           tier: tierLabel,
+          mode: modeLabel,
           hits: (lk.hits || []).length,
           queries: (lk.queries || []).join(' / ') || '-',
           used: h.total_chars,
           total: h.budget_limit,
         })
-      : tr(h.temp_override ? 'holistic_reason_override' : 'holistic_reason_direct', {
+      : tr((h.past_policy && h.past_policy !== 'normal') || h.temp_override ? 'holistic_reason_override' : 'holistic_reason_direct', {
           tier: tierLabel,
+          mode: modeLabel,
           used: h.total_chars,
           total: h.budget_limit,
         });
@@ -1581,6 +1616,18 @@ async function loadResearch() {
         fade: sc.episode_fade || 0,
         cool: sc.session_cooldown || 0,
         trim: sc.budget_trimmed || 0,
+      });
+      suppressionEl.hidden = false;
+    } else if (debug?.holistic) {
+      const h = debug.holistic;
+      const refs = (h.referenced_past_quotes || []).length
+        ? h.referenced_past_quotes.join('；')
+        : tr('th_ai_none');
+      suppressionEl.textContent = tr('holistic_audit_line', {
+        policy: h.past_policy || 'normal',
+        source: h.policy_source || 'default',
+        excluded: h.filtered_excluded_count ?? 0,
+        refs,
       });
       suppressionEl.hidden = false;
     } else {
@@ -1915,6 +1962,7 @@ handle('#reindexEmbeddingsButton', 'click', async () => {
 handle('#addWorkspace', 'click', () => {
   closeWorkspacePopover();
   $('#workspaceName').value = '';
+  $('#strategyInput').value = 'holistic';
   $('#workspaceDialog').showModal();
 });
 handle('#workspaceForm', 'submit', async (e) => {
@@ -2013,9 +2061,14 @@ handle('#digitalLifeRefreshButton', 'click', async () => {
   }
 });
 handle('#openProfile', 'click', () => {
-  setMode('dev');
   showView('memories');
 });
+handle('#userBackToChat', 'click', () => {
+  showView('chat');
+});
+for (const btn of document.querySelectorAll('[data-history-mode]')) {
+  btn.addEventListener('click', () => setHistoryMode(btn.dataset.historyMode));
+}
 handle('#profileEnabled', 'change', async e => {
   const box = e.target;
   box.disabled = true;

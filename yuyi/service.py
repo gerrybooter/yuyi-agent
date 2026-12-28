@@ -3,10 +3,18 @@ import threading
 from collections import defaultdict
 from .store import uid, dumps
 from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags
-from .provider import ProviderError, should_extract_stance
+from .provider import ProviderError, ToolsUnsupportedError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .profile import SELF_VOICE, compose, observe, overview, save_signals
-from .holistic import HolisticEngine, HOLISTIC_TOTAL_CHARS, past_policy
+from .holistic import (
+    ASSISTANT_RECALL_RE,
+    HOLISTIC_LOOKUP_TOOL,
+    HOLISTIC_TOTAL_CHARS,
+    HolisticEngine,
+    LOOKUP_BUDGET_CHARS,
+    is_minimal_greeting,
+    resolve_past_policy,
+)
 from .proactive import MindBuffer
 from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
 from .digital_life import DigitalLifeEngine, format_digital_life_context
@@ -102,22 +110,34 @@ class ChatService:
     ) -> str:
         """在回复完成后触发整体复盘：demo 或评测模式同步执行，真模型日常聊天转后台非阻塞线程（记录状态与脱敏失败）。"""
         if sync or config.get("provider") == "demo" or config.get("sync_holistic_review"):
-            with self.locks[workspace_id]:
-                previous_version = self.holistic.get_state(workspace_id)["version"]
-                state, rw = self.holistic.review(
-                    workspace_id, request_id, self.provider, self.memory, config, reason=reason,
-                )
-                rejected = bool(rw) and state["version"] == previous_version
-            with self._holistic_meta_lock:
-                prev_ok = self._holistic_status.get(workspace_id, {}).get("last_succeeded_at")
-                self._holistic_status[workspace_id] = {
-                    "state": "failed" if rejected else "succeeded",
-                    "last_error": "review_validation_failed" if rejected else "",
-                    "last_reason": reason,
-                    "last_succeeded_at": prev_ok if rejected else state.get("updated_at"),
-                    "last_warnings": rw[:6],
-                }
-            return "rejected" if rejected else "sync"
+            try:
+                with self.locks[workspace_id]:
+                    state, rw, outcome = self.holistic.review_with_outcome(
+                        workspace_id, request_id, self.provider, self.memory, config, reason=reason,
+                    )
+                rejected = outcome == "rejected"
+                with self._holistic_meta_lock:
+                    prev_ok = self._holistic_status.get(workspace_id, {}).get("last_succeeded_at")
+                    self._holistic_status[workspace_id] = {
+                        "state": "failed" if rejected else "succeeded",
+                        "last_error": "review_validation_failed" if rejected else "",
+                        "last_reason": reason,
+                        "last_succeeded_at": prev_ok if rejected else state.get("updated_at"),
+                        "last_warnings": rw[:6],
+                    }
+                return "rejected" if rejected else "sync"
+            except Exception as exc:
+                err_tag = type(exc).__name__
+                with self._holistic_meta_lock:
+                    prev_ok = self._holistic_status.get(workspace_id, {}).get("last_succeeded_at")
+                    self._holistic_status[workspace_id] = {
+                        "state": "failed",
+                        "last_error": err_tag,
+                        "last_reason": reason,
+                        "last_succeeded_at": prev_ok,
+                        "last_warnings": [],
+                    }
+                raise
 
         with self._holistic_meta_lock:
             if workspace_id in self._holistic_reviewing:
@@ -158,7 +178,7 @@ class ChatService:
                 )
                 with self.locks[workspace_id]:
                     state, rw, outcome = self.holistic.apply_review_output(
-                        workspace_id, prepared, output, reason=reason, check_guard=True,
+                        workspace_id, prepared, output, reason=reason, check_guard=True, memory_engine=self.memory,
                     )
                 with self._holistic_meta_lock:
                     if outcome == "applied":
@@ -251,7 +271,9 @@ class ChatService:
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (message_id, workspace_id, session_id, "user", payload.content, at, payload.request_id))
                     db.execute("INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,created_at) VALUES(?,?,?,?,?,'pending',?)", (turn_id, workspace_id, session_id, payload.request_id, message_id, at))
                     db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (payload.content[:24], session_id))
-            current_only = workspace["strategy"] == "holistic" and past_policy(payload.content) == "current_only"
+            history_mode = getattr(payload, "history_mode", "auto") or "auto"
+            turn_policy, turn_policy_source = resolve_past_policy(payload.content, history_mode)
+            current_only = workspace["strategy"] == "holistic" and turn_policy == "current_only"
             context_cutoff = self.store.context_cutoff(workspace_id)
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
                       if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
@@ -334,6 +356,7 @@ class ChatService:
                 context, selected, retrieval_report = "", [], None
                 profile = None
                 holistic_debug = None
+                can_tool_lookup = False
                 if workspace["strategy"] == "lifecycle":
                     card_budget = CONTEXT_BYTES
                     if use_profile:
@@ -417,21 +440,39 @@ class ChatService:
                             (workspace_id, at),
                         )
                     )
-                    # P1-2 (v0.5.2): Never block the reply for 30+ seconds waiting on routine review!
-                    # Stale blocks are already synchronously cleared inside the DB on deletion/retraction/correction.
                     h_state = self.holistic.get_state(workspace_id)
-                    lookup_info = self.holistic.decide_and_lookup(
-                        workspace_id, payload.request_id, payload.content, h_state, recent,
-                        self.provider, self.memory, config, exclude_message_id=message_id,
-                    )
                     active_cards = self.holistic.eligible_cards(workspace_id, self.memory, include_archived=False)
+                    has_older, recent_ids_for_lookup = self.holistic.has_older_history(
+                        workspace_id, h_state, recent, self.memory, exclude_message_id=message_id,
+                    )
+                    forced_mp = config.get("mention_policy") if config_override and "mention_policy" in config_override else None
+                    can_tool_lookup = (
+                        config.get("provider") == "api"
+                        and persona_mode != "v1_calm"
+                        and turn_policy == "normal"
+                        and not is_minimal_greeting(payload.content)
+                        and has_older
+                        and config.get("holistic_tool_lookup", True)
+                        and hasattr(self.provider, "reply_with_tools")
+                    )
+                    if can_tool_lookup:
+                        lookup_info = {
+                            "need_lookup": False, "queries": [], "include_assistant": False,
+                            "reason": "由回复模型按需通过只读工具决定是否补查。", "hits": [], "mode": "tool",
+                        }
+                    else:
+                        lookup_info = self.holistic.decide_and_lookup(
+                            workspace_id, payload.request_id, payload.content, h_state, recent,
+                            self.provider, self.memory, config,
+                            exclude_message_id=message_id, history_mode=history_mode,
+                        )
                     assembled = self.holistic.assemble_context(
                         workspace_id, payload.content, h_state, recent, lookup_info,
                         active_cards=active_cards, exclude_message_id=message_id,
+                        history_mode=history_mode, forced_mention_policy=forced_mp,
                     )
                     context = assembled["context"]
-                    if assembled.get("mention_policy") in {"companion", "no_past_mention"}:
-                        config = {**config, "mention_policy": assembled["mention_policy"]}
+                    config = {**config, "mention_policy": assembled["mention_policy"]}
                     holistic_debug = {
                         "version": assembled["version"],
                         "reviewed_this_turn": False,
@@ -441,16 +482,22 @@ class ChatService:
                         "scene_tier": assembled["scene_tier"],
                         "scene_reason": assembled["scene_reason"],
                         "mention_policy": assembled["mention_policy"],
+                        "past_policy": assembled["past_policy"],
+                        "policy_source": assembled["policy_source"],
+                        "used_sections": assembled["used_sections"],
+                        "filtered_excluded_count": assembled["filtered_excluded_count"],
                         "total_chars": assembled["total_chars"],
                         "budget_limit": assembled["budget_limit"],
                         "budget_used": assembled["budget_used"],
                         "temp_override": assembled["temp_override"],
                         "lookup": assembled["lookup"],
+                        "referenced_past_quotes": [],
                     }
                     if workspace["demo_only"] and workspace["name"] == "体验示例 · 整体认识协同":
                         config["demo_holistic_info"] = {
                             "hits": lookup_info.get("hits") or [],
-                            "temp_override": assembled["temp_override"],
+                            "current_only": turn_policy == "current_only",
+                            "implicit_only": turn_policy == "implicit_only",
                         }
                 cross_session_tail = []
                 timeline_footprints = []
@@ -487,14 +534,90 @@ class ChatService:
                         digital_life_notes = self.digital_life.recent_notes_for_prompt(workspace_id, at)
                 if workspace["demo_only"] and workspace["name"] == "体验示例 · 跨话题理解":
                     config["demo_profile_used"] = bool(profile and profile["used"])
-                text = self.provider.reply(
-                    workspace_id, payload.request_id, payload.content, recent, context, selected, config,
-                    cross_session_tail=cross_session_tail,
-                    familiarity_text=familiarity_text,
-                    timeline_footprints=timeline_footprints,
-                    digital_life_notes=digital_life_notes,
-                    now_iso=at,
-                )
+                if workspace["strategy"] == "holistic" and can_tool_lookup:
+                    def _run_tool_search(queries: list[str], include_asst: bool, _reason: str) -> tuple[str, list[dict]]:
+                        if not queries:
+                            return "未提供检索词。", []
+                        q_embs = None
+                        if config.get("embedding_model", "").strip():
+                            try:
+                                q_embs = self.provider.embed(workspace_id, payload.request_id, queries[:2], config)
+                            except Exception:
+                                q_embs = None
+                        allow_asst = bool(include_asst or ASSISTANT_RECALL_RE.search(payload.content))
+                        hits = self.holistic.controlled_search(
+                            workspace_id,
+                            self.memory,
+                            queries[:2],
+                            exclude_message_ids=recent_ids_for_lookup,
+                            query_embeddings=q_embs,
+                            char_budget=LOOKUP_BUDGET_CHARS,
+                            include_assistant=allow_asst,
+                        )
+                        if not hits:
+                            return "未在有效历史原话或归档卡片中查到相关记录，请诚实说明没记到，不要编造。", []
+                        return self.holistic.format_lookup_hits(hits, LOOKUP_BUDGET_CHARS), hits
+
+                    try:
+                        text, tool_lookup = self.provider.reply_with_tools(
+                            workspace_id, payload.request_id, payload.content, recent, context, selected, config,
+                            tools=[HOLISTIC_LOOKUP_TOOL],
+                            tool_executor=_run_tool_search,
+                            cross_session_tail=cross_session_tail,
+                            familiarity_text=familiarity_text,
+                            timeline_footprints=timeline_footprints,
+                            digital_life_notes=digital_life_notes,
+                            now_iso=at,
+                        )
+                        lookup_info = tool_lookup
+                        if holistic_debug is not None:
+                            holistic_debug["lookup"] = tool_lookup
+                            if tool_lookup.get("hits"):
+                                hit_block = self.holistic.format_lookup_hits(tool_lookup["hits"], LOOKUP_BUDGET_CHARS)
+                                if hit_block:
+                                    context = (context + "\n\n" + hit_block).strip()
+                                    holistic_debug["budget_used"]["lookup_quotes"] = len(hit_block)
+                                    holistic_debug["total_chars"] = len(context)
+                                    if "lookup_quotes" not in holistic_debug["used_sections"]:
+                                        holistic_debug["used_sections"].append("lookup_quotes")
+                    except ToolsUnsupportedError:
+                        # 服务端不支持 tools 参数时，自动退回受控 JSON 检索判断，无需更换模型服务
+                        warnings.append("当前模型接口不支持只读工具调用，已自动退回受控 JSON 补查模式。")
+                        lookup_info = self.holistic.decide_and_lookup(
+                            workspace_id, payload.request_id, payload.content, h_state, recent,
+                            self.provider, self.memory, config,
+                            exclude_message_id=message_id, history_mode=history_mode,
+                        )
+                        assembled = self.holistic.assemble_context(
+                            workspace_id, payload.content, h_state, recent, lookup_info,
+                            active_cards=active_cards, exclude_message_id=message_id,
+                            history_mode=history_mode, forced_mention_policy=forced_mp,
+                        )
+                        context = assembled["context"]
+                        if holistic_debug is not None:
+                            holistic_debug["lookup"] = assembled["lookup"]
+                            holistic_debug["budget_used"] = assembled["budget_used"]
+                            holistic_debug["total_chars"] = assembled["total_chars"]
+                            holistic_debug["used_sections"] = assembled["used_sections"]
+                        text = self.provider.reply(
+                            workspace_id, payload.request_id, payload.content, recent, context, selected, config,
+                            cross_session_tail=cross_session_tail,
+                            familiarity_text=familiarity_text,
+                            timeline_footprints=timeline_footprints,
+                            digital_life_notes=digital_life_notes,
+                            now_iso=at,
+                        )
+                else:
+                    text = self.provider.reply(
+                        workspace_id, payload.request_id, payload.content, recent, context, selected, config,
+                        cross_session_tail=cross_session_tail,
+                        familiarity_text=familiarity_text,
+                        timeline_footprints=timeline_footprints,
+                        digital_life_notes=digital_life_notes,
+                        now_iso=at,
+                    )
+                if holistic_debug is not None:
+                    holistic_debug["referenced_past_quotes"] = self.holistic.post_reply_audit(text, h_state, lookup_info)
                 reply_meta = self.provider.pop_reply_meta(payload.request_id) if hasattr(self.provider, "pop_reply_meta") else {}
                 response_id = uid()
                 at = self.store.now(workspace_id)

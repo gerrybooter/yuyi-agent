@@ -91,10 +91,26 @@ class HolisticEvidenceItem(BaseModel):
     quote: str = Field(min_length=1, max_length=500)
 
 
-class HolisticReviewOutput(BaseModel):
-    """v0.5.3 整体认识定期复盘输出：支持逐条绑定原话的 claims，记录解析期畸形证据项供服务端拦截。"""
+class HolisticEpisodeProposal(BaseModel):
+    """v0.6.0 跨多轮完整交流片段归并出的底层经历卡片提案：多条原话共享同一 event_id，不重复计为多次强化。"""
     model_config = ConfigDict(extra="ignore")
+    key: str = Field(min_length=1, max_length=100)
+    event_id: str = Field(default="", max_length=100)
+    kind: Literal["episode", "fact", "habit"] = "episode"
+    content: str = Field(min_length=1, max_length=600)
+    scope: str = Field(default="", max_length=120)
+    importance: float = Field(default=0.55, ge=0, le=1)
+    topics: list[str] = Field(default_factory=list, max_length=8)
+    quotes: list[HolisticQuoteRef] = Field(default_factory=list, max_length=4)
+    malformed_quotes: int = Field(default=0, ge=0)
+
+
+class HolisticReviewOutput(BaseModel):
+    """v0.6.0 整体认识定期复盘输出：支持逐条绑定原话的 claims、多原话经历归并 episodes 及显式 unchanged。"""
+    model_config = ConfigDict(extra="ignore")
+    unchanged: bool = False
     claims: list[HolisticClaim] = Field(default_factory=list, max_length=20)
+    episodes: list[HolisticEpisodeProposal] = Field(default_factory=list, max_length=6)
     user_model: str = Field(default="", max_length=2000)
     relationship_model: str = Field(default="", max_length=1400)
     self_model: str = Field(default="", max_length=1400)
@@ -104,10 +120,11 @@ class HolisticReviewOutput(BaseModel):
 
 
 class HolisticLookupPlan(BaseModel):
-    """v0.5.0 回答前自主翻库门控输出：限制最多 2 个查询词，防过度调用。"""
+    """v0.6.0 回答前自主翻库门控输出：限制最多 2 个查询词，防过度调用。"""
     model_config = ConfigDict(extra="ignore")
     need_lookup: bool = False
     queries: list[str] = Field(default_factory=list, max_length=2)
+    include_assistant: bool = False
     reason: str = Field(default="", max_length=240)
 
 
@@ -170,7 +187,7 @@ class DigitalLifeRefreshInput(BaseModel):
 
 class WorkspaceCreate(BaseModel):
     name: str = Field(default="我的余忆", min_length=1, max_length=60)
-    strategy: Literal["lifecycle", "summary", "none", "holistic"] = "lifecycle"
+    strategy: Literal["holistic", "lifecycle", "summary", "none"] = "holistic"
 
 
 class SessionCreate(BaseModel):
@@ -180,6 +197,7 @@ class SessionCreate(BaseModel):
 class ChatInput(BaseModel):
     content: str = Field(min_length=1, max_length=12000)
     request_id: str = Field(min_length=8, max_length=100)
+    history_mode: Literal["auto", "no_past_mention", "current_only"] = "auto"
 
 
 class MemoryEdit(BaseModel):

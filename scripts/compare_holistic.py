@@ -1,8 +1,15 @@
-"""同剧本、同模型、严格共享调用上限对比 v0.4.0（lifecycle）与 v0.5.3（holistic 整体认识协同）。
+"""同剧本、同模型、严格共享调用上限的多维度离线/在线对照脚本（v0.6.0）。
 
-默认离线（0 费用，检查上下文分级、归档衰减、自主翻库与完整分阶段审计）：
+支持三种独立受控消融模式（--ablation）：
+- product（默认）：对比冻结对照组 lifecycle 与新版主线 holistic（产品级端到端比较）；
+- notes：复制同一卡片快照与同一组检索命中，固定表达策略与输入上限，仅切换是否提供四块整体认识笔记，报告输入长度差；
+- mention：固定完全相同的记忆材料、检索命中与人格，仅替换一条主动提及说明（free vs restrained），并程序核对占位替换后其余系统提示词完全一致。
+
+默认离线（0 费用）：
     .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py
-真实模型对照（使用公开无提示合成剧本，不触碰个人聊天库，严格共享总上限）：
+    .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py --ablation notes
+    .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py --ablation mention
+真实模型对照（需用户显式授权额度，严格共享总上限）：
     .\\.venv\\Scripts\\python.exe scripts\\compare_holistic.py --live --max-calls 96 --seed 42
 """
 import argparse
@@ -20,6 +27,7 @@ from scripts.compare_strategies import CappedProvider, usage
 from yuyi import __version__
 from yuyi.config import Settings
 from yuyi.models import ChatInput
+from yuyi.persona import MENTION_POLICIES, build_v2_messages
 from yuyi.service import ChatService
 from yuyi.store import Store, uid
 
@@ -203,9 +211,205 @@ def run_strategy(
     }
 
 
+def _build_holistic_base(
+    fixture: dict,
+    config: dict,
+    temp_dir: Path,
+    budget: SharedBudget,
+    *,
+    provider_factory=None,
+) -> tuple[Path, str, dict, list[dict], list[str], list[dict]]:
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    db_path = temp_dir / "holistic_ablation_base.sqlite3"
+    store = Store(db_path)
+    settings = Settings(temp_dir)
+    provider = (
+        provider_factory(settings, store, temp_dir / "ablation-build.log", budget)
+        if provider_factory
+        else SharedCappedProvider(settings, store, temp_dir / "ablation-build.log", budget)
+    )
+    service = ChatService(store, provider, settings)
+    ws = store.create_workspace("ablation-holistic", "holistic")
+    wid = ws["id"]
+    origin = datetime(2026, 1, 1, 12, 0, 0)
+    store.now = lambda space_id: (origin + timedelta(days=store.workspace(space_id)["clock_days"])).isoformat()
+
+    run_cfg = {k: v for k, v in config.items() if not k.startswith("_")}
+    for sess in fixture["sessions"]:
+        with store.connect() as db:
+            db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (sess["day"], wid))
+        sid = store.create_session(wid, sess["title"])["id"]
+        for msg in sess["messages"]:
+            service.chat(wid, sid, ChatInput(content=msg, request_id=uid()), config_override=run_cfg)
+
+    with store.connect() as db:
+        db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (fixture["advance_to_day"], wid))
+    service.memory.maintain(wid, 0)
+    rev_out = service.review_holistic(wid, force=True, config_override=run_cfg)
+    build_usage = usage(store, wid)
+    build_failures = _failed_calls_summary(store, wid)
+    return db_path, wid, service.holistic.get_state(wid), build_usage, (rev_out.get("warnings") or []), build_failures
+
+
+def run_ablation(
+    ablation: str,
+    fixture: dict,
+    config: dict,
+    temp_dir: Path,
+    seed: int,
+    budget: SharedBudget,
+    *,
+    provider_factory=None,
+) -> dict:
+    """运行严格单变量受控消融（notes 或 mention）。"""
+    assert ablation in {"notes", "mention"}
+    base_db, wid, h_state, build_usage, rev_warnings, build_failures = _build_holistic_base(
+        fixture, config, temp_dir, budget, provider_factory=provider_factory,
+    )
+    origin = datetime(2026, 1, 1, 12, 0, 0)
+    run_cfg = {k: v for k, v in config.items() if not k.startswith("_")}
+    run_cfg["holistic_tool_lookup"] = False  # 固定检索命中以保证严格单变量控制
+    settings = Settings(temp_dir)
+
+    cond_names = ("with_notes", "without_notes") if ablation == "notes" else ("free", "restrained")
+    per_cond = {c: [] for c in cond_names}
+    comparisons = []
+
+    for idx, probe in enumerate(fixture["probes"]):
+        # 先在冻结快照上仅执行一次检索，两组严格共享完全相同的检索结果与活跃卡片
+        snap_db = temp_dir / f"ablation-{ablation}-probe-{idx}-lookup.sqlite3"
+        snap_db.write_bytes(base_db.read_bytes())
+        lk_store = Store(snap_db)
+        lk_store.now = lambda space_id: (origin + timedelta(days=lk_store.workspace(space_id)["clock_days"])).isoformat()
+        lk_provider = (
+            provider_factory(settings, lk_store, temp_dir / f"ablation-lk-{idx}.log", budget)
+            if provider_factory
+            else SharedCappedProvider(settings, lk_store, temp_dir / f"ablation-lk-{idx}.log", budget)
+        )
+        lk_service = ChatService(lk_store, lk_provider, settings)
+        active_cards = lk_service.holistic.eligible_cards(wid, lk_service.memory, include_archived=False)
+        shared_lookup = lk_service.holistic.decide_and_lookup(
+            wid, f"lk-{seed}-{idx}", probe["query"], h_state, [], lk_provider, lk_service.memory, run_cfg,
+        )
+
+        if ablation == "notes":
+            empty_state = {
+                **h_state,
+                "user_model": "",
+                "relationship_model": "",
+                "self_model": "",
+                "recent_digest": "",
+                "evidence": [],
+            }
+            asm_with = lk_service.holistic.assemble_context(
+                wid, probe["query"], h_state, [], shared_lookup, active_cards=active_cards,
+            )
+            asm_without = lk_service.holistic.assemble_context(
+                wid, probe["query"], empty_state, [], shared_lookup, active_cards=active_cards,
+            )
+            pairs = [("with_notes", asm_with, asm_with["mention_policy"]), ("without_notes", asm_without, asm_with["mention_policy"])]
+            comparisons.append({
+                "probe_id": probe["id"],
+                "input_chars_with_notes": len(asm_with["context"]),
+                "input_chars_without_notes": len(asm_without["context"]),
+                "input_chars_diff": len(asm_with["context"]) - len(asm_without["context"]),
+                "shared_lookup_hits": len(shared_lookup.get("hits") or []),
+            })
+        else:
+            asm_free = lk_service.holistic.assemble_context(
+                wid, probe["query"], h_state, [], shared_lookup,
+                active_cards=active_cards, forced_mention_policy="free",
+            )
+            asm_restrained = lk_service.holistic.assemble_context(
+                wid, probe["query"], h_state, [], shared_lookup,
+                active_cards=active_cards, forced_mention_policy="restrained",
+            )
+            # 固定相同历史材料，仅替换 mention_policy 一句；程序核对占位替换后其余 prompt 完全一致
+            msgs_free = build_v2_messages(probe["query"], [], asm_free["context"], mention_policy=asm_free["mention_policy"])
+            msgs_res = build_v2_messages(probe["query"], [], asm_restrained["context"], mention_policy=asm_restrained["mention_policy"])
+            norm_free = msgs_free[0]["content"].replace(MENTION_POLICIES["free"], "<<MENTION_POLICY>>")
+            norm_res = msgs_res[0]["content"].replace(MENTION_POLICIES["restrained"], "<<MENTION_POLICY>>")
+            prompt_equal = (norm_free == norm_res) and (msgs_free[1:] == msgs_res[1:])
+            assert prompt_equal, f"Mention ablation prompt mismatch on probe {probe['id']}"
+            pairs = [("free", asm_free, asm_free["mention_policy"]), ("restrained", asm_restrained, asm_restrained["mention_policy"])]
+            comparisons.append({
+                "probe_id": probe["id"],
+                "prompt_equal_except_mention_policy": prompt_equal,
+                "effective_policies": [asm_free["mention_policy"], asm_restrained["mention_policy"]],
+                "context_chars": len(asm_free["context"]),
+            })
+
+        for cond, asm, mp in pairs:
+            c_db = temp_dir / f"ablation-{ablation}-{idx}-{cond}.sqlite3"
+            c_db.write_bytes(base_db.read_bytes())
+            c_store = Store(c_db)
+            c_store.now = lambda space_id: (origin + timedelta(days=c_store.workspace(space_id)["clock_days"])).isoformat()
+            pre_max = c_store.one("SELECT COALESCE(MAX(rowid), 0) AS m FROM llm_calls WHERE workspace_id=?", (wid,))["m"]
+            c_provider = (
+                provider_factory(settings, c_store, temp_dir / f"ablation-{idx}-{cond}.log", budget)
+                if provider_factory
+                else SharedCappedProvider(settings, c_store, temp_dir / f"ablation-{idx}-{cond}.log", budget)
+            )
+            c_cfg = {
+                **run_cfg,
+                "mention_policy": mp,
+                "demo_holistic_info": {
+                    "hits": shared_lookup.get("hits") or [],
+                    "current_only": asm.get("past_policy") == "current_only",
+                    "implicit_only": asm.get("past_policy") == "implicit_only",
+                },
+            }
+            reply = c_provider.reply(
+                wid, f"ab-{seed}-{idx}-{cond}", probe["query"], [], asm["context"], [], c_cfg,
+            )
+            p_calls = c_store.rows(
+                "SELECT stage, model, input_tokens, output_tokens, latency_ms, success, created_at FROM llm_calls WHERE workspace_id=? AND rowid>? ORDER BY rowid ASC",
+                (wid, pre_max),
+            )
+            per_cond[cond].append({
+                "id": probe["id"],
+                "name": probe["name"],
+                "query": probe["query"],
+                "reply": reply,
+                "context": asm["context"],
+                "context_chars": len(asm["context"]),
+                "mention_policy": mp,
+                "holistic": asm,
+                "calls": p_calls,
+                "failed_calls": [c for c in p_calls if not c["success"]],
+            })
+
+    build_calls_total = sum(u["calls"] for u in build_usage)
+    build_calls_ok = sum(u["succeeded"] for u in build_usage)
+    runs = {}
+    for cond in cond_names:
+        probes = per_cond[cond]
+        p_total = sum(len(p["calls"]) for p in probes)
+        p_ok = sum(sum(1 for c in p["calls"] if c["success"]) for p in probes)
+        runs[cond] = {
+            "strategy": f"holistic:{ablation}:{cond}",
+            "build_summary": {
+                "calls": build_calls_total,
+                "succeeded": build_calls_ok,
+                "failed": build_calls_total - build_calls_ok,
+                "failures": build_failures,
+                "final_review_warnings": rev_warnings,
+            },
+            "probe_summary": {
+                "calls": p_total,
+                "succeeded": p_ok,
+                "failed": p_total - p_ok,
+                "failures": [f for p in probes for f in p["failed_calls"]],
+            },
+            "probes": probes,
+        }
+    return {"ablation": ablation, "conditions": list(cond_names), "comparisons": comparisons, "runs": runs, "holistic_state": h_state}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--live", action="store_true")
+    parser.add_argument("--ablation", choices=["product", "notes", "mention"], default="product")
     parser.add_argument("--max-calls", type=int, default=96)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--fixture", type=Path, default=ROOT / "experiments/holistic_eval.json")
@@ -214,7 +418,7 @@ def main():
 
     raw = args.fixture.read_bytes()
     fixture = json.loads(raw)
-    target = args.output or (ROOT / "artifacts" / f"holistic-{'live' if args.live else 'offline'}-{datetime.now():%Y%m%d-%H%M%S-%f}")
+    target = args.output or (ROOT / "artifacts" / f"holistic-{args.ablation}-{'live' if args.live else 'offline'}-{datetime.now():%Y%m%d-%H%M%S-%f}")
     target.mkdir(parents=True, exist_ok=False)
     print(target, flush=True)
 
@@ -235,18 +439,29 @@ def main():
             sync_holistic_review=True,
         )
         budget = SharedBudget(args.max_calls if args.live else 0)
-        runs = {}
-        for strat in ("lifecycle", "holistic"):
-            runs[strat] = run_strategy(strat, fixture, config, tmp_path, args.seed, budget)
-            bs = runs[strat]["build_summary"]
-            ps = runs[strat]["probe_summary"]
-            print(
-                f"{strat} attempts={runs[strat]['attempts']} | "
-                f"build={bs['succeeded']}/{bs['calls']} (failed={bs['failed']}) | "
-                f"probe={ps['succeeded']}/{ps['calls']} (failed={ps['failed']}) | "
-                f"archived={runs[strat]['archived_card_count']}/{len(runs[strat]['cards'])}",
-                flush=True,
-            )
+        comparisons = None
+        if args.ablation == "product":
+            cond_pair = ["lifecycle", "holistic"]
+            runs = {}
+            for strat in cond_pair:
+                runs[strat] = run_strategy(strat, fixture, config, tmp_path, args.seed, budget)
+                bs = runs[strat]["build_summary"]
+                ps = runs[strat]["probe_summary"]
+                print(
+                    f"{strat} attempts={runs[strat]['attempts']} | "
+                    f"build={bs['succeeded']}/{bs['calls']} (failed={bs['failed']}) | "
+                    f"probe={ps['succeeded']}/{ps['calls']} (failed={ps['failed']}) | "
+                    f"archived={runs[strat]['archived_card_count']}/{len(runs[strat]['cards'])}",
+                    flush=True,
+                )
+        else:
+            ab = run_ablation(args.ablation, fixture, config, tmp_path, args.seed, budget)
+            cond_pair = ab["conditions"]
+            runs = ab["runs"]
+            comparisons = ab["comparisons"]
+            for cond in cond_pair:
+                ps = runs[cond]["probe_summary"]
+                print(f"{args.ablation}:{cond} probe={ps['succeeded']}/{ps['calls']} (failed={ps['failed']})", flush=True)
 
         assert budget.used <= (args.max_calls if args.live else 0)
         total_failed = sum(
@@ -255,6 +470,7 @@ def main():
         )
         result = {
             "version": __version__,
+            "ablation": args.ablation,
             "live": args.live,
             "model": config["model"] if args.live else "demo",
             "seed": args.seed,
@@ -263,6 +479,7 @@ def main():
             "fixture_sha256": hashlib.sha256(raw).hexdigest(),
             "total_attempts": budget.used,
             "total_failed_calls": total_failed,
+            "comparisons": comparisons,
             "runs": runs,
         }
         (target / "audit.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -273,11 +490,11 @@ def main():
             else "> 本次运行记录的构建与提问阶段模型调用均无失败项（仍以 `audit.json` 原始明细为准）。"
         )
         blind_lines = [
-            f"# v0.4.0（lifecycle）vs v{__version__}（holistic）无提示词泄露长周期盲读对比",
+            f"# v{__version__} 盲读对照（mode={args.ablation}: {cond_pair[0]} vs {cond_pair[1]}）",
             "",
             status_banner,
             "",
-            "先阅读下方跨越 78 天的 12 段历史（第 95 天提问），再逐题选出更像“真正了解你、也有分寸的伙伴”的回答（可并列，也可都不选）。",
+            "先阅读下方历史对话，再逐题选出更像“真正了解你、也有分寸的伙伴”的回答（可并列，也可都不选）。",
             "",
             "## 历史对话",
         ]
@@ -287,7 +504,7 @@ def main():
         key_map = []
         rng = random.Random(args.seed)
         for idx, probe in enumerate(fixture["probes"]):
-            order = ["lifecycle", "holistic"]
+            order = list(cond_pair)
             rng.shuffle(order)
             blind_lines += [f"## 题目 {idx + 1}：{probe['query']}", ""]
             mapping = []
@@ -298,7 +515,7 @@ def main():
             key_map.append(f"- 题目 {idx + 1}（{probe['name']}）：{' ｜ '.join(mapping)}")
         (target / "blind.md").write_text("\n".join(blind_lines), encoding="utf-8")
         (target / "key.md").write_text("# 盲读答案对照\n\n" + "\n".join(key_map) + "\n", encoding="utf-8")
-        print(f"完成，共享上限内合计尝试 {budget.used}/{result['max_calls']} 次，失败 {total_failed} 次。结果见 {target}")
+        print(f"完成（ablation={args.ablation}），共享上限内合计尝试 {budget.used}/{result['max_calls']} 次，失败 {total_failed} 次。结果见 {target}")
 
 
 if __name__ == "__main__":

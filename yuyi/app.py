@@ -37,7 +37,7 @@ def create_app(data_dir=None, transport=None):
     app = FastAPI(title="余忆本地原型", version=__version__, docs_url="/api/docs", redoc_url=None)
     app.state.store, app.state.service, app.state.settings = store, service, settings
     if not store.rows("SELECT id FROM workspaces LIMIT 1"):
-        workspace = store.create_workspace("我的余忆", "lifecycle")
+        workspace = store.create_workspace("我的余忆", "holistic")
         store.create_session(workspace["id"])
 
     @app.middleware("http")
@@ -396,6 +396,7 @@ def create_app(data_dir=None, transport=None):
             "workspace": store.workspace(wid),
             "session": new,
             "suggested_message": "你还记得我当初为什么放弃那个老方案吗？",
+            "notice": "已创建隔离的离线规则演示空间（未连接真实模型）。",
         }
 
     @app.post("/api/demo/profile", status_code=201)

@@ -151,7 +151,7 @@
             <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
           </div>
           <div class="menu-separator"></div>
-          <button type="button" id="openProfile" class="mode-toggle-button user-only" data-i18n="profile_open">查看相处印象</button>
+          <button type="button" id="openProfile" class="mode-toggle-button user-only" data-i18n="profile_open">查看余忆对我的印象</button>
           <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯净用户界面与开发者研究台之间切换" data-i18n-title="mode_toggle_title">
             <svg class="mode-icon user-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M5.2 5.2L2.4 8L5.2 10.8M10.8 5.2L13.6 8L10.8 10.8M9.1 3.4L6.9 12.6" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round"/>
@@ -204,6 +204,11 @@
               </button>
             </div>
           </div>
+          <div id="turnControlBar" class="turn-control-bar" role="group" aria-label="本轮记忆控制" data-i18n-aria="turn_ctrl_aria">
+            <button type="button" id="btnNoPastMention" class="turn-ctrl-pill" data-history-mode="no_past_mention" aria-pressed="false" data-i18n="turn_no_past_mention">不提往事</button>
+            <button type="button" id="btnCurrentOnly" class="turn-ctrl-pill" data-history-mode="current_only" aria-pressed="false" data-i18n="turn_current_only">本轮只看这条</button>
+            <span id="historyModeHint" class="turn-ctrl-hint" hidden></span>
+          </div>
           <div id="starters" class="starter-grid">
             <button type="button" data-prompt="今天午饭在巷子里一家有实力的线下店吃了白切鸡，比普通外卖强多了。" data-i18n-prompt="starter1_prompt" data-draft="starter1_draft">
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.6 14.8A8.8 8.8 0 1 0 5 17l-.9 4 4.6-1.5c4.3 1.7 8.9-.6 10.9-4.7Z"/><path d="M8 10h8m-8 4h5"/></svg>
@@ -234,8 +239,9 @@
       <div class="content-container">
         <div class="page-intro">
           <div>
+            <button type="button" id="userBackToChat" class="subtle-button user-only back-chat-btn" data-i18n="user_back_chat">← 返回聊天</button>
             <h2 data-i18n="memories_heading">留下的记忆</h2>
-            <p data-i18n="memories_desc">每一张卡片均关联原始对话依据。你可以随时核查来源、修正误解，或让某段经历归档淡出。</p>
+            <p data-i18n="memories_desc">每一条认识和卡片均关联原始对话依据。你可以随时核查来源、修正误解，或移出不再适用的依据。</p>
           </div>
           <a id="exportLink" class="export-btn" href="#">
             <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.8V10.5M8 10.5L5 7.5M8 10.5L11 7.5M3 13H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
@@ -256,7 +262,7 @@
               <summary id="profileCount"></summary>
               <div id="profileEvidence"></div>
             </details>
-            <div class="profile-actions">
+            <div class="profile-actions dev-only">
               <button type="button" class="subtle-button" id="profileImport" data-i18n="profile_import">从旧对话补充</button>
               <button type="button" class="subtle-button" id="profileDemo" data-i18n="profile_demo">体验跨话题示例</button>
               <button type="button" class="subtle-button" id="holisticDemo" data-i18n="holistic_demo">体验整体认识示例</button>
@@ -267,11 +273,13 @@
         <article class="panel portrait holistic-panel" id="holisticPanel" hidden>
           <div class="portrait-header">
             <div>
-              <h3 data-i18n="holistic_title">四块整体认识（v0.5.4 试验）</h3>
-              <p id="holisticMeta"></p>
+              <h3 class="dev-only" data-i18n="holistic_title">四块整体认识（v0.6.0）</h3>
+              <h3 class="user-only" data-i18n="holistic_title_user">余忆对我的印象</h3>
+              <p id="holisticMeta" class="dev-only"></p>
+              <p id="holisticUserNote" class="user-only" data-i18n="holistic_user_note">这些认识来自你们过去的对话，每条都附有原话出处。你可以随时展开核对或移出不想再作为依据的话。</p>
             </div>
             <div class="profile-actions">
-              <button type="button" class="subtle-button" id="holisticReviewBtn" data-i18n="holistic_review_btn">立即复盘整理</button>
+              <button type="button" class="subtle-button" id="holisticReviewBtn" data-i18n="holistic_review_btn">立即整理</button>
             </div>
           </div>
           <div id="holisticGrid" class="holistic-grid" aria-live="polite"></div>
@@ -280,7 +288,7 @@
               <summary id="holisticCount"></summary>
               <div id="holisticEvidence"></div>
             </details>
-            <div class="profile-actions">
+            <div class="profile-actions dev-only">
               <button type="button" class="subtle-button" id="holisticDemoAlt" data-i18n="holistic_demo">体验整体认识示例</button>
             </div>
           </div>
@@ -509,10 +517,10 @@
       </label>
       <label><span data-i18n="lbl_ws_strategy">跨会话记忆策略</span>
         <select id="strategyInput">
-          <option value="lifecycle" data-i18n="opt_strat_lifecycle">情景与生命周期 · 差异化淡化、试探习惯与累积印象</option>
-          <option value="holistic" data-i18n="opt_strat_holistic">整体认识协同（v0.5 试验）· 四块复盘、自主翻库与 1 万字预算</option>
-          <option value="summary" data-i18n="opt_strat_summary">整理摘要 · 维护滚动摘要快照，不按时间归档</option>
-          <option value="none" data-i18n="opt_strat_none">关闭跨会话记忆 · 仅使用当前会话近期窗口</option>
+          <option value="holistic" selected data-i18n="opt_strat_holistic">整体认识与卡片协同（默认主线）· 四块复盘、按需补查与 1 万字记忆预算</option>
+          <option value="lifecycle" data-i18n="opt_strat_lifecycle">开发者对照 · 卡片生命周期（旧版默认路线）</option>
+          <option value="summary" data-i18n="opt_strat_summary">开发者对照 · 整理摘要（滚动摘要快照，不按时间归档）</option>
+          <option value="none" data-i18n="opt_strat_none">开发者对照 · 关闭跨会话记忆（仅当前会话窗口）</option>
         </select>
       </label>
       <div class="dialog-actions">
@@ -535,7 +543,7 @@
         <textarea id="detailContent" rows="3" maxlength="600"></textarea>
       </label>
       <div class="two-columns">
-        <div class="importance-field">
+        <div class="importance-field dev-only">
           <div class="importance-head">
             <label for="detailImportance"><span data-i18n="lbl_mem_importance">保留重要度：</span></label>
             <input id="detailImportanceNumber" class="importance-number" type="number" min="0" max="1" step="0.01" inputmode="decimal" aria-label="保留重要度数值" data-i18n-aria="lbl_mem_importance">
@@ -551,7 +559,7 @@
           </select>
         </label>
       </div>
-      <p id="detailMeta" class="detail-meta-box"></p>
+      <p id="detailMeta" class="detail-meta-box dev-only"></p>
       <div class="dialog-actions">
         <button type="button" id="deleteMemory" class="danger-button" data-i18n="btn_del_mem">删除此记忆卡片</button>
         <button type="submit" id="saveMemory" class="primary-button" data-i18n="btn_save_mem">保存修订</button>
@@ -559,7 +567,7 @@
     </form>
     <h3 class="sources-title" data-i18n="sources_heading">关联的原始对话依据</h3>
     <div id="detailSources"></div>
-    <details>
+    <details class="dev-only">
       <summary data-i18n="changes_summary">生命周期变化日志与研究者手动证据确认</summary>
       <p class="muted" data-i18n="changes_hint">自动强化至少相隔 12 小时。手动确认时，复述同一事件请用相同标识。</p>
       <div id="evidenceTools"></div>

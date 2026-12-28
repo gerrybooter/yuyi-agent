@@ -31,7 +31,7 @@ from .holistic import (
     demo_review_holistic,
 )
 
-DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_rewrite", "proactive_rewrite"}
+DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_after_lookup", "reply_rewrite", "proactive_rewrite"}
 STANCE_TRIGGER_CUES = (
     "我觉得", "我偏", "偏向", "我站", "我更", "我倾向", "更倾向", "在我看来", "我选",
     "我挺喜欢", "我不太喜欢", "改观", "被你说服", "说服我", "收回",
@@ -144,6 +144,11 @@ class ProviderError(RuntimeError):
     pass
 
 
+class ToolsUnsupportedError(ProviderError):
+    """服务端不支持 OpenAI-compatible tools 参数时抛出，由上层无感退回受控 JSON 检索判断。"""
+    pass
+
+
 def _network_error_message(error):
     """只检查异常类别/错误码，不把包含地址或凭据的底层异常原样暴露。"""
     current = error
@@ -229,6 +234,62 @@ class Provider:
                 raise ProviderError("模型没有返回可用文字。")
             success = True
             return content
+        except ProviderError:
+            raise
+        except httpx.HTTPError as exc:
+            raise ProviderError(_network_error_message(exc)) from exc
+        except (ValueError, KeyError, IndexError, TypeError) as exc:
+            raise ProviderError("模型服务已响应，但返回内容不是有效的 Chat Completions 回复。请核对基础地址是否为 API 地址，而不是官网聊天页面。") from exc
+        finally:
+            with self.store.connect() as db:
+                db.execute("INSERT INTO llm_calls VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+                           (uid(), workspace_id, request_id, stage, "api", config["model"],
+                            usage.get("prompt_tokens"), usage.get("completion_tokens"),
+                            (time.perf_counter() - start) * 1000, int(success), utcnow()))
+
+    def complete_message(
+        self,
+        workspace_id,
+        request_id,
+        stage,
+        messages,
+        config,
+        *,
+        tools: list[dict] | None = None,
+        tool_choice: str | None = None,
+    ) -> dict:
+        """发起支持只读工具调用的 Chat Completions 请求，返回 OpenAI message 对象。"""
+        start = time.perf_counter()
+        success, usage = False, {}
+        try:
+            if not config["model"]:
+                raise ProviderError("尚未填写模型名称，请在模型设置中配置。")
+            body: dict = {"model": config["model"], "messages": messages}
+            if stage in DIALOGUE_TEMPERATURE_STAGES and config.get("temperature") is not None:
+                body["temperature"] = float(config["temperature"])
+            if tools:
+                body["tools"] = tools
+                body["tool_choice"] = tool_choice or "auto"
+            headers = {"Content-Type": "application/json"}
+            if config["api_key"]:
+                headers["Authorization"] = "Bearer " + config["api_key"]
+            with httpx.Client(timeout=75, transport=self.transport, follow_redirects=False) as client:
+                response = client.post(config["base_url"].rstrip("/") + "/chat/completions", json=body, headers=headers)
+            if response.status_code >= 400:
+                if tools and response.status_code in {400, 404, 422, 501}:
+                    low = (response.text or "").lower()
+                    if any(k in low for k in ("tool", "function", "unsupported", "unknown", "invalid")):
+                        raise ToolsUnsupportedError(_api_error_message(response, config))
+                raise ProviderError(_api_error_message(response, config))
+            result = response.json()
+            msg = result["choices"][0]["message"]
+            usage = result.get("usage") or {}
+            has_content = isinstance(msg.get("content"), str) and bool(msg["content"].strip())
+            has_tools = isinstance(msg.get("tool_calls"), list) and bool(msg["tool_calls"])
+            if not has_content and not has_tools:
+                raise ProviderError("模型没有返回可用文字或工具调用。")
+            success = True
+            return msg
         except ProviderError:
             raise
         except httpx.HTTPError as exc:
@@ -548,11 +609,13 @@ class Provider:
             if "demo_holistic_info" in config:
                 info = config["demo_holistic_info"]
                 hits = info.get("hits") or []
+                if info.get("current_only"):
+                    return "离线规则演示（未连真实模型）：已按「本轮只看当前」跳过全部历史与记忆。点下方查看本轮依据。"
+                if info.get("implicit_only"):
+                    return "离线规则演示（未连真实模型）：已按「本轮不提往事」关闭翻库与显式旧事提及。点下方查看本轮依据。"
                 if hits:
-                    return f"离线演示（自主翻库命中 {len(hits)} 条）：查到原话「{hits[0]['content'][:90]}」。点下方查看本轮依据。"
-                if info.get("temp_override"):
-                    return "离线演示：检测到你当下想换轻松口味，已优先听从眼前要求。点下方查看本轮依据。"
-                return "离线演示：本轮直接凭四块整体认识回应，无需翻库。点下方查看本轮依据。"
+                    return f"离线规则演示（未连真实模型 · 翻库命中 {len(hits)} 条）：查到原话「{hits[0]['content'][:90]}」。点下方查看本轮依据。"
+                return "离线规则演示（未连真实模型）：本轮直接凭整体认识回应，未翻库。点下方查看本轮依据。"
             return demo_reply(text, selected, cross_session_tail=cross_session_tail)
 
         applied_temp = config.get("temperature")
@@ -614,6 +677,142 @@ class Provider:
         }
         return reply_text
 
+    def reply_with_tools(
+        self,
+        workspace_id,
+        request_id,
+        text,
+        recent,
+        context,
+        selected,
+        config,
+        *,
+        tools: list[dict],
+        tool_executor,
+        cross_session_tail=None,
+        familiarity_text: str = "",
+        timeline_footprints: list[dict] | None = None,
+        digital_life_notes: list[dict] | None = None,
+        now_iso: str | None = None,
+    ) -> tuple[str, dict]:
+        """单轮模型直答 + 按需只读检索工具调用（最多 1 轮受控查询，严禁任意 SQL）。"""
+        persona_mode = config.get("persona_mode", "v2_banter")
+        if persona_mode == "v2_direct":
+            persona_mode = "v2_banter"
+        if normalized(text).removeprefix("余忆").rstrip("吗么啊呢") in DIRECT_IDENTITY_QUESTIONS:
+            self._reply_meta[request_id] = {
+                "persona_mode": persona_mode,
+                "persona_version": "identity-v1",
+                "scene": "identity",
+                "scene_label": "固定身份答复",
+                "temperature": None,
+            }
+            return "我是余忆，一个 AI，没有性别。", {
+                "need_lookup": False, "queries": [], "reason": "固定身份答复，跳过翻库。", "hits": [], "mode": "skipped",
+            }
+
+        applied_temp = config.get("temperature")
+        messages = build_v2_messages(
+            text, recent, context,
+            cross_session_tail=cross_session_tail,
+            familiarity_text=familiarity_text,
+            timeline_footprints=timeline_footprints,
+            digital_life_notes=digital_life_notes,
+            now_iso=now_iso,
+            mention_policy=config.get("mention_policy", "holistic"),
+        )
+        msg = self.complete_message(
+            workspace_id, request_id, "reply", messages, config, tools=tools, tool_choice="auto",
+        )
+        lookup_info = {
+            "need_lookup": False,
+            "queries": [],
+            "include_assistant": False,
+            "reason": "回复模型直接判断眼前信息已足够，未调用翻库工具。",
+            "hits": [],
+            "mode": "tool",
+        }
+        tool_calls = msg.get("tool_calls") or []
+        if tool_calls:
+            # 严格白名单：仅允许调用受控只读工具 search_past_memory，每轮最多执行 1 次
+            picked_call = None
+            for tc in tool_calls:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                if fn.get("name") == "search_past_memory":
+                    picked_call = tc
+                    break
+            if picked_call is None:
+                raw = str(msg.get("content") or "").strip()
+                if not raw:
+                    raise ProviderError("模型发起了未授权的工具调用，已拦截。")
+            else:
+                fn = picked_call.get("function") or {}
+                raw_args = fn.get("arguments") or "{}"
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
+                except ValueError:
+                    parsed_args = {}
+                raw_queries = parsed_args.get("queries") if isinstance(parsed_args.get("queries"), list) else []
+                queries = [str(q).strip()[:80] for q in raw_queries if str(q).strip()][:2]
+                include_asst = bool(parsed_args.get("include_assistant", False))
+                reason = str(parsed_args.get("reason") or "回复模型申请补查历史记录")[:200]
+                tool_text, hits = tool_executor(queries, include_asst, reason)
+                lookup_info = {
+                    "need_lookup": bool(queries),
+                    "queries": queries,
+                    "include_assistant": include_asst,
+                    "reason": reason,
+                    "hits": hits,
+                    "mode": "tool",
+                }
+                call_id = str(picked_call.get("id") or "call_search_1")
+                followup_messages = [
+                    *messages,
+                    {
+                        "role": "assistant",
+                        "content": msg.get("content") or "",
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {"name": "search_past_memory", "arguments": json.dumps({"queries": queries, "include_assistant": include_asst}, ensure_ascii=False)},
+                            }
+                        ],
+                    },
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": "search_past_memory",
+                        "content": tool_text,
+                    },
+                ]
+                raw = self.complete(workspace_id, request_id, "reply_after_lookup", followup_messages, config)
+        else:
+            raw = str(msg.get("content") or "")
+
+        reply_text = strip_accidental_tags(raw)
+        ai_ism_hits = detect_ai_isms(reply_text)
+        rewritten = False
+        if ai_ism_hits and reply_text.strip():
+            try:
+                rewrite_messages = build_rewrite_messages(text, reply_text, ai_ism_hits)
+                rewritten_raw = self.complete(workspace_id, request_id, "reply_rewrite", rewrite_messages, config)
+                cleaned = strip_accidental_tags(rewritten_raw)
+                if cleaned:
+                    reply_text = cleaned
+                    rewritten = True
+            except ProviderError:
+                pass
+
+        self._reply_meta[request_id] = {
+            "persona_mode": "v2_banter",
+            "persona_version": PERSONA_VERSIONS["v2_banter"],
+            "ai_ism_hits": ai_ism_hits,
+            "rewritten": rewritten,
+            "temperature": applied_temp,
+        }
+        return reply_text, lookup_info
+
     def review_holistic(
         self,
         workspace_id: str,
@@ -646,11 +845,12 @@ class Provider:
             "recent_dialogue_messages": [
                 {
                     "id": m["id"],
+                    "session_id": m.get("session_id", "")[:12],
                     "role": m["role"],
                     "date": m["created_at"][:10],
-                    "content": m["content"][:400],
+                    "content": m["content"][:600],
                 }
-                for m in messages[-40:]
+                for m in messages
             ],
             "card_lifecycle_snapshot": [
                 {
@@ -682,8 +882,13 @@ class Provider:
         try:
             data = json.loads(raw)
             valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
-            if not isinstance(data, dict) or not (set(data) & (valid_sections | {"claims"})):
+            recognized_keys = valid_sections | {"claims", "episodes", "unchanged"}
+            if not isinstance(data, dict) or not (set(data) & recognized_keys):
                 raise ValueError("No recognized review fields")
+            if isinstance(data.get("unchanged"), bool):
+                pass
+            elif "unchanged" in data:
+                data["unchanged"] = bool(data["unchanged"])
             if isinstance(data, dict) and isinstance(data.get("claims"), list):
                 cleaned_claims = []
                 for item in data["claims"][:20]:
@@ -722,6 +927,55 @@ class Provider:
                 if data["claims"] and not cleaned_claims:
                     raise ValueError("No readable observations in nonempty review")
                 data["claims"] = cleaned_claims
+            if isinstance(data, dict) and isinstance(data.get("episodes"), list):
+                cleaned_eps = []
+                for item in data["episodes"][:6]:
+                    if not isinstance(item, dict):
+                        continue
+                    key = str(item.get("key") or "").strip()[:100]
+                    content = str(item.get("content") or "").strip()[:600]
+                    if not key or not content:
+                        continue
+                    kind = item.get("kind", "episode")
+                    if kind not in {"episode", "fact", "habit"}:
+                        kind = "episode"
+                    raw_quotes = item.get("quotes")
+                    cleaned_quotes = []
+                    malformed_q = 0
+                    if not isinstance(raw_quotes, list):
+                        malformed_q = 1
+                    else:
+                        if len(raw_quotes) > 4:
+                            malformed_q += len(raw_quotes) - 4
+                        for qr in raw_quotes[:4]:
+                            if not isinstance(qr, dict):
+                                malformed_q += 1
+                                continue
+                            mid = str(qr.get("message_id") or "").strip() if isinstance(qr.get("message_id"), str) else ""
+                            qt = str(qr.get("quote") or "").strip() if isinstance(qr.get("quote"), str) else ""
+                            if not mid or not qt or len(mid) > 100 or len(qt) > 500:
+                                malformed_q += 1
+                                continue
+                            cleaned_quotes.append({"message_id": mid, "quote": qt})
+                    raw_topics = item.get("topics") if isinstance(item.get("topics"), list) else []
+                    try:
+                        imp = max(0.0, min(1.0, float(item.get("importance", 0.55))))
+                    except (TypeError, ValueError):
+                        imp = 0.55
+                    cleaned_eps.append({
+                        "key": key,
+                        "event_id": str(item.get("event_id") or "").strip()[:100],
+                        "kind": kind,
+                        "content": content,
+                        "scope": str(item.get("scope") or "").strip()[:120],
+                        "importance": imp,
+                        "topics": [str(t).strip()[:32] for t in raw_topics[:8] if str(t).strip()],
+                        "quotes": cleaned_quotes,
+                        "malformed_quotes": malformed_q,
+                    })
+                if data["episodes"] and not cleaned_eps:
+                    raise ValueError("No readable episode proposals in nonempty episodes list")
+                data["episodes"] = cleaned_eps
             if isinstance(data, dict) and isinstance(data.get("evidence"), list):
                 cleaned_ev = []
                 malformed_ev = []

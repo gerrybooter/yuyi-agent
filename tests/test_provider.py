@@ -43,7 +43,7 @@ def test_read_timeout_has_specific_message(tmp_path):
 
 
 def setup(client):
-    wid=client.get('/api/workspaces').json()[0]['id']
+    wid=client.post('/api/workspaces',json={'name':'legacy-provider','strategy':'lifecycle'}).raise_for_status().json()['id']
     sid=client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
     response=client.put('/api/settings',json={'provider':'api','base_url':'https://model.example/v1','model':'test-model','api_key':'placeholder-not-a-real-key','json_mode':True})
     assert 'api_key' not in response.json()
@@ -122,7 +122,7 @@ def test_optional_embedding_recalls_cross_wording_and_hides_embedding_key(tmp_pa
         return httpx.Response(200, json={'choices': [{'message': {'content': '祝贺，手续慢慢办别着急。'}}], 'usage': {'prompt_tokens': 60, 'completion_tokens': 20}})
 
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
-        wid = client.get('/api/workspaces').json()[0]['id']
+        wid = client.post('/api/workspaces', json={'name': 'legacy-embed', 'strategy': 'lifecycle'}).raise_for_status().json()['id']
         s1 = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
         saved = client.put('/api/settings', json={
             'provider': 'api',
@@ -175,7 +175,7 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
         wid, sid = setup(client)
         r1 = client.post(f'/api/workspaces/{wid}/sessions/{sid}/chat', json={'content': '黄仁勋和马斯克谁更强？', 'request_id': uid()}).json()
         assert r1['debug']['persona_mode'] == 'v2_banter'
-        assert r1['debug']['persona_version'] == 'v2-natural-v13'
+        assert r1['debug']['persona_version'] == 'v2-natural-v14'
         assert r1['debug']['response_posture'] is None
         assert r1['debug']['rewritten'] is False
         assert r1['debug']['ai_ism_hits'] == []
@@ -205,8 +205,8 @@ def test_v2_banter_uses_lean_prompt_without_scripts_and_rewrites_cliches(tmp_pat
 
 @pytest.mark.parametrize("requested_mode,expected_mode,version,prefix", [
     ("v1_calm", "v1_calm", "fixed-v0.3", "你叫余忆，是 AI，没有性别"),
-    ("v2_banter", "v2_banter", "v2-natural-v13", "你叫余忆，是 AI，没有性别"),
-    ("v2_direct", "v2_banter", "v2-natural-v13", "你叫余忆，是 AI，没有性别"),
+    ("v2_banter", "v2_banter", "v2-natural-v14", "你叫余忆，是 AI，没有性别"),
+    ("v2_direct", "v2_banter", "v2-natural-v14", "你叫余忆，是 AI，没有性别"),
 ])
 def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, expected_mode, version, prefix):
     requests = []
@@ -219,7 +219,7 @@ def test_persona_modes_and_legacy_direct_migration(tmp_path, requested_mode, exp
         return httpx.Response(200, json={'choices': [{'message': {'content': '好的，那我给你讲一个冷笑话。'}}]})
 
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
-        wid = client.get('/api/workspaces').json()[0]['id']
+        wid = client.post('/api/workspaces', json={'name': 'legacy-persona', 'strategy': 'lifecycle'}).raise_for_status().json()['id']
         sid = client.get(f'/api/workspaces/{wid}/sessions').json()[0]['id']
         saved = client.put('/api/settings', json={
             'provider': 'api',

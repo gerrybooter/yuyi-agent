@@ -707,6 +707,125 @@ class MemoryEngine:
             db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
         return self.get(workspace_id, memory_id)
 
+    def upsert_holistic_episode(
+        self,
+        workspace_id: str,
+        *,
+        key: str,
+        content: str,
+        verified_quotes: list[dict],
+        event_id: str = "",
+        kind: str = "episode",
+        scope: str = "",
+        importance: float = 0.55,
+        topics: list[str] | None = None,
+        at: str | None = None,
+    ) -> dict | None:
+        """由定期复盘将多条围绕同一事件的原话归并写入/更新为一张底层卡片。
+
+        多条原话共享同一 event_id，仅首条标记为该事件锚点，绝不因拆成多句而误计为多次独立强化；
+        也不会覆盖用户已手动修改正文的卡片或突破拒绝黑名单。
+        """
+        if not verified_quotes or not key.strip() or not content.strip():
+            return None
+        stamp = at or self.store.now(workspace_id)
+        if kind not in {"episode", "fact", "habit"}:
+            kind = "episode"
+        blocked = self.is_rejected_backflow(workspace_id, kind, key, content)
+        if blocked:
+            msg = f"复盘归并经历「{key}」与已否决记忆高度重合，已阻止回流写入。"
+            with self.store.connect() as db:
+                self.store.log(
+                    db, workspace_id, None, "backflow_blocked", msg,
+                    {"candidate_kind": kind, "candidate_key": key, "candidate_content": content[:120]},
+                    {"rejection_id": blocked["id"]}, stamp,
+                )
+            return None
+
+        ordered_quotes = sorted(verified_quotes, key=lambda q: q.get("created_at") or stamp)
+        earliest_at = ordered_quotes[0].get("created_at") or stamp
+        latest_at = ordered_quotes[-1].get("created_at") or stamp
+        ev_id = (event_id or "").strip()[:80] or f"holistic_ev:{normalized(key)[:24]}:{earliest_at[:10]}"
+        clean_topics = [str(t).strip()[:32] for t in (topics or []) if str(t).strip()][:8] or topic_tags(content)
+        imp = max(0.0, min(1.0, float(importance)))
+
+        with self.store.connect() as db:
+            existing = db.execute(
+                """SELECT * FROM memories
+                   WHERE workspace_id=? AND kind=? AND memory_key=? AND status IN ('active','archived')
+                   ORDER BY rowid DESC LIMIT 1""",
+                (workspace_id, kind, key),
+            ).fetchone()
+            if existing:
+                memory_id = existing["id"]
+                manual_rewrite = db.execute(
+                    """SELECT 1 FROM memory_changes
+                       WHERE workspace_id=? AND memory_id=? AND action='user_edited'
+                         AND json_type(after_json, '$.content')='text' LIMIT 1""",
+                    (workspace_id, memory_id),
+                ).fetchone()
+                if manual_rewrite:
+                    return self.get(workspace_id, memory_id)
+                added_count = 0
+                for q in ordered_quotes:
+                    added_count += db.execute(
+                        "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,0)",
+                        (uid(), memory_id, q["message_id"], q["quote"][:400], ev_id),
+                    ).rowcount
+                if content.strip() != (existing["content"] or "").strip() or added_count > 0:
+                    db.execute(
+                        """UPDATE memories
+                           SET content=?, scope=?, topics=?, updated_at=?
+                           WHERE id=? AND workspace_id=?""",
+                        (
+                            content.strip()[:600],
+                            scope.strip()[:120] or existing["scope"],
+                            dumps(clean_topics),
+                            stamp,
+                            memory_id,
+                            workspace_id,
+                        ),
+                    )
+                    self.store.log(
+                        db, workspace_id, memory_id, "holistic_episode_merged",
+                        f"复盘合并同一事件的多条原话出处（event_id={ev_id}，不额外自强化）",
+                        {"content": existing["content"]},
+                        {"content": content.strip()[:240], "event_id": ev_id, "added_sources": added_count},
+                        stamp,
+                    )
+                    db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+            else:
+                memory_id = uid()
+                initial = 0.35 + 0.65 * imp
+                half_life = 3 + 27 * imp
+                habit_mode = "explicit" if kind == "habit" else ""
+                db.execute(
+                    """INSERT INTO memories(
+                        id,workspace_id,kind,memory_key,content,topics,emotion,scope,interaction_note,habit_mode,
+                        consolidated,embedding_json,importance,confidence,event_time,base_strength,half_life_days,
+                        strength_at,created_at,updated_at,supersedes)
+                        VALUES(?,?,?,?,?,?, '', ?, '', ?, 0, NULL, ?, 0.85, NULL, ?, ?, ?, ?, ?, NULL)""",
+                    (
+                        memory_id, workspace_id, kind, key.strip()[:100], content.strip()[:600],
+                        dumps(clean_topics), scope.strip()[:120], habit_mode, imp,
+                        initial, half_life, latest_at, earliest_at, stamp,
+                    ),
+                )
+                for idx, q in enumerate(ordered_quotes):
+                    db.execute(
+                        "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,?)",
+                        (uid(), memory_id, q["message_id"], q["quote"][:400], ev_id, 1 if idx == 0 else 0),
+                    )
+                self.store.log(
+                    db, workspace_id, memory_id, "holistic_episode_created",
+                    f"复盘将 {len(ordered_quotes)} 条关联原话整理为同一经历卡（event_id={ev_id}）",
+                    None,
+                    {"content": content.strip()[:240], "event_id": ev_id, "source_count": len(ordered_quotes), "importance": imp},
+                    stamp,
+                )
+                db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+        return self.get(workspace_id, memory_id)
+
     def maintain(self, workspace_id, advance_days=0):
         workspace = self.store.workspace(workspace_id)
         if advance_days:

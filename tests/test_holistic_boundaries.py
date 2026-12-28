@@ -99,13 +99,15 @@ def test_current_only_skips_all_other_model_stages(space):
     assert result["debug"]["recent_message_ids"] == []
 
 
-def test_ordinary_decision_is_not_self_doubt(space):
+def test_ordinary_decision_is_not_forced_into_companion(space):
     store, wid, _ = space
     h = HolisticEngine(store)
     state = dict(h.get_state(wid), user_model="写作的时候在意逻辑")
-    for q in ("你觉得我是不是应该换个键盘？", "你觉得我是不是应该订票？"):
-        assert h.assemble_context(wid, q, state, [], {})["mention_policy"] == "restrained"
-    assert h.assemble_context(wid, "我是不是不适合读研？", state, [], {})["mention_policy"] == "companion"
+    for q in ("你觉得我是不是应该换个键盘？", "你觉得我是不是应该订票？", "我是不是不适合读研？"):
+        assert h.assemble_context(wid, q, state, [], {})["mention_policy"] == "holistic"
+    # Frozen experimental condition override works for normal turns, while user refusal still wins
+    assert h.assemble_context(wid, "推荐部电影", state, [], {}, forced_mention_policy="restrained")["mention_policy"] == "restrained"
+    assert h.assemble_context(wid, "别提以前的事，推荐部电影", state, [], {}, forced_mention_policy="free")["mention_policy"] == "no_past_mention"
 
 
 def test_rejected_batch_preserves_valid_state_and_cursor_but_never_revives_exclusions(space):

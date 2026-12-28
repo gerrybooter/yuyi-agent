@@ -9,7 +9,7 @@ from yuyi.store import uid
 
 
 def _setup_api(client: TestClient, **extra_settings):
-    wid = client.get("/api/workspaces").json()[0]["id"]
+    wid = client.post("/api/workspaces", json={"name": "legacy-lifecycle", "strategy": "lifecycle"}).raise_for_status().json()["id"]
     sid = client.get(f"/api/workspaces/{wid}/sessions").json()[0]["id"]
     payload = {
         "provider": "api",

@@ -84,7 +84,7 @@ def test_situational_preference_and_current_request_override_inference(client):
 
 
 def test_distinct_turns_only_and_no_reinforcement_from_retry(client):
-    wid = client.get("/api/workspaces").json()[0]["id"]
+    wid = client.post("/api/workspaces", json={"name": "legacy-profile", "strategy": "lifecycle"}).raise_for_status().json()["id"]
     root = f"/api/workspaces/{wid}"
     sid = client.get(root + "/sessions").json()[0]["id"]
     text = "这个结论有什么证据？"
@@ -188,7 +188,7 @@ def test_live_protocol_uses_user_evidence_only_and_no_extra_calls(tmp_path):
 
     with TestClient(create_app(tmp_path, httpx.MockTransport(mock))) as c:
         c.put("/api/settings", json={"provider": "api", "model": "mock"}).raise_for_status()
-        wid = c.get("/api/workspaces").json()[0]["id"]
+        wid = c.post("/api/workspaces", json={"name": "legacy-live-profile", "strategy": "lifecycle"}).raise_for_status().json()["id"]
         root = "/api/workspaces/" + wid
         sid = c.get(root + "/sessions").json()[0]["id"]
         for i in range(3):
