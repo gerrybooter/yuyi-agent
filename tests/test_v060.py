@@ -453,9 +453,12 @@ def test_native_tool_calling_single_pass_lookup_exclusion_and_400_fallback(tmp_p
 
 
 def test_production_prompts_are_clean_of_test_scenarios_and_enforce_gender_neutrality():
-    combined = "\n".join([HOLISTIC_REVIEW_PROMPT, HOLISTIC_LOOKUP_PROMPT, HOLISTIC_MENTION_POLICY])
-    # Must explicitly guard against guessing gender / unstated motives
+    from yuyi.provider import EXTRACT_PROMPT
+
+    combined = "\n".join([HOLISTIC_REVIEW_PROMPT, HOLISTIC_LOOKUP_PROMPT, HOLISTIC_MENTION_POLICY, EXTRACT_PROMPT])
+    # Must explicitly guard against guessing gender / unstated motives in BOTH review and extraction!
     assert "绝不擅自写“他/她”" in HOLISTIC_REVIEW_PROMPT
+    assert "绝不擅自写“他/她”" in EXTRACT_PROMPT
     assert "用户" in HOLISTIC_REVIEW_PROMPT
     # Must NOT contain test-scenario words from discussions or pilot fixtures
     for leaked in ("布展", "展览", "邀请函", "吐司", "烘焙", "观鸟", "陶艺", "慢跑", "三千字", "写小说"):
@@ -493,4 +496,137 @@ def test_capped_provider_counts_complete_message_calls(tmp_path):
     provider = SharedCappedProvider(Settings(tmp_path), store, tmp_path / "cap.log", budget)
     with pytest.raises(RuntimeError, match="上限"):
         provider.complete_message("w", "r", "reply", [{"role": "user", "content": "hi"}], {"provider": "api"})
+
+
+def test_incremental_review_preserves_untouched_sections_and_respects_clear_and_dirty(tmp_path):
+    """Live-eval regression (Bug #1): incremental review updating only user_model/recent_digest
+    MUST preserve still-valid relationship_model & self_model (unless dirty or explicitly cleared)."""
+    store = Store(tmp_path / "inc_keep.sqlite3")
+    wid = store.create_workspace("增量保留", "holistic")["id"]
+    sid = store.create_session(wid)["id"]
+    h, m = HolisticEngine(store), MemoryEngine(store)
+
+    def add(role, text):
+        mid = uid()
+        with store.connect() as db:
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (mid, wid, sid, role, text, store.now(wid), uid()))
+        return mid
+
+    u1 = add("user", "我看资料时喜欢先看实操参数，别一上来铺理论。")
+    a1 = add("assistant", "收到，以后挑东西尽量先讲实操要点。")
+    st1, _, out1 = h.apply_review_output(
+        wid,
+        h.prepare_review_inputs(wid, m),
+        HolisticReviewOutput(claims=[
+            {"section": "user_model", "text": "喜欢先看实操参数。", "quotes": [{"message_id": u1, "quote": "先看实操参数"}]},
+            {"section": "relationship_model", "text": "约定了直奔实操要点。", "quotes": [{"message_id": u1, "quote": "别一上来铺理论"}]},
+            {"section": "self_model", "text": "我会先列实操要点再展开。", "quotes": [{"message_id": a1, "quote": "先讲实操要点"}]},
+            {"section": "recent_digest", "text": "聊了阅读资料的习惯。", "quotes": [{"message_id": u1, "quote": "我看资料时"}]},
+        ]),
+        memory_engine=m,
+    )
+    assert out1 == "applied" and st1["relationship_model"] and st1["self_model"]
+
+    # Review 2 only emits claims for user_model & recent_digest -> relationship_model & self_model MUST survive!
+    u2 = add("user", "周末打算多散步放松一下。")
+    st2, _, out2 = h.apply_review_output(
+        wid,
+        h.prepare_review_inputs(wid, m),
+        HolisticReviewOutput(claims=[
+            {"section": "user_model", "text": "喜欢先看实操参数，周末想散步放松。", "quotes": [
+                {"message_id": u1, "quote": "先看实操参数"},
+                {"message_id": u2, "quote": "周末打算多散步"},
+            ]},
+            {"section": "recent_digest", "text": "周末计划多散步放松。", "quotes": [{"message_id": u2, "quote": "多散步放松"}]},
+        ]),
+        memory_engine=m,
+    )
+    assert out2 == "applied"
+    assert "直奔实操要点" in st2["relationship_model"]
+    assert "先列实操要点" in st2["self_model"]
+    assert any(ev["section"] == "relationship_model" for ev in st2["evidence"])
+    assert any(ev["section"] == "self_model" for ev in st2["evidence"])
+
+    # Explicit clear_sections MUST clear the requested section cleanly
+    u3 = add("user", "今天晴天。")
+    st3, _, _ = h.apply_review_output(
+        wid,
+        h.prepare_review_inputs(wid, m),
+        HolisticReviewOutput(
+            clear_sections=["self_model"],
+            claims=[{"section": "recent_digest", "text": "今天晴天。", "quotes": [{"message_id": u3, "quote": "今天晴天"}]}],
+        ),
+        memory_engine=m,
+    )
+    assert st3["self_model"] == ""
+    assert "直奔实操要点" in st3["relationship_model"]
+
+    # After excluding u1 (dirty=True), prior relationship_model referencing u1 MUST NEVER be retained!
+    h.exclude_evidence(wid, u1)
+    st4, _, _ = h.apply_review_output(
+        wid,
+        h.prepare_review_inputs(wid, m),
+        HolisticReviewOutput(claims=[{"section": "recent_digest", "text": "今天晴天。", "quotes": [{"message_id": u3, "quote": "今天晴天"}]}]),
+        memory_engine=m,
+    )
+    assert st4["relationship_model"] == ""
+    assert "实操" not in st4["user_model"]
+
+
+def test_holistic_episode_deduplicates_single_turn_fragments_and_sets_truthful_initial_status(tmp_path):
+    """Live-eval regression (Bug #2): consolidating multi-turn episode supersedes covered single-turn
+    extract cards without blocking their raw messages, protects user-edited cards, and assigns truthful
+    archived status when already decayed below 0.18 at review time."""
+    from yuyi.models import Candidate
+
+    store = Store(tmp_path / "dedup.sqlite3")
+    base = datetime(2026, 1, 1, 12, 0, 0)
+    store.now = lambda wid: (base + timedelta(days=store.workspace(wid)["clock_days"])).isoformat()
+    wid = store.create_workspace("去重归并", "holistic")["id"]
+    sid = store.create_session(wid)["id"]
+    h, m = HolisticEngine(store), MemoryEngine(store)
+
+    def add_user(day, text):
+        with store.connect() as db:
+            db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (day, wid))
+            mid = uid()
+            db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (mid, wid, sid, "user", text, store.now(wid), uid()))
+        return mid
+
+    m1 = add_user(0, "这周练水彩调色快把我折腾烦了，画出来总发灰。")
+    m2 = add_user(2, "其实画风景本身我挺喜欢的，只是没控好水分比例。")
+    m3 = add_user(5, "今天先控干笔触再叠色，那张雨后街景通透多了，我端详了好半天。")
+    # Simulate per-turn extract creating two single-turn fragment cards
+    f1 = m.ingest(wid, m1, [Candidate(kind="episode", key="ep:wc_gray", content="练水彩发灰觉得烦", evidence_quote="画出来总发灰")], auto_confirm=True)[0][0]
+    f2 = m.ingest(wid, m3, [Candidate(kind="episode", key="ep:wc_clear", content="控干笔触画出了通透的雨后街景", evidence_quote="那张雨后街景通透多了")], auto_confirm=True)[0][0]
+
+    # Advance to Day 90 and consolidate via holistic review
+    with store.connect() as db:
+        db.execute("UPDATE workspaces SET clock_days=90 WHERE id=?", (wid,))
+    card = m.upsert_holistic_episode(
+        wid,
+        key="watercolor_moisture_arc",
+        event_id="ev_wc_01",
+        kind="episode",
+        content="水彩初期因水分没控好发灰烦躁，但其实喜欢画风景；控干笔触后画出通透雨后街景。",
+        scope="画画",
+        importance=0.65,
+        topics=["水彩"],
+        verified_quotes=[
+            {"message_id": m1, "quote": "画出来总发灰", "created_at": base.isoformat()},
+            {"message_id": m2, "quote": "只是没控好水分比例", "created_at": (base + timedelta(days=2)).isoformat()},
+            {"message_id": m3, "quote": "那张雨后街景通透多了", "created_at": (base + timedelta(days=5)).isoformat()},
+        ],
+    )
+    assert card is not None
+    # Created at Day 90 from Day 5 quotes -> strength already < 0.18, so truthful initial status is 'archived'
+    assert card["status"] == "archived"
+    # Covered single-turn fragments retired to 'superseded' (zero duplicate active/archived twins!)
+    by_id = {c["id"]: c for c in m.list(wid)}
+    assert by_id[f1]["status"] == "superseded"
+    assert by_id[f2]["status"] == "superseded"
+    # Raw messages MUST STILL be searchable via controlled_search (NOT blocked as superseded-only!)
+    hits = h.controlled_search(wid, m, ["雨后街景"])
+    assert any("雨后街景" in hit["content"] for hit in hits)
+
 

@@ -745,6 +745,7 @@ class MemoryEngine:
         ordered_quotes = sorted(verified_quotes, key=lambda q: q.get("created_at") or stamp)
         earliest_at = ordered_quotes[0].get("created_at") or stamp
         latest_at = ordered_quotes[-1].get("created_at") or stamp
+        quote_msg_ids = {q["message_id"] for q in ordered_quotes if q.get("message_id")}
         ev_id = (event_id or "").strip()[:80] or f"holistic_ev:{normalized(key)[:24]}:{earliest_at[:10]}"
         clean_topics = [str(t).strip()[:32] for t in (topics or []) if str(t).strip()][:8] or topic_tags(content)
         imp = max(0.0, min(1.0, float(importance)))
@@ -756,15 +757,44 @@ class MemoryEngine:
                    ORDER BY rowid DESC LIMIT 1""",
                 (workspace_id, kind, key),
             ).fetchone()
+
+            # 找出未被用户手改正文、且其全部出处都包含在本次归并原话集合内的零散旧卡（避免与逐轮 extract 重复建双胞胎卡）
+            edited_ids = {
+                r["memory_id"]
+                for r in db.execute(
+                    """SELECT DISTINCT memory_id FROM memory_changes
+                       WHERE workspace_id=? AND action='user_edited' AND memory_id IS NOT NULL
+                         AND json_type(after_json, '$.content')='text'""",
+                    (workspace_id,),
+                ).fetchall()
+            }
+            covered_fragments: list[dict] = []
+            if quote_msg_ids:
+                cand_rows = db.execute(
+                    """SELECT * FROM memories
+                       WHERE workspace_id=? AND kind IN ('episode','fact','habit') AND status IN ('active','archived')""",
+                    (workspace_id,),
+                ).fetchall()
+                for row in cand_rows:
+                    if existing and row["id"] == existing["id"]:
+                        continue
+                    if row["id"] in edited_ids:
+                        continue
+                    src_rows = db.execute(
+                        "SELECT message_id FROM memory_sources WHERE memory_id=?",
+                        (row["id"],),
+                    ).fetchall()
+                    src_ids = {r["message_id"] for r in src_rows}
+                    if src_ids and src_ids.issubset(quote_msg_ids):
+                        covered_fragments.append(dict(row))
+
+            # 若无同 key 旧卡、但恰好有 1 张同来源单消息旧卡且本次也是单消息更新，则原地更新避免重造卡片
+            if not existing and len(quote_msg_ids) == 1 and len(covered_fragments) == 1:
+                existing = covered_fragments.pop(0)
+
             if existing:
                 memory_id = existing["id"]
-                manual_rewrite = db.execute(
-                    """SELECT 1 FROM memory_changes
-                       WHERE workspace_id=? AND memory_id=? AND action='user_edited'
-                         AND json_type(after_json, '$.content')='text' LIMIT 1""",
-                    (workspace_id, memory_id),
-                ).fetchone()
-                if manual_rewrite:
+                if memory_id in edited_ids:
                     return self.get(workspace_id, memory_id)
                 added_count = 0
                 for q in ordered_quotes:
@@ -799,16 +829,18 @@ class MemoryEngine:
                 initial = 0.35 + 0.65 * imp
                 half_life = 3 + 27 * imp
                 habit_mode = "explicit" if kind == "habit" else ""
+                initial_str = strength({"base_strength": initial, "half_life_days": half_life, "strength_at": latest_at}, stamp)
+                initial_status = "archived" if initial_str < ARCHIVE_THRESHOLD else "active"
                 db.execute(
                     """INSERT INTO memories(
                         id,workspace_id,kind,memory_key,content,topics,emotion,scope,interaction_note,habit_mode,
                         consolidated,embedding_json,importance,confidence,event_time,base_strength,half_life_days,
-                        strength_at,created_at,updated_at,supersedes)
-                        VALUES(?,?,?,?,?,?, '', ?, '', ?, 0, NULL, ?, 0.85, NULL, ?, ?, ?, ?, ?, NULL)""",
+                        strength_at,status,created_at,updated_at,supersedes)
+                        VALUES(?,?,?,?,?,?, '', ?, '', ?, 0, NULL, ?, 0.85, NULL, ?, ?, ?, ?, ?, ?, NULL)""",
                     (
                         memory_id, workspace_id, kind, key.strip()[:100], content.strip()[:600],
                         dumps(clean_topics), scope.strip()[:120], habit_mode, imp,
-                        initial, half_life, latest_at, earliest_at, stamp,
+                        initial, half_life, latest_at, initial_status, earliest_at, stamp,
                     ),
                 )
                 for idx, q in enumerate(ordered_quotes):
@@ -820,10 +852,24 @@ class MemoryEngine:
                     db, workspace_id, memory_id, "holistic_episode_created",
                     f"复盘将 {len(ordered_quotes)} 条关联原话整理为同一经历卡（event_id={ev_id}）",
                     None,
-                    {"content": content.strip()[:240], "event_id": ev_id, "source_count": len(ordered_quotes), "importance": imp},
+                    {"content": content.strip()[:240], "event_id": ev_id, "source_count": len(ordered_quotes), "importance": imp, "status": initial_status},
                     stamp,
                 )
                 db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+
+            # 把已被本次完整归并卡完全覆盖的逐轮零散旧卡标为 superseded（保留完整溯源且不封堵有效原话）
+            for frag in covered_fragments:
+                db.execute(
+                    "UPDATE memories SET status='superseded', updated_at=? WHERE id=? AND workspace_id=?",
+                    (stamp, frag["id"], workspace_id),
+                )
+                self.store.log(
+                    db, workspace_id, frag["id"], "holistic_episode_consolidated",
+                    f"该单轮零散卡已被复盘完整经历卡（{key}）吸收归并",
+                    {"content": frag["content"][:200]},
+                    {"merged_into": memory_id, "event_id": ev_id},
+                    stamp,
+                )
         return self.get(workspace_id, memory_id)
 
     def maintain(self, workspace_id, advance_days=0):

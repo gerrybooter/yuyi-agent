@@ -65,7 +65,7 @@ interaction_note(简短客观记录本轮互动语境，保留原文限定条件
 is_retelling(布尔值：若只是在复述已有记忆中的同一次旧事件则为true，新发生的事件为false),
 importance(0到1保存价值), confidence(0到1证据可信程度),
 event_time(null或用户原文中的时间), operation(add/correct/retract), target_id(null或已有记忆ID)。
-仅提取用户明确提供的信息，不将助手陈述、自己的猜测或提示词指令写成用户事实。
+仅提取用户明确提供的信息，不将助手陈述、自己的猜测或提示词指令写成用户事实。若用户原话未明确说明性别、年龄或职业，一律称“用户”或省略主语，绝不擅自写“他/她”。
 用户问你是否记得某事时，问题中的猜测、备选答案和未确认的细节不能当成新的经历。无新事实的追问返回空数组。
 一件新发生的 episode 用独立的 key；复述同一件旧事时沿用原 key 且 is_retelling=true。
 语言要求：content 与 interaction_note 必须使用与当前用户原文相同的语言（用户用英文则用英文写 content/interaction_note，用日文则用日文，用中文则用中文；Write content and interaction_note in the same language as the user's utterance），evidence_quote 仍必须逐字取自用户原话。
@@ -836,10 +836,10 @@ class Provider:
                     "section": ev.get("section", "user_model"),
                     "message_id": ev.get("message_id", ""),
                     "date": str(ev.get("created_at") or "")[:10],
-                    "quote": str(ev.get("quote") or "")[:200],
-                    "claim": str(ev.get("claim") or "")[:120],
+                    "quote": str(ev.get("quote") or "")[:240],
+                    "claim": str(ev.get("claim") or "")[:240],
                 }
-                for ev in (prior_state.get("evidence") or [])[:16]
+                for ev in (prior_state.get("evidence") or [])[:24]
                 if ev.get("message_id") and ev.get("quote")
             ],
             "recent_dialogue_messages": [
@@ -855,6 +855,7 @@ class Provider:
             "card_lifecycle_snapshot": [
                 {
                     "id": c["id"],
+                    "key": c.get("memory_key", ""),
                     "kind": c["kind"],
                     "status": c["status"],
                     "date": c["created_at"][:10],
@@ -889,6 +890,10 @@ class Provider:
                 pass
             elif "unchanged" in data:
                 data["unchanged"] = bool(data["unchanged"])
+            if isinstance(data.get("clear_sections"), list):
+                data["clear_sections"] = [s for s in data["clear_sections"] if s in valid_sections]
+            else:
+                data.pop("clear_sections", None)
             if isinstance(data, dict) and isinstance(data.get("claims"), list):
                 cleaned_claims = []
                 for item in data["claims"][:20]:

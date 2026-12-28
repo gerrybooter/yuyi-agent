@@ -106,9 +106,10 @@ class HolisticEpisodeProposal(BaseModel):
 
 
 class HolisticReviewOutput(BaseModel):
-    """v0.6.0 整体认识定期复盘输出：支持逐条绑定原话的 claims、多原话经历归并 episodes 及显式 unchanged。"""
+    """v0.6.0 整体认识定期复盘输出：支持逐条绑定原话的 claims、多原话经历归并 episodes、显式 unchanged 与 clear_sections。"""
     model_config = ConfigDict(extra="ignore")
     unchanged: bool = False
+    clear_sections: list[Literal["user_model", "relationship_model", "self_model", "recent_digest"]] = Field(default_factory=list)
     claims: list[HolisticClaim] = Field(default_factory=list, max_length=20)
     episodes: list[HolisticEpisodeProposal] = Field(default_factory=list, max_length=6)
     user_model: str = Field(default="", max_length=2000)
