@@ -217,6 +217,7 @@ class SettingsInput(BaseModel):
     embedding_api_key: str | None = Field(default=None, max_length=2000)
     persona_mode: Literal["v2_banter", "v2_direct", "v1_calm"] = "v2_banter"
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
+    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
     proactive_enabled: bool = True
     llm_memory_selector: bool = False
     digital_life_enabled: bool = False

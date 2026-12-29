@@ -20,6 +20,26 @@ def test_provider_errors_explain_cause_without_exposing_key(tmp_path,status,expe
         assert 'placeholder-not-a-real-key' not in response.text
 
 
+def test_provider_errors_extract_top_level_message_and_redact_key(tmp_path):
+    def handler(request):
+        return httpx.Response(
+            400,
+            json={
+                'code': 'InvalidParameter',
+                'message': 'The product is not activated for placeholder-not-a-real-key',
+                'request_id': 'req-123',
+            },
+        )
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        setup(client)
+        response = client.post('/api/settings/test')
+        assert response.status_code == 502
+        detail = response.json()['detail']
+        assert '服务提示：The product is not activated' in detail
+        assert 'placeholder-not-a-real-key' not in detail
+        assert '[已隐藏密钥]' in detail
+
+
 def test_network_permission_error_is_not_reported_as_bad_key(tmp_path):
     def handler(request):
         denied=PermissionError(13,'denied')

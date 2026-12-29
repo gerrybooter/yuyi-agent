@@ -25,6 +25,20 @@ def _validate_http_url(url: str, label: str = "接口地址") -> str:
     return url.rstrip("/")
 
 
+REASONING_EFFORT_VALUES = ("none", "low", "medium", "high")
+
+
+def _parse_optional_reasoning_effort(raw: str | None, default: str | None = None) -> str | None:
+    if raw is None or not str(raw).strip():
+        return default
+    text = str(raw).strip().lower()
+    if text in {"default", "null"}:
+        return None
+    if text in REASONING_EFFORT_VALUES:
+        return text
+    return default
+
+
 def _parse_optional_temperature(raw: str | None, default: float | None = 0.7) -> float | None:
     if raw is None or not str(raw).strip():
         return default
@@ -57,6 +71,7 @@ class Settings:
             "embedding_api_key": os.getenv("YUYI_EMBEDDING_API_KEY", ""),
             "persona_mode": os.getenv("YUYI_PERSONA_MODE", "v2_banter"),
             "temperature": _parse_optional_temperature(os.getenv("YUYI_TEMPERATURE"), 0.7),
+            "reasoning_effort": _parse_optional_reasoning_effort(os.getenv("YUYI_REASONING_EFFORT"), None),
             "proactive_enabled": True,
             "llm_memory_selector": False,
             "digital_life_enabled": False,
@@ -74,6 +89,14 @@ class Settings:
                     self.values["temperature"] = round(float(temp), 2)
                 else:
                     self.values["temperature"] = 0.7
+            if "reasoning_effort" in loaded:
+                effort = loaded["reasoning_effort"]
+                if effort is None:
+                    self.values["reasoning_effort"] = None
+                elif isinstance(effort, str):
+                    self.values["reasoning_effort"] = _parse_optional_reasoning_effort(effort, None)
+                else:
+                    self.values["reasoning_effort"] = None
         if self.values.get("persona_mode") == "v2_direct":
             self.values["persona_mode"] = "v2_banter"
         if self.values.get("persona_mode") not in PERSONA_VERSIONS:
@@ -95,6 +118,7 @@ class Settings:
             values["persona_mode"] = "v2_banter"
         if values.get("temperature") is not None:
             values["temperature"] = round(float(values["temperature"]), 2)
+        values["reasoning_effort"] = _parse_optional_reasoning_effort(values.get("reasoning_effort"), None)
         values["base_url"] = _validate_http_url(values["base_url"], "接口地址")
         values["embedding_base_url"] = values["embedding_base_url"].strip()
         if values["embedding_base_url"]:

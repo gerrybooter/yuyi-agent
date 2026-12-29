@@ -710,6 +710,7 @@ class ChatService:
                     "provider": config["provider"],
                     "model": config["model"] if config["provider"] == "api" else "rule-demo-v0.4",
                     "temperature": reply_meta.get("temperature"),
+                    "reasoning_effort": reply_meta.get("reasoning_effort"),
                     "memory_context": context,
                     "memory_bytes": len(context.encode("utf-8")),
                     "budget_bytes": HOLISTIC_TOTAL_CHARS if workspace["strategy"] == "holistic" else CONTEXT_BYTES,

@@ -1736,6 +1736,7 @@ async function openSettings() {
     state.settings.temperature === null || state.settings.temperature === undefined
       ? ''
       : String(state.settings.temperature);
+  $('#reasoningEffortInput').value = state.settings.reasoning_effort || '';
   $('#apiKeyInput').value = '';
   $('#apiKeyInput').placeholder = state.settings.has_key ? tr('ph_apikey_saved') : tr('ph_apikey_new');
   $('#embeddingBaseUrlInput').value = state.settings.embedding_base_url || '';
@@ -1754,6 +1755,7 @@ async function saveSettings(mode = 'close') {
   const key = $('#apiKeyInput').value;
   const embKey = $('#embeddingApiKeyInput').value;
   const rawTemp = $('#temperatureInput').value.trim();
+  const rawReasoning = $('#reasoningEffortInput').value.trim();
   state.settings = await api('/api/settings', {
     method: 'PUT',
     body: JSON.stringify({
@@ -1765,6 +1767,7 @@ async function saveSettings(mode = 'close') {
       base_url: $('#baseUrlInput').value.trim(),
       model: $('#modelInput').value.trim(),
       temperature: rawTemp === '' ? null : Number(rawTemp),
+      reasoning_effort: rawReasoning || null,
       api_key: key || null,
       embedding_base_url: $('#embeddingBaseUrlInput').value.trim(),
       embedding_model: $('#embeddingModelInput').value.trim(),

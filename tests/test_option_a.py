@@ -77,6 +77,100 @@ def test_temperature_setting_passes_single_variable_only_to_dialogue_stages(tmp_
             assert bad.status_code == 422
 
 
+def test_reasoning_effort_setting_passes_through_complete_and_tools_and_validates(tmp_path):
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append(body)
+        if "response_format" in body:
+            return httpx.Response(200, json={"choices": [{"message": {"content": '{"memories":[]}'}}]})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "收到，明白。"}}]})
+
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
+        # 1) 默认 None：不发送 reasoning_effort，兼容非思考模型
+        wid, sid, saved = _setup_api(client)
+        assert saved["reasoning_effort"] is None
+        res_default = client.post(
+            f"/api/workspaces/{wid}/sessions/{sid}/chat",
+            json={"content": "今天挺轻松的", "request_id": uid()},
+        ).raise_for_status().json()
+        assert res_default["debug"]["reasoning_effort"] is None
+        assert all("reasoning_effort" not in req for req in captured)
+
+        # 2) 设置 low / medium / high / none 时，complete 与 complete_message 均携带并写入 debug
+        for level in ("low", "medium", "high", "none"):
+            captured.clear()
+            _, _, saved_lvl = _setup_api(client, reasoning_effort=level)
+            assert saved_lvl["reasoning_effort"] == level
+            assert client.post("/api/settings/test").status_code == 200
+            assert captured[-1]["reasoning_effort"] == level
+
+        # 3) holistic 主路径（complete_message + tools）也透传 reasoning_effort
+        captured.clear()
+        h_wid = client.post("/api/workspaces", json={"name": "holistic-effort", "strategy": "holistic"}).raise_for_status().json()["id"]
+        h_sid = client.get(f"/api/workspaces/{h_wid}/sessions").json()[0]["id"]
+        client.put(
+            "/api/settings",
+            json={
+                "provider": "api",
+                "base_url": "https://model.example/v1",
+                "model": "test-model",
+                "api_key": "placeholder-not-a-real-key",
+                "reasoning_effort": "medium",
+                "json_mode": True,
+            },
+        ).raise_for_status()
+        res_h = client.post(
+            f"/api/workspaces/{h_wid}/sessions/{h_sid}/chat",
+            json={"content": "最近有点纠结要不要换个方向做研究", "request_id": uid()},
+        ).raise_for_status().json()
+        assert res_h["debug"]["reasoning_effort"] == "medium"
+        assert captured and all(req.get("reasoning_effort") == "medium" for req in captured)
+
+        # 4) 切回 None 后不再传参
+        captured.clear()
+        client.put(
+            "/api/settings",
+            json={
+                "provider": "api",
+                "base_url": "https://model.example/v1",
+                "model": "test-model",
+                "reasoning_effort": None,
+                "json_mode": True,
+            },
+        ).raise_for_status()
+        assert client.post("/api/settings/test").status_code == 200
+        assert "reasoning_effort" not in captured[-1]
+
+        # 5) 非法档位拒绝（422）
+        bad = client.put(
+            "/api/settings",
+            json={
+                "provider": "api",
+                "base_url": "https://model.example/v1",
+                "model": "test-model",
+                "reasoning_effort": "ultra",
+            },
+        )
+        assert bad.status_code == 422
+
+    # 6) 持久化并重启恢复验证
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client2:
+        saved_m = client2.put(
+            "/api/settings",
+            json={
+                "provider": "api",
+                "base_url": "https://model.example/v1",
+                "model": "test-model",
+                "reasoning_effort": "low",
+            },
+        ).raise_for_status().json()
+        assert saved_m["reasoning_effort"] == "low"
+    with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client3:
+        assert client3.get("/api/settings").json()["reasoning_effort"] == "low"
+
+
 def test_v2_prompt_avoids_negative_cliche_exemplars_while_detector_catches_them():
     messages = build_v2_messages("今天有点累", [], "这是参考背景")
     sys_prompt = messages[0]["content"]

@@ -33,6 +33,7 @@ from .holistic import (
 )
 
 DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_after_lookup", "reply_rewrite", "proactive_rewrite"}
+REASONING_EFFORT_VALUES = {"none", "low", "medium", "high"}
 STANCE_TRIGGER_CUES = (
     "我觉得", "我偏", "偏向", "我站", "我更", "我倾向", "更倾向", "在我看来", "我选",
     "我挺喜欢", "我不太喜欢", "改观", "被你说服", "说服我", "收回",
@@ -193,7 +194,16 @@ def _api_error_message(response, config):
     }
     message = f"模型服务返回 HTTP {status}：{reasons.get(status, '请求未成功，请检查服务状态')}。"
     try:
-        detail = response.json().get("error", {}).get("message", "")
+        payload = response.json()
+        detail = ""
+        if isinstance(payload, dict):
+            err = payload.get("error")
+            if isinstance(err, dict):
+                detail = err.get("message", "")
+            elif isinstance(err, str):
+                detail = err
+            if not detail:
+                detail = payload.get("message", "")
         if isinstance(detail, str) and detail:
             message += " 服务提示：" + _redact_secrets(detail, config)[:200]
     except (ValueError, AttributeError, TypeError):
@@ -219,6 +229,9 @@ class Provider:
             body = {"model": config["model"], "messages": messages}
             if stage in DIALOGUE_TEMPERATURE_STAGES and config.get("temperature") is not None:
                 body["temperature"] = float(config["temperature"])
+            effort = config.get("reasoning_effort")
+            if effort in REASONING_EFFORT_VALUES:
+                body["reasoning_effort"] = effort
             if json_output and config["json_mode"]:
                 body["response_format"] = {"type": "json_object"}
             headers = {"Content-Type": "application/json"}
@@ -268,6 +281,9 @@ class Provider:
             body: dict = {"model": config["model"], "messages": messages}
             if stage in DIALOGUE_TEMPERATURE_STAGES and config.get("temperature") is not None:
                 body["temperature"] = float(config["temperature"])
+            effort = config.get("reasoning_effort")
+            if effort in REASONING_EFFORT_VALUES:
+                body["reasoning_effort"] = effort
             if tools:
                 body["tools"] = tools
                 body["tool_choice"] = tool_choice or "auto"
@@ -597,6 +613,7 @@ class Provider:
                 "scene": "identity",
                 "scene_label": "固定身份答复",
                 "temperature": None,
+                "reasoning_effort": None,
             }
             return "我是余忆，一个 AI，没有性别。"
         if config["provider"] == "demo":
@@ -604,6 +621,7 @@ class Provider:
                 "persona_mode": persona_mode,
                 "persona_version": "rule-demo-v0.4",
                 "temperature": None,
+                "reasoning_effort": None,
             }
             if config.get("mention_policy") == "no_past_mention" and "demo_holistic_info" not in config:
                 return "离线规则演示（未连真实模型）：本轮不提及以往经历。"
@@ -624,6 +642,7 @@ class Provider:
             return demo_reply(text, selected, cross_session_tail=cross_session_tail)
 
         applied_temp = config.get("temperature")
+        applied_effort = config.get("reasoning_effort") if config.get("reasoning_effort") in REASONING_EFFORT_VALUES else None
         if persona_mode == "v1_calm":
             tail_section = ""
             if cross_session_tail:
@@ -648,6 +667,7 @@ class Provider:
                 "ai_ism_hits": [],
                 "rewritten": False,
                 "temperature": applied_temp,
+                "reasoning_effort": applied_effort,
             }
             return reply_text
 
@@ -683,6 +703,7 @@ class Provider:
             "ai_ism_hits": ai_ism_hits,
             "rewritten": rewritten,
             "temperature": applied_temp,
+            "reasoning_effort": applied_effort,
         }
         return reply_text
 
@@ -715,12 +736,14 @@ class Provider:
                 "scene": "identity",
                 "scene_label": "固定身份答复",
                 "temperature": None,
+                "reasoning_effort": None,
             }
             return "我是余忆，一个 AI，没有性别。", {
                 "need_lookup": False, "queries": [], "reason": "固定身份答复，跳过翻库。", "hits": [], "mode": "skipped",
             }
 
         applied_temp = config.get("temperature")
+        applied_effort = config.get("reasoning_effort") if config.get("reasoning_effort") in REASONING_EFFORT_VALUES else None
         messages = build_v2_messages(
             text, recent, context,
             cross_session_tail=cross_session_tail,
@@ -823,6 +846,7 @@ class Provider:
             "ai_ism_hits": ai_ism_hits,
             "rewritten": rewritten,
             "temperature": applied_temp,
+            "reasoning_effort": applied_effort,
         }
         return reply_text, lookup_info
 
