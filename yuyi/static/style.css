@@ -2406,6 +2406,13 @@ dialog .checkbox-label input {
   border-radius: 999px;
 }
 
+.claim-basis-badge.basis-user_quote,
+.claim-basis-badge.basis-user_confirmed {
+  background: rgba(24, 144, 92, 0.14);
+  color: #16794d;
+}
+
+.claim-basis-badge.basis-model_summary,
 .claim-basis-badge.basis-user_fact {
   background: var(--accent-soft);
   color: var(--accent);
@@ -2500,6 +2507,12 @@ dialog .checkbox-label input {
 :root[data-theme="dark"] .holistic-claim-item,
 :root[data-theme="dark"] .settings-space-box {
   background: var(--bg-code);
+}
+
+:root[data-theme="dark"] .claim-basis-badge.basis-user_quote,
+:root[data-theme="dark"] .claim-basis-badge.basis-user_confirmed {
+  background: rgba(45, 196, 130, 0.18);
+  color: #6ce5ad;
 }
 
 :root[data-theme="dark"] .claim-basis-badge.basis-assistant_view {

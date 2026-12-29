@@ -32,7 +32,7 @@ from .models import (
     HolisticQuoteRef,
     HolisticReviewOutput,
 )
-from .store import dumps
+from .store import dumps, uid
 
 HOLISTIC_TOTAL_CHARS = 10000
 BLOCK_CAPS = {
@@ -48,6 +48,9 @@ REVIEW_TURN_INTERVAL = 5
 REVIEW_GAP_HOURS = 24.0
 REVIEW_GAP_MIN_TURNS = 3
 REVIEW_BATCH_LIMIT = 40
+UNREVIEWED_CARDLESS_FRESH_DAYS = 14.0
+UNREVIEWED_ACTIVE_MAX_DAYS = 30.0
+MAX_CLAIMS_PER_SECTION = 8
 
 # === 仅保留最小必要的确定性边界与快速跳过规则（其余语义判断交由模型承担） ===
 # 1) 助手过往发言追问提示（供离线演示与兜底检索参考；真实模型也可在工具调用/JSON 计划中自行设 include_assistant=true）
@@ -129,15 +132,17 @@ HOLISTIC_LOOKUP_TOOL = {
 HOLISTIC_REVIEW_PROMPT = """你是长期对话伙伴「余忆」的跨轮定期复盘整理模块。请通读既有已验证认识（若有）、按时间顺序排列的跨会话对话原话、以及底层记忆卡片状态，输出严格 JSON：
 {
   "unchanged": false,
+  "retract_claim_ids": ["可选：需明确撤回或不再适用的既有 claim_id"],
   "claims": [
     {
+      "claim_id": "可选：修改已有条目时沿用其既有 claim_id，新增可留空",
       "section": "user_model|relationship_model|self_model|recent_digest",
       "text": "用自然简练的散文写出这一条原子化、单一焦点的认识或阶段概括（不必套用固定标签）",
       "scope": "适用情境（可留空）",
-      "basis": "user_fact|assistant_view|inference",
-      "card_ids": ["可选：支撑本条的底层卡片ID"],
+      "basis": "user_quote|model_summary|assistant_view|inference",
+      "card_ids": ["可选：支撑本条的底层卡片ID（必须与本条 quotes 有对应原话支撑）"],
       "quotes": [
-        {"message_id": "消息ID", "quote": "必须原封不动逐字取自该条消息正文"}
+        {"message_id": "消息ID", "quote": "必须原封不动逐字取自该条消息正文，且完整保留该分句的主语、否定词与时间语境"}
       ]
     }
   ],
@@ -156,12 +161,12 @@ HOLISTIC_REVIEW_PROMPT = """你是长期对话伙伴「余忆」的跨轮定期�
     }
   ]
 }
-严格规则（完整片段理解、增量继承不失忆、归属精准、去臆测、可溯源）：
-1. 【完整最新快照 + 继承有效旧认识，绝不丢弃长期积累】`claims` 必须输出**整合既有认识与本批新增消息后的完整最新四块认识**（不是仅写本批新增消息的局部增量！）。`existing_holistic_understanding` 与 `existing_verified_evidence` 中**仍然成立、未被用户改口推翻**的长期认识——尤其是用户明确表达的沟通/理解偏好、有说服力的具体成功过程与反证、双方相处默契（`relationship_model`）、余忆自身定位与调整（`self_model`）——**必须继续保留在 `claims` 中**（直接沿用 `existing_verified_evidence` 里对应的 `message_id` 与 `quote`）；仅替换被明确改口推翻的旧偏好，并让久远琐事从 `recent_digest` 自然淡出。不要在 `user_model` 和 `recent_digest` 里重复写同一件事。
+严格规则（完整片段理解、增量安全不失忆、归属精准、去臆测、可溯源）：
+1. 【增量安全更新 + 独立条目身份】每条既有认识都有稳定的 `claim_id`（见 `existing_holistic_claims`）。你可以只输出新增或需要修改的条目（系统默认保留未触及且仍有效的既有条目，不会静默覆盖清空）；修改旧条目时沿用原 `claim_id`，需要撤回已过期/推翻的旧条目时将其 `claim_id` 放入 `retract_claim_ids`，确实需整栏重写才填入 `replace_sections`。不要在 `user_model` 和 `recent_digest` 里重复写同一件事。
 2. 【允许维持不变】如果本批新增消息只是普通闲聊，不需要改变既有四块认识，可直接输出 {"unchanged": true, "claims": [], "episodes": []}（若仅需补充经历卡也可在 episodes 中填写）。绝不要为了填满四栏而强行拼凑。
 3. 【跨多轮完整理解，不截取半句定性】把同一会话或跨会话围绕同一件事的多次发言放在一起看：先抱怨、后补充原因、几天后有新进展，应合起来形成一条带多条 quotes 的完整经历（写入 `episodes` 并共用同一个 `event_id`），在 `user_model` 中忠实写出背景与具体诱因，绝不拿一句气话推出用户讨厌某件事。若 `card_lifecycle_snapshot` 中已有同一事件或习惯的 `key`，直接沿用该 `key` 更新，避免重复建卡；仅对跨多轮合并或需补充完整背景的事件输出 `episodes`。
 4. 【禁止猜测人口属性与未明说的动机】如果原话没有明确说明性别、年龄、职业或身份，**一律称“用户”或省略主语，绝不擅自写“他/她”**；绝不从简短发言脑补“自嘲/焦虑型性格”等未明说的心理动机或人格标签。
-5. 【逐条全量引文核验 + 严防归属与语义错位】每一条 claim 与每一条 episode 都必须附带 1～4 条真实存在的 quotes（message_id 与 quote 必须原封不动取自输入消息或 `existing_verified_evidence`）。服务端会全量核验每条引文，任意一条不通过将整条丢弃。`user_model`、`relationship_model` 和 `episodes` 只能引用 `role='user'` 的消息，绝不把助手的发言当成用户事实。**带原话引文并不等于不会理解错**：请逐条核对被引用的原话是否真正支撑判断的主体、极性与时态——严禁把转述的朋友/家人/同事偏好记成用户本人；同句出现两个人时必须明确区分各自归属；注意否定词、假设、尚未发生的计划与已发生的事实；当用户明确改口时写清“以前……后来……”，不要把旧偏好当成现状。按性质如实标注 `basis`：`user_fact`（用户直接陈述的事实/经历）、`assistant_view`（余忆自身观点或定位）、`inference`（综合多轮归纳出的习惯/倾向/相处模式）。
+5. 【逐条全量引文核验 + 完整主语与否定语境】每一条 claim 与每一条 episode 都必须附带 1～4 条真实存在的 quotes（message_id 与 quote 必须原封不动取自输入消息或 `existing_verified_evidence`）。服务端会全量核验每条引文，任意一条不通过将整条丢弃。`user_model`、`relationship_model` 和 `episodes` 只能引用 `role='user'` 的消息，绝不把助手的发言当成用户事实。**带原话引文并不等于不会理解错**：引文必须完整包含该分句的主语、否定词与时间词（例如严禁只摘后半截而漏掉“我朋友/表弟/其实不是”），严禁把转述的他人偏好记成用户本人；同句出现两个人时必须明确区分各自归属；当用户明确改口时写清“以前……后来……”。按性质保守标注 `basis`：`user_quote`（几乎原话直述）、`model_summary`（余忆对原话的概括）、`assistant_view`（余忆自身观点或定位）、`inference`（综合多轮归纳或暂时推测）。
 6. 【保留强有力过程细节与两面证据】如果用户在同一领域既经历过挫败，也有具体解决问题的成功过程或反例，必须把有说服力的具体过程与两面证据并列保留在 `user_model` 中，并标注适用情境与不确定性（不要只留表面喜好变化而漏掉关键经历）；对未聊过的领域保持留白。
 7. 【继承底层卡片的遗忘与更正 + 诚实对待输入截断】参考 `card_lifecycle_snapshot` 与 `recent_lifecycle_notices`：已归档且久未提及的早期琐事自然淡出 `recent_digest`；用户明确改变偏好或看法时，明确区分“以前如此”与“现在如此”，优先反映最新立场。若 `input_truncation.full_history_shown` 为 false，不得假定或声明已读过完整历史，尤其注意长消息末尾可能出现的更正。
 8. 【关系与自我认识】`relationship_model` 写清双方真实形成的互动默契与边界；`self_model` 写余忆作为无肉身 AI 伙伴的观点取舍与互动调整（不虚构人类线下经历）。若某分区确实应被清空，可将其写入可选字段 `"clear_sections": [...]`。
@@ -284,22 +289,219 @@ def classify_holistic_scene(
     return "holistic", "交由模型结合完整整体认识自主判断语境与表达分寸"
 
 
-_INFERENCE_BASIS_RE = re.compile(r"偏好|习惯|倾向|往往|经常|似乎|目前|两面|样本|留白|态度|模式|默契|方式")
+_INFERENCE_BASIS_RE = re.compile(r"偏好|习惯|倾向|往往|经常|似乎|目前|两面|样本|留白|态度|模式|默契|方式|可能|大概|好像")
 _LEADING_RECENT_RE = re.compile(r"^(?:[-•]\s*)?(?:\[\d{4}-\d{2}-\d{2}\]\s*)?(?:最近|近期|这几天|这阵子|刚刚|前两天|刚才)[，,、\s]*")
+_THIRD_PARTY_SUBJECT_RE = re.compile(
+    r"表弟|表哥|表姐|表妹|堂哥|堂弟|堂姐|堂妹|朋友|室友|同事|同学|家人|父母|妈妈|爸爸|哥哥|姐姐|弟弟|妹妹|"
+    r"恋人|对象|伴侣|老师|老板|领导|别人|他人|对方|那个人|她|他|\b(?:my\s+)?(?:friend|cousin|roommate|colleague|brother|sister|mom|dad|he|she)\b|"
+    r"友達|友人|いとこ|同僚|家族|彼女|彼",
+    re.I,
+)
+_CLAUSE_NEGATION_RE = re.compile(
+    r"不是|并非|并不是|其实不|说反了|搞错了|写错了|记错了|才不|从不|不再|没再|不怎么|不太|没法|不会|不想|讨厌|不爱|不喜欢|不吃|不喝|"
+    r"(?:^|[\s，,])(?:不|没|别)|\b(?:not|never|don['’]t|didn['’]t|doesn['’]t|isn['’]t|aren['’]t|no longer)\b|"
+    r"ない|じゃない|ではない|嫌い",
+    re.I,
+)
+_TAIL_CORRECTION_RE = re.compile(
+    r"刚才说反了|说反了|说错了|写错了|记错了|搞错了|更正|纠正|反过来|其实不是|收回刚才|划掉|算了不是|"
+    r"\b(?:actually|correction|wait\s+no|i\s+meant|scratch\s+that|got\s+it\s+backwards)\b|言い間違い|訂正|逆だった",
+    re.I,
+)
+_SENTENCE_BOUNDARY_CHARS = set("。！？!?\n；;")
+_CLAUSE_BOUNDARY_CHARS = set("。！？!?\n；;，,")
 
 
-def _infer_claim_basis(section: str, explicit_basis: str, quotes: list[dict], text: str) -> str:
+def _quote_drops_clause_context(full_text: str, quote: str) -> bool:
+    """检查引文是否截断了同一分句内前置的第三方主语或否定/修正词（如“我的表弟爱篮球”只引“爱篮球”）。"""
+    text = full_text or ""
+    q = (quote or "").strip()
+    if not text or not q:
+        return False
+    pos = text.find(q)
+    if pos <= 0:
+        return False
+    clause_start = pos
+    while clause_start > 0 and text[clause_start - 1] not in _CLAUSE_BOUNDARY_CHARS:
+        clause_start -= 1
+    prefix = text[clause_start:pos].strip()
+    if not prefix:
+        return False
+    # 同一分句前部存在第三方主语且引文本身未覆盖该主语
+    for m in _THIRD_PARTY_SUBJECT_RE.finditer(prefix):
+        if m.group(0).lower() not in q.lower():
+            return True
+    # 同一分句前部存在否定/反转词且引文本身未覆盖
+    for m in _CLAUSE_NEGATION_RE.finditer(prefix):
+        if m.group(0).lower() not in q.lower():
+            return True
+    return False
+
+
+def _infer_claim_basis(
+    section: str,
+    explicit_basis: str,
+    quotes: list[dict],
+    text: str,
+    *,
+    msg_content_by_id: dict[str, str] | None = None,
+    allow_user_confirmed: bool = False,
+) -> tuple[str, bool]:
+    """保守区分：用户原话(user_quote) / 余忆概括(model_summary) / 余忆观点(assistant_view) / 暂时推测(inference)。
+    仅服务端真实用户确认动作可使用 user_confirmed；模型改写概括绝不标成已确认的用户事实。
+    """
+    fragment_warning = False
+    if msg_content_by_id:
+        for q in quotes or []:
+            orig = msg_content_by_id.get(q.get("message_id", ""), "")
+            if orig and _quote_drops_clause_context(orig, q.get("quote", "")):
+                fragment_warning = True
+                break
     if section == "self_model" or (quotes and all(q.get("role") == "assistant" for q in quotes)):
-        return "assistant_view"
-    if explicit_basis in {"user_fact", "inference"}:
-        return explicit_basis
-    if section == "recent_digest":
-        return "user_fact"
-    if section == "relationship_model":
-        return "inference"
+        return "assistant_view", fragment_warning
+    if allow_user_confirmed and explicit_basis == "user_confirmed":
+        return "user_confirmed", fragment_warning
+    if fragment_warning:
+        return "inference", True
+    if explicit_basis == "inference" or section == "relationship_model":
+        return "inference", False
     if len(quotes) >= 2 or _INFERENCE_BASIS_RE.search(text or ""):
-        return "inference"
-    return "user_fact"
+        return "inference", False
+    if len(quotes) == 1:
+        nt = normalized(text)
+        nq = normalized(quotes[0].get("quote", ""))
+        if nt and nq and (nt == nq or (nt in nq and len(nt) >= int(len(nq) * 0.8))):
+            return "user_quote", False
+    return "model_summary", False
+
+
+def _extract_match_snippet(
+    content: str,
+    query: str,
+    q_terms: list[str],
+    *,
+    max_len: int = 240,
+) -> dict:
+    """按实际命中位置提取长消息的上下文片段，保留前后主语/否定、片段范围与句尾修正词。"""
+    full = (content or "").strip()
+    total_len = len(full)
+    if total_len <= max_len:
+        return {
+            "snippet": full,
+            "span": [0, total_len],
+            "total_len": total_len,
+            "clipped": False,
+            "tail_correction": False,
+        }
+
+    low = full.lower()
+    hit_start = -1
+    hit_end = -1
+    search_terms = sorted(
+        [t for t in ([*(q_terms or []), (query or "").strip()] ) if len(t.strip()) >= 2],
+        key=len,
+        reverse=True,
+    )
+    for term in search_terms:
+        idx = low.find(term.lower())
+        if idx != -1:
+            hit_start = idx
+            hit_end = idx + len(term)
+            break
+
+    if hit_start == -1:
+        # 通过二元组密度定位最佳命中窗口
+        q_norm = normalized(query or "")
+        q_grams = {q_norm[i : i + 2] for i in range(max(0, len(q_norm) - 1))} - STANCE_FILLER_BIGRAMS
+        best_score = -1
+        best_pos = 0
+        win = min(max_len, total_len)
+        step = max(16, win // 4)
+        for pos in range(0, max(1, total_len - win + 1), step):
+            chunk = normalized(full[pos : pos + win])
+            sc = sum(1 for g in q_grams if g in chunk)
+            if sc > best_score:
+                best_score = sc
+                best_pos = pos
+        hit_start = best_pos + win // 3
+        hit_end = min(total_len, hit_start + 16)
+
+    # 先检查消息末尾是否存在不在主窗口内的更正/反转语（如“刚才说反了”）
+    tail_probe_start = max(0, total_len - 120)
+    tail_match = _TAIL_CORRECTION_RE.search(full[tail_probe_start:])
+    tail_correction_pos = (tail_probe_start + tail_match.start()) if tail_match else -1
+
+    # 如果末尾更正不在本次命中附近，为末尾修正预留空间
+    need_tail_append = False
+    tail_str = ""
+    primary_budget = max_len
+    if tail_correction_pos != -1 and tail_correction_pos > hit_end + 40:
+        t_start = tail_correction_pos
+        while t_start > max(0, tail_correction_pos - 40) and full[t_start - 1] not in _SENTENCE_BOUNDARY_CHARS:
+            t_start -= 1
+        tail_str = full[t_start:].strip()
+        if len(tail_str) > 76:
+            tail_str = "…" + tail_str[-75:].lstrip()
+        marker = "…[句尾补充] "
+        if len(marker) + len(tail_str) < max_len - 80:
+            need_tail_append = True
+            primary_budget = max_len - len(marker) - len(tail_str)
+
+    # 以命中位置为中心扩展左右上下文（左侧多留余量以保留主语、否定词与时间词）
+    hit_len = max(1, hit_end - hit_start)
+    avail = max(40, primary_budget - 4)
+    left_pad = max(60, int((avail - hit_len) * 0.55))
+    right_pad = max(30, avail - hit_len - left_pad)
+    start = max(0, hit_start - left_pad)
+    end = min(total_len, hit_end + right_pad)
+    if end - start < avail:
+        if start == 0:
+            end = min(total_len, avail)
+        elif end == total_len:
+            start = max(0, total_len - avail)
+
+    # 向句界对齐（绝不裁掉命中词本身）
+    if start > 0:
+        snap_left = start
+        while snap_left > max(0, start - 24) and full[snap_left - 1] not in _SENTENCE_BOUNDARY_CHARS:
+            snap_left -= 1
+        if snap_left > max(0, start - 24) and (end - snap_left) <= avail + 12:
+            start = snap_left
+        else:
+            # 否则向右找就近句界，前提是不挤掉命中前至少 24 字（保护否定/主语）
+            for cand in range(start, max(start, hit_start - 24)):
+                if full[cand] in _SENTENCE_BOUNDARY_CHARS:
+                    start = cand + 1
+                    break
+    if end < total_len:
+        for cand in range(end, min(total_len, end + 20)):
+            if full[cand] in _SENTENCE_BOUNDARY_CHARS:
+                end = cand + 1
+                break
+
+    if end - start > avail:
+        # 严格保证命中区间完整可见
+        if hit_end > start + avail:
+            start = max(0, hit_end - avail)
+        end = min(total_len, start + avail)
+
+    # 如果末尾更正已经落入主窗口内，就不必重复拼接
+    if need_tail_append and tail_correction_pos < end:
+        need_tail_append = False
+
+    core = full[start:end].strip()
+    prefix_dots = "…" if start > 0 else ""
+    suffix_dots = "…" if (end < total_len and not need_tail_append) else ""
+    snippet = f"{prefix_dots}{core}{suffix_dots}"
+    if need_tail_append:
+        snippet = f"{snippet}…[句尾补充] {tail_str}"
+    return {
+        "snippet": snippet,
+        "span": [start, end],
+        "total_len": total_len,
+        "clipped": start > 0 or end < total_len,
+        "tail_correction": need_tail_append,
+    }
 
 
 def _format_historical_ref(text: str, source_date: str) -> str:
@@ -328,12 +530,13 @@ def _render_claim_line(item: dict, *, include_note_id: bool = False) -> str:
     return line
 
 
-def _render_blocks_and_ids_from_claims(
+def _render_blocks_and_claims_by_section(
     claims: list[dict],
     *,
     include_note_id: bool = False,
-) -> tuple[dict[str, str], list[str]]:
-    grouped: dict[str, list[tuple[str, str]]] = {k: [] for k in BLOCK_CAPS}
+) -> tuple[dict[str, str], dict[str, list[dict]], list[str]]:
+    """从结构化条目按分区预算渲染正文，并精确返回实际装入上下文的结构化条目与别名列表（绝不反扫自然语言正文）。"""
+    grouped: dict[str, list[tuple[str, dict]]] = {k: [] for k in BLOCK_CAPS}
     seen_lines: dict[str, set[str]] = {k: set() for k in BLOCK_CAPS}
     for item in claims:
         sec = item.get("section", "")
@@ -343,43 +546,115 @@ def _render_blocks_and_ids_from_claims(
         if not line or line in seen_lines[sec]:
             continue
         seen_lines[sec].add(line)
-        grouped[sec].append((line, str(item.get("id") or "")))
+        grouped[sec].append((line, item))
     blocks: dict[str, str] = {}
+    rendered_by_sec: dict[str, list[dict]] = {k: [] for k in BLOCK_CAPS}
     rendered_ids: list[str] = []
     for sec in ("user_model", "relationship_model", "self_model", "recent_digest"):
         cap = BLOCK_CAPS[sec]
         chosen_lines: list[str] = []
         used = 0
-        for line, nid in grouped[sec]:
+        for line, item in grouped[sec]:
+            nid = str(item.get("id") or "")
             extra = len(line) + (1 if chosen_lines else 0)
             if chosen_lines and used + extra > cap:
                 break
             if not chosen_lines and len(line) > cap:
                 chosen_lines.append(_clip_chars(line, cap))
+                rendered_by_sec[sec].append(item)
                 if nid and nid not in rendered_ids:
                     rendered_ids.append(nid)
                 break
             chosen_lines.append(line)
             used += extra
+            rendered_by_sec[sec].append(item)
             if nid and nid not in rendered_ids:
                 rendered_ids.append(nid)
         blocks[sec] = "\n".join(chosen_lines)
+    return blocks, rendered_by_sec, rendered_ids
+
+
+def _render_blocks_and_ids_from_claims(
+    claims: list[dict],
+    *,
+    include_note_id: bool = False,
+) -> tuple[dict[str, str], list[str]]:
+    blocks, _, rendered_ids = _render_blocks_and_claims_by_section(claims, include_note_id=include_note_id)
     return blocks, rendered_ids
 
 
 def _render_blocks_from_claims(claims: list[dict]) -> dict[str, str]:
-    blocks, _ = _render_blocks_and_ids_from_claims(claims, include_note_id=False)
+    blocks, _, _ = _render_blocks_and_claims_by_section(claims, include_note_id=False)
     return blocks
 
 
 def _assign_claim_ids(claims: list[dict]) -> list[dict]:
-    """为有序 claims 分配稳定的短编号 N1..Nk（按四块固定顺序排列）。"""
+    """保持每条认识的稳定持久化 claim_id，并为当前顺序分配临时展示/引用短别名 N1..Nk。"""
     order = {"user_model": 0, "relationship_model": 1, "self_model": 2, "recent_digest": 3}
     ordered = sorted(claims, key=lambda c: order.get(c.get("section", ""), 9))
     result: list[dict] = []
+    seen_cids: set[str] = set()
     for idx, item in enumerate(ordered, start=1):
-        result.append({**item, "id": f"N{idx}"})
+        stable_cid = str(item.get("claim_id") or "").strip()
+        if not stable_cid or stable_cid in seen_cids:
+            stable_cid = f"clm_{uid()[:10]}"
+        seen_cids.add(stable_cid)
+        result.append({**item, "claim_id": stable_cid, "id": f"N{idx}"})
     return result
+
+
+def _quote_matches_card_source(
+    q_mid: str,
+    q_text: str,
+    card_mid: str,
+    card_quote: str,
+    orig: str,
+) -> bool:
+    """判断单条认识引文与某张底层卡的一条原话出处是否真正指向同一原话片段。"""
+    if not q_mid or q_mid != card_mid:
+        return False
+    qt = (q_text or "").strip()
+    cq = (card_quote or "").strip()
+    if not qt or not cq:
+        return False
+    if orig and orig.count(qt) == 1 and orig.count(cq) == 1:
+        qs = orig.index(qt)
+        qe = qs + len(qt)
+        cs = orig.index(cq)
+        ce = cs + len(cq)
+        return not (qe <= cs or ce <= qs)
+    norm_q = normalized(qt)
+    norm_cq = normalized(cq)
+    return bool(norm_q and norm_cq and (norm_q in norm_cq or norm_cq in norm_q))
+
+
+def _resolve_card_effective_status(
+    cid: str,
+    cards_by_id: dict[str, dict],
+    merged_into_map: dict[str, str],
+) -> tuple[str, str]:
+    """区分“归并吸收的 superseded”与“真实改口/撤回”：
+    - retracted 永远最高优先，直接判为 retracted；
+    - 因 holistic_episode_consolidated 归并吸收的 superseded 沿 merged_into 链追踪合并后卡片的真实状态；
+    - 无归并记录的 superseded 属于真实改口替代，保持判为 superseded（失效）。
+    """
+    cur = cid
+    visited: set[str] = set()
+    while cur and cur not in visited:
+        visited.add(cur)
+        card = cards_by_id.get(cur)
+        if not card:
+            return cur, "missing"
+        st = card.get("status", "")
+        if st == "retracted":
+            return cur, "retracted"
+        if st == "superseded" and cur in merged_into_map:
+            nxt = merged_into_map[cur]
+            if nxt and nxt != cur:
+                cur = nxt
+                continue
+        return cur, st
+    return cid, "missing"
 
 
 def _match_supporting_cards_for_claim(
@@ -389,39 +664,33 @@ def _match_supporting_cards_for_claim(
     card_sources_by_msg: dict[str, list[tuple[str, str]]],
     msg_content_by_id: dict[str, str],
     cards_by_id: dict[str, dict],
-) -> list[str]:
-    """根据显式 card_ids 与 (message_id, quote) 原文跨度重叠关联支撑卡；严禁把同句两个独立事实互相错连。"""
-    linked: list[str] = []
-    for cid in explicit_card_ids or []:
-        if cid in cards_by_id and cid not in linked:
-            linked.append(cid)
+    *,
+    card_sources_by_card: dict[str, list[tuple[str, str]]] | None = None,
+) -> tuple[list[str], list[str]]:
+    """根据原话与引文跨度校验显式 card_ids 并自动关联支撑卡；
+    严禁绑定无关卡或把同句两个独立事实互相错连。返回 (linked_ids, rejected_explicit_ids)。
+    """
+    if card_sources_by_card is None:
+        card_sources_by_card = {}
+        for mid, pairs in card_sources_by_msg.items():
+            for cid, cq in pairs:
+                card_sources_by_card.setdefault(cid, []).append((mid, cq))
 
+    # 先按 quotes 的逐字跨度找出所有有原话支撑的候选卡（并做同句双事实消歧）
+    auto_matched: list[str] = []
+    supported_set: set[str] = set()
     for q in quotes or []:
         mid = q.get("message_id") or ""
         q_text = (q.get("quote") or "").strip()
         if not mid or not q_text:
             continue
         orig = msg_content_by_id.get(mid, "")
-        norm_q = normalized(q_text)
         candidates: list[tuple[str, str]] = []
         for cid, card_quote in card_sources_by_msg.get(mid, []):
             if cid not in cards_by_id:
                 continue
-            cq = (card_quote or "").strip()
-            if not cq:
-                continue
-            if orig and orig.count(q_text) == 1 and orig.count(cq) == 1:
-                qs = orig.index(q_text)
-                qe = qs + len(q_text)
-                cs = orig.index(cq)
-                ce = cs + len(cq)
-                if qe <= cs or ce <= qs:
-                    continue
-                candidates.append((cid, cq))
-            else:
-                norm_cq = normalized(cq)
-                if norm_q and norm_cq and (norm_q in norm_cq or norm_cq in norm_q):
-                    candidates.append((cid, cq))
+            if _quote_matches_card_source(mid, q_text, mid, card_quote, orig):
+                candidates.append((cid, (card_quote or "").strip()))
         if len(candidates) > 1:
             # 当单条 claim 引了包含多个独立事实的整句时，按 claim 正文与各卡的语义/字面重叠精准消歧
             scored = []
@@ -434,9 +703,40 @@ def _match_supporting_cards_for_claim(
             if best >= 0.14 and worst < 0.10:
                 candidates = [(cid, "") for ov, cid in scored if ov >= 0.12]
         for cid, _ in candidates:
+            supported_set.add(cid)
+            if cid not in auto_matched:
+                auto_matched.append(cid)
+
+    linked: list[str] = []
+    rejected_explicit: list[str] = []
+    for cid in explicit_card_ids or []:
+        if cid not in cards_by_id:
+            rejected_explicit.append(cid)
+            continue
+        if cid in supported_set:
             if cid not in linked:
                 linked.append(cid)
-    return linked
+            continue
+        # 额外复核显式卡自身来源是否与任一 quote 匹配（避免误绑跨消息或跨片段的无关活跃卡）
+        has_quote_match = False
+        for cmid, cquote in card_sources_by_card.get(cid, []):
+            orig = msg_content_by_id.get(cmid, "")
+            for q in quotes or []:
+                if _quote_matches_card_source(q.get("message_id", ""), q.get("quote", ""), cmid, cquote, orig):
+                    has_quote_match = True
+                    break
+            if has_quote_match:
+                break
+        if has_quote_match:
+            if cid not in linked:
+                linked.append(cid)
+        else:
+            rejected_explicit.append(cid)
+
+    for cid in auto_matched:
+        if cid not in linked:
+            linked.append(cid)
+    return linked, rejected_explicit
 
 
 def demo_review_holistic(
@@ -577,7 +877,10 @@ def demo_review_holistic(
             [m],
         )
 
-    return HolisticReviewOutput(claims=claims)
+    return HolisticReviewOutput(
+        replace_sections=["relationship_model", "self_model", "recent_digest"],
+        claims=claims,
+    )
 
 
 def demo_decide_lookup(query: str, has_older_history: bool) -> HolisticLookupPlan:
@@ -684,8 +987,114 @@ class HolisticEngine:
         return {r["memory_id"]: r["quote"] for r in rows
                 if r["memory_id"] in allowed.get(r["message_id"], set())}
 
-    def _blocked_message_sets(self, workspace_id: str) -> tuple[set[str], set[str], list[dict]]:
+    def _merge_lineage_map(self, workspace_id: str) -> dict[str, str]:
+        """读取由复盘归并产生的卡片吸收链（old_card_id -> merged_into_card_id），与真实改口 superseded 严格区分。"""
+        rows = self.store.rows(
+            """SELECT memory_id, after_json
+               FROM memory_changes
+               WHERE workspace_id=? AND action='holistic_episode_consolidated' AND memory_id IS NOT NULL
+               ORDER BY rowid ASC""",
+            (workspace_id,),
+        )
+        lineage: dict[str, str] = {}
+        for row in rows:
+            mid = row.get("memory_id")
+            if not mid:
+                continue
+            try:
+                data = json.loads(row.get("after_json") or "{}")
+            except ValueError:
+                continue
+            target = data.get("merged_into")
+            if isinstance(target, str) and target:
+                lineage[mid] = target
+        return lineage
+
+    def _workspace_cards_and_sources(
+        self,
+        workspace_id: str,
+        *,
+        snapshot: dict | None = None,
+    ) -> tuple[dict[str, dict], dict[str, list[tuple[str, str]]], dict[str, list[tuple[str, str]]], dict[str, str]]:
+        if snapshot is not None and "cards_by_id" in snapshot:
+            return (
+                snapshot["cards_by_id"],
+                snapshot["card_sources_by_msg"],
+                snapshot["card_sources_by_card"],
+                snapshot["merged_into_map"],
+            )
+        card_rows = self.store.rows(
+            "SELECT id, kind, memory_key, content, status, importance, created_at, updated_at FROM memories WHERE workspace_id=?",
+            (workspace_id,),
+        )
+        cards_by_id = {r["id"]: r for r in card_rows}
+        src_rows = self.store.rows(
+            """SELECT s.memory_id, s.message_id, s.quote
+               FROM memory_sources s
+               JOIN memories m ON m.id = s.memory_id
+               WHERE m.workspace_id=?""",
+            (workspace_id,),
+        )
+        by_msg: dict[str, list[tuple[str, str]]] = {}
+        by_card: dict[str, list[tuple[str, str]]] = {}
+        for r in src_rows:
+            mid = r["message_id"]
+            cid = r["memory_id"]
+            qt = r["quote"] or ""
+            by_msg.setdefault(mid, []).append((cid, qt))
+            by_card.setdefault(cid, []).append((mid, qt))
+        merged_into = self._merge_lineage_map(workspace_id)
+        if snapshot is not None:
+            snapshot["cards_by_id"] = cards_by_id
+            snapshot["card_sources_by_msg"] = by_msg
+            snapshot["card_sources_by_card"] = by_card
+            snapshot["merged_into_map"] = merged_into
+        return cards_by_id, by_msg, by_card, merged_into
+
+    def build_turn_snapshot(self, workspace_id: str) -> dict:
+        """单轮只读状态快照：集中读取一次消息、屏蔽集合、卡片状态与归并链，消除同轮 6 次重复全表扫描。"""
+        excluded_direct = self._excluded_message_ids(workspace_id)
+        source_blocked_direct = self._source_blocked_message_ids(workspace_id) | self._superseded_or_retracted_only_messages(workspace_id)
+        rows = self.store.rows(
+            "SELECT rowid, id, session_id, role, content, created_at, request_id FROM messages WHERE workspace_id=? ORDER BY rowid ASC",
+            (workspace_id,),
+        )
+        excluded_all = excluded_direct | self._paired_assistant_ids(rows, excluded_direct)
+        source_blocked_all = source_blocked_direct | self._paired_assistant_ids(rows, source_blocked_direct)
+        now_iso = self.store.now(workspace_id)
+        user_by_req: dict[tuple[str, str], dict] = {}
+        prev_user_by_msg: dict[str, dict] = {}
+        last_user_by_session: dict[str, dict] = {}
+        for r in rows:
+            sid = r["session_id"]
+            if r["role"] == "user":
+                last_user_by_session[sid] = r
+                if r.get("request_id"):
+                    user_by_req[(sid, r["request_id"])] = r
+            elif r["role"] == "assistant":
+                paired = user_by_req.get((sid, r.get("request_id") or "")) or last_user_by_session.get(sid)
+                if paired:
+                    prev_user_by_msg[r["id"]] = paired
+        snap = {
+            "workspace_id": workspace_id,
+            "now_iso": now_iso,
+            "excluded_all": excluded_all,
+            "source_blocked_all": source_blocked_all,
+            "all_rows": rows,
+            "paired_user_by_asst": prev_user_by_msg,
+        }
+        self._workspace_cards_and_sources(workspace_id, snapshot=snap)
+        return snap
+
+    def _blocked_message_sets(
+        self,
+        workspace_id: str,
+        *,
+        snapshot: dict | None = None,
+    ) -> tuple[set[str], set[str], list[dict]]:
         """统一计算所有不可作为依据的消息 ID（含被排除用户原话及其配对助手回复）。"""
+        if snapshot is not None and snapshot.get("workspace_id") == workspace_id:
+            return snapshot["excluded_all"], snapshot["source_blocked_all"], snapshot["all_rows"]
         excluded_direct = self._excluded_message_ids(workspace_id)
         source_blocked_direct = self._source_blocked_message_ids(workspace_id) | self._superseded_or_retracted_only_messages(workspace_id)
         rows = self.store.rows(
@@ -696,12 +1105,18 @@ class HolisticEngine:
         source_blocked_all = source_blocked_direct | self._paired_assistant_ids(rows, source_blocked_direct)
         return excluded_all, source_blocked_all, rows
 
-    def excluded_message_ids_with_paired(self, workspace_id: str) -> set[str]:
-        excluded_all, _, _ = self._blocked_message_sets(workspace_id)
+    def excluded_message_ids_with_paired(self, workspace_id: str, *, snapshot: dict | None = None) -> set[str]:
+        excluded_all, _, _ = self._blocked_message_sets(workspace_id, snapshot=snapshot)
         return excluded_all
 
-    def _valid_messages(self, workspace_id: str, *, exclude_message_id: str | None = None) -> list[dict]:
-        excluded_all, source_blocked_all, rows = self._blocked_message_sets(workspace_id)
+    def _valid_messages(
+        self,
+        workspace_id: str,
+        *,
+        exclude_message_id: str | None = None,
+        snapshot: dict | None = None,
+    ) -> list[dict]:
+        excluded_all, source_blocked_all, rows = self._blocked_message_sets(workspace_id, snapshot=snapshot)
         all_blocked = excluded_all | source_blocked_all
         result = []
         for row in rows:
@@ -712,7 +1127,9 @@ class HolisticEngine:
             result.append(row)
         return result
 
-    def _card_source_map(self, workspace_id: str) -> dict[str, set[str]]:
+    def _card_source_map(self, workspace_id: str, *, snapshot: dict | None = None) -> dict[str, set[str]]:
+        if snapshot is not None and "card_sources_by_card" in snapshot:
+            return {cid: {mid for mid, _ in pairs} for cid, pairs in snapshot["card_sources_by_card"].items()}
         rows = self.store.rows(
             """SELECT s.memory_id, s.message_id
                FROM memory_sources s
@@ -724,6 +1141,74 @@ class HolisticEngine:
         for row in rows:
             mapping.setdefault(row["memory_id"], set()).add(row["message_id"])
         return mapping
+
+    def _message_fresh_for_daily_injection(
+        self,
+        msg: dict,
+        now_iso: str,
+        cards_by_id: dict[str, dict],
+        card_sources_by_msg: dict[str, list[tuple[str, str]]],
+        merged_into_map: dict[str, str],
+        paired_user_by_asst: dict[str, dict] | None = None,
+    ) -> bool:
+        """判断一条未复盘消息或长间隔同窗消息是否仍足够新鲜，适合进入日常闲聊上下文：
+        - 将“等待后台复盘”与“适合日常直接注入”分开；到期内容仍排队整理、允许主动追问查回，不再无限期当近期上下文。
+        - 关联底层卡全部自然归档（含归并后归档）→ 退场；
+        - 关联卡仍有活跃卡 → 30 天内新鲜，超 30 天退场；
+        - 无关联卡 → 14 天内新鲜，超 14 天退场。
+        """
+        target = msg
+        if msg.get("role") == "assistant":
+            asst_age = _days_between(now_iso, msg["created_at"])
+            if asst_age > UNREVIEWED_ACTIVE_MAX_DAYS:
+                return False
+            paired = (paired_user_by_asst or {}).get(msg["id"])
+            if paired is not None:
+                target = paired
+        age_days = _days_between(now_iso, target["created_at"])
+        linked_raw = card_sources_by_msg.get(target["id"], [])
+        has_active = False
+        has_archived = False
+        for cid, _ in linked_raw:
+            _, eff_status = _resolve_card_effective_status(cid, cards_by_id, merged_into_map)
+            if eff_status == "active":
+                has_active = True
+            elif eff_status == "archived":
+                has_archived = True
+        if has_active or has_archived:
+            if not has_active:
+                return False
+            return age_days <= UNREVIEWED_ACTIVE_MAX_DAYS
+        return age_days <= UNREVIEWED_CARDLESS_FRESH_DAYS
+
+    def filter_recent_window_messages(
+        self,
+        workspace_id: str,
+        recent_messages: list[dict],
+        *,
+        snapshot: dict | None = None,
+    ) -> tuple[list[dict], int]:
+        """过滤同会话窗口里已隔太久或对应卡片已归档的陈旧消息，避免长间隔后无关闲聊误把几个月前的旧话当刚聊过；
+        被移出近期窗口的旧消息仍完整保留在库中，并可被 search_past_memory 追问查回。
+        """
+        if not recent_messages:
+            return [], 0
+        snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
+        now_iso = snap["now_iso"]
+        cards_by_id = snap["cards_by_id"]
+        card_sources_by_msg = snap["card_sources_by_msg"]
+        merged_into = snap["merged_into_map"]
+        paired_map = snap["paired_user_by_asst"]
+        kept: list[dict] = []
+        dropped = 0
+        for msg in recent_messages:
+            if self._message_fresh_for_daily_injection(
+                msg, now_iso, cards_by_id, card_sources_by_msg, merged_into, paired_map,
+            ):
+                kept.append(msg)
+            else:
+                dropped += 1
+        return kept, dropped
 
     def _superseded_or_retracted_only_messages(self, workspace_id: str) -> set[str]:
         """找出仅关联已被更正(superseded)或撤回(retracted)卡片的旧原话，防止翻库把过期事实捞回。"""
@@ -751,10 +1236,11 @@ class HolisticEngine:
         include_archived: bool = True,
         valid_message_ids: set[str] | None = None,
         max_msg_rowid: int | None = None,
+        snapshot: dict | None = None,
     ) -> list[dict]:
         """返回对整体认识与自主翻库合规的底层卡片：统一封堵被排除用户原话及配对助手回复衍生的卡片（含 agent_stance）。"""
-        excluded_all, blocked, all_rows = self._blocked_message_sets(workspace_id)
-        source_map = self._card_source_map(workspace_id)
+        excluded_all, blocked, all_rows = self._blocked_message_sets(workspace_id, snapshot=snapshot)
+        source_map = self._card_source_map(workspace_id, snapshot=snapshot)
         disjoint = self._disjoint_quotes(workspace_id) if blocked else {}
         existing_msg_ids = {r["id"] for r in all_rows}
         msg_rowid_map = {r["id"]: r["rowid"] for r in all_rows}
@@ -848,38 +1334,28 @@ class HolisticEngine:
             )
         return self.store.one("SELECT * FROM holistic_state WHERE workspace_id=?", (workspace_id,))
 
-    def _workspace_cards_and_sources(self, workspace_id: str) -> tuple[dict[str, dict], dict[str, list[tuple[str, str]]]]:
-        card_rows = self.store.rows(
-            "SELECT id, kind, memory_key, content, status, importance, created_at, updated_at FROM memories WHERE workspace_id=?",
-            (workspace_id,),
-        )
-        cards_by_id = {r["id"]: r for r in card_rows}
-        src_rows = self.store.rows(
-            """SELECT s.memory_id, s.message_id, s.quote
-               FROM memory_sources s
-               JOIN memories m ON m.id = s.memory_id
-               WHERE m.workspace_id=?""",
-            (workspace_id,),
-        )
-        by_msg: dict[str, list[tuple[str, str]]] = {}
-        for r in src_rows:
-            by_msg.setdefault(r["message_id"], []).append((r["memory_id"], r["quote"] or ""))
-        return cards_by_id, by_msg
-
-    def evaluate_claims(self, workspace_id: str, raw_claims: list[dict]) -> dict:
+    def evaluate_claims(
+        self,
+        workspace_id: str,
+        raw_claims: list[dict],
+        *,
+        snapshot: dict | None = None,
+    ) -> dict:
         """读取时本地按实时数据库状态评估每条结构化认识（0 次模型调用）：
         - 实时校验原话存在、逐字一致、未排除/未阻断；
-        - 自动按原文跨度关联支撑卡（不跨连同句双事实）；
+        - 按原文跨度核验显式与自动支撑卡（严禁误绑无关卡或跨连同句双事实）；
+        - 区分归并吸收的 superseded 与真实改口/撤回（归并卡自然归档时①～③栏长期认识不消失）；
         - 仅对第④栏 recent_digest 应用卡片归档与无卡时效退场（以原始消息时间为准，永不因反复复盘翻新）；
-        - ①～③栏的稳定偏好、相处默契与改口修订不受卡片自然归档影响；
-        - 对①与④重复表达的同源条目自动去重。
+        - 对①与④重复表达的同源条目自动去重，并保守标注来源性质（用户原话 / 余忆概括 / 余忆观点 / 暂时推测）。
         """
-        excluded_all, source_blocked_all, all_rows = self._blocked_message_sets(workspace_id)
+        excluded_all, source_blocked_all, all_rows = self._blocked_message_sets(workspace_id, snapshot=snapshot)
         blocked_all = excluded_all | source_blocked_all
         valid_msg_by_id = {r["id"]: r for r in all_rows if r["id"] not in blocked_all}
         msg_content_by_id = {r["id"]: r["content"] for r in all_rows}
-        cards_by_id, card_sources_by_msg = self._workspace_cards_and_sources(workspace_id)
-        now_iso = self.store.now(workspace_id)
+        cards_by_id, card_sources_by_msg, card_sources_by_card, merged_into_map = self._workspace_cards_and_sources(
+            workspace_id, snapshot=snapshot,
+        )
+        now_iso = snapshot["now_iso"] if (snapshot and snapshot.get("now_iso")) else self.store.now(workspace_id)
 
         evaluated: list[dict] = []
         for idx, raw in enumerate(raw_claims or [], start=1):
@@ -891,6 +1367,7 @@ class HolisticEngine:
             text = str(raw.get("text") or "").strip()
             if not text:
                 continue
+            stable_claim_id = str(raw.get("claim_id") or "").strip() or f"clm_leg_{idx}"
             cid_label = str(raw.get("id") or f"N{idx}").strip().upper()
             raw_quotes = raw.get("quotes") if isinstance(raw.get("quotes"), list) else []
             live_quotes: list[dict] = []
@@ -918,34 +1395,44 @@ class HolisticEngine:
             if quote_invalid or not live_quotes:
                 continue
 
-            supporting_ids = _match_supporting_cards_for_claim(
+            supporting_ids, _ = _match_supporting_cards_for_claim(
                 text,
                 live_quotes,
                 list(raw.get("card_ids") or []),
                 card_sources_by_msg,
                 msg_content_by_id,
                 cards_by_id,
+                card_sources_by_card=card_sources_by_card,
             )
-            # 若任一明确关联卡被撤回/替代，且没有仍在生效的活跃卡覆盖，则按撤回规则阻断
-            invalid_cards = [
-                cid for cid in supporting_ids
-                if cards_by_id[cid]["status"] in {"retracted", "superseded"}
-            ]
-            active_cards = [
-                cid for cid in supporting_ids
-                if cards_by_id[cid]["status"] == "active"
-            ]
-            archived_cards = [
-                cid for cid in supporting_ids
-                if cards_by_id[cid]["status"] == "archived"
-            ]
+            # 区分“归并吸收的 superseded”与“真实改口/撤回”：沿 merged_into 追踪合并后有效状态，显式撤回永远最高优先
+            invalid_cards: list[str] = []
+            active_cards: list[str] = []
+            archived_cards: list[str] = []
+            for cid in supporting_ids:
+                eff_id, eff_status = _resolve_card_effective_status(cid, cards_by_id, merged_into_map)
+                if eff_status in {"retracted", "superseded", "missing"}:
+                    if cid not in invalid_cards:
+                        invalid_cards.append(cid)
+                elif eff_status == "active":
+                    if eff_id not in active_cards:
+                        active_cards.append(eff_id)
+                elif eff_status == "archived":
+                    if eff_id not in archived_cards:
+                        archived_cards.append(eff_id)
             if invalid_cards and not active_cards:
                 continue
 
             source_at = max(q["created_at"] for q in live_quotes)
             source_date = source_at[:10]
             age_days = _days_between(now_iso, source_at)
-            basis = _infer_claim_basis(sec, str(raw.get("basis") or ""), live_quotes, text)
+            basis, fragment_warning = _infer_claim_basis(
+                sec,
+                str(raw.get("basis") or ""),
+                live_quotes,
+                text,
+                msg_content_by_id=msg_content_by_id,
+                allow_user_confirmed=True,
+            )
 
             live_status = "active"
             active_in_prompt = True
@@ -956,10 +1443,12 @@ class HolisticEngine:
                 live_linked = active_cards + archived_cards
                 if live_linked:
                     if not active_cards and archived_cards:
-                        # 检查是否存在更新且未关联到归档卡的新鲜原话
                         archived_msg_ids = {
                             mid for mid, pairs in card_sources_by_msg.items()
-                            if any(cid in archived_cards for cid, _ in pairs)
+                            if any(
+                                _resolve_card_effective_status(cid, cards_by_id, merged_into_map)[0] in archived_cards
+                                for cid, _ in pairs
+                            )
                         }
                         has_newer_fresh_quote = any(
                             q["message_id"] not in archived_msg_ids and _days_between(now_iso, q["created_at"]) <= 14.0
@@ -982,11 +1471,13 @@ class HolisticEngine:
 
             evaluated.append({
                 "id": cid_label,
+                "claim_id": stable_claim_id,
                 "section": sec,
                 "text": text,
                 "render_text": render_text,
                 "scope": str(raw.get("scope") or "").strip(),
                 "basis": basis,
+                "quote_fragment_warning": fragment_warning,
                 "card_ids": active_cards if (active_cards and archived_cards) else (active_cards + archived_cards),
                 "archived_card_ids": archived_cards,
                 "quotes": live_quotes,
@@ -1013,22 +1504,28 @@ class HolisticEngine:
                     break
 
         active_claims = [c for c in evaluated if c["active_in_prompt"]]
+        # 为当前活跃条目重新赋序短别名 N1..Nk（仅作当轮临时别名，不改变 claim_id）
+        for idx, item in enumerate(active_claims, start=1):
+            item["id"] = f"N{idx}"
         faded_claims = [
             c for c in evaluated
             if not c["active_in_prompt"] and c["fade_reason"] in {"supporting_cards_archived", "cardless_over_30d"}
         ]
-        blocks_plain, _ = _render_blocks_and_ids_from_claims(active_claims, include_note_id=False)
-        blocks_tagged, rendered_note_ids = _render_blocks_and_ids_from_claims(active_claims, include_note_id=True)
+        blocks_plain, _, _ = _render_blocks_and_claims_by_section(active_claims, include_note_id=False)
+        blocks_tagged, rendered_by_sec, rendered_note_ids = _render_blocks_and_claims_by_section(
+            active_claims, include_note_id=True,
+        )
         return {
             "all_claims": evaluated,
             "active_claims": active_claims,
             "faded_claims": faded_claims,
             "blocks_plain": blocks_plain,
             "blocks_tagged": blocks_tagged,
+            "rendered_by_sec": rendered_by_sec,
             "rendered_note_ids": rendered_note_ids,
         }
 
-    def get_state(self, workspace_id: str) -> dict:
+    def get_state(self, workspace_id: str, *, snapshot: dict | None = None) -> dict:
         ws = self.store.workspace(workspace_id)
         row = self._ensure_row(workspace_id)
         try:
@@ -1043,7 +1540,8 @@ class HolisticEngine:
                 raw_claims = []
         except ValueError:
             raw_claims = []
-        valid_msgs = self._valid_messages(workspace_id)
+        snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
+        valid_msgs = self._valid_messages(workspace_id, snapshot=snap)
         valid_ids = {m["id"] for m in valid_msgs}
         evidence = [ev for ev in evidence if ev.get("message_id") in valid_ids]
         unreviewed = [m for m in valid_msgs if m["rowid"] > int(row["last_reviewed_msg_rowid"] or 0)]
@@ -1051,7 +1549,7 @@ class HolisticEngine:
         has_stored_text = any((row.get(k) or "").strip() for k in BLOCK_CAPS)
         legacy_unstructured = bool(not raw_claims and has_stored_text)
         if raw_claims:
-            evaluated = self.evaluate_claims(workspace_id, raw_claims)
+            evaluated = self.evaluate_claims(workspace_id, raw_claims, snapshot=snap)
             blocks = evaluated["blocks_plain"]
             active_claims = evaluated["active_claims"]
             all_claims = evaluated["all_claims"]
@@ -1170,9 +1668,11 @@ class HolisticEngine:
         exclude_message_id: str | None = None,
         force: bool = False,
         corrected: bool = False,
+        snapshot: dict | None = None,
     ) -> tuple[bool, str]:
-        state = self.get_state(workspace_id)
-        valid_msgs = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id)
+        snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
+        state = self.get_state(workspace_id, snapshot=snap)
+        valid_msgs = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id, snapshot=snap)
         if not valid_msgs:
             return False, "no_messages"
         if force:
@@ -1385,19 +1885,28 @@ class HolisticEngine:
                 continue
             verified_episodes.append((ep, ok_ep_quotes))
 
-        # Only verified replacements and explicit clears can change a section.
-        # Omitted, invalid and episodes-only updates leave its valid prior intact.
+        # Only verified updates, explicit retracts, and explicit clears/replaces can change a section.
+        # Default incremental mode preserves valid prior claims in a section so returning 1 new claim never silently clobbers older ones.
         clears = set(output.clear_sections)
+        replace_secs = set(getattr(output, "replace_sections", None) or [])
+        retract_ids = {str(cid).strip() for cid in (getattr(output, "retract_claim_ids", None) or []) if str(cid).strip()}
         eligible_ids = {c["id"] for c in cards}
-        cards_by_id_live, card_sources_by_msg = self._workspace_cards_and_sources(workspace_id)
+        cards_by_id_live, card_sources_by_msg, card_sources_by_card, _ = self._workspace_cards_and_sources(workspace_id)
         msg_content_by_id = {m["id"]: m["content"] for m in live_valid_msgs}
         updates: dict[str, str] = {}
         fresh: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
         fresh_claims_by_sec: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
+        retracted_ops_by_sec: dict[str, set[str]] = {name: set() for name in BLOCK_CAPS}
         if output.claims:
             claims = []
             for claim in output.claims:
                 sec, text = claim.section, claim.text.strip()
+                op = str(getattr(claim, "op", "") or "").strip()
+                req_cid = str(getattr(claim, "claim_id", "") or "").strip()
+                if op == "retract" and req_cid:
+                    retract_ids.add(req_cid)
+                    retracted_ops_by_sec[sec].add(req_cid)
+                    continue
                 if not text or claim.malformed_quotes or not claim.quotes:
                     warnings.append(f"整体复盘拦截了 1 条缺少依据或含格式残缺引文的 {sec} 判断。")
                     continue
@@ -1407,21 +1916,37 @@ class HolisticEngine:
                     continue
                 scope = claim.scope.strip()
                 explicit_cids = [cid for cid in claim.card_ids if cid in eligible_ids]
-                matched_cids = _match_supporting_cards_for_claim(
+                invalid_explicit_outside = [cid for cid in claim.card_ids if cid not in eligible_ids]
+                matched_cids, rejected_explicit_cids = _match_supporting_cards_for_claim(
                     text,
                     quotes,
                     explicit_cids,
                     card_sources_by_msg,
                     msg_content_by_id,
                     cards_by_id_live,
+                    card_sources_by_card=card_sources_by_card,
                 )
-                basis = _infer_claim_basis(sec, getattr(claim, "basis", "") or "", quotes, text)
+                bad_card_count = len(invalid_explicit_outside) + len(rejected_explicit_cids)
+                if bad_card_count:
+                    warnings.append(f"整体复盘忽略了 {bad_card_count} 个缺少该条原话与引文支撑的显式 card_id 绑定。")
+                basis, fragment_warning = _infer_claim_basis(
+                    sec,
+                    getattr(claim, "basis", "") or "",
+                    quotes,
+                    text,
+                    msg_content_by_id=msg_content_by_id,
+                    allow_user_confirmed=False,
+                )
+                if fragment_warning:
+                    warnings.append("整体复盘有 1 条引文截断了同分句主语或否定语境，已自动降级为暂时推测。")
                 source_at = max(q["created_at"] for q in quotes)
                 structured_item = {
+                    "claim_id": req_cid,
                     "section": sec,
                     "text": text,
                     "scope": scope,
                     "basis": basis,
+                    "quote_fragment_warning": fragment_warning,
                     "card_ids": matched_cids,
                     "quotes": [
                         {
@@ -1464,7 +1989,7 @@ class HolisticEngine:
                     continue
                 updates[sec] = text
 
-        if warnings and not (updates or verified_episodes or clears):
+        if warnings and not (updates or verified_episodes or clears or retract_ids):
             warnings.append("本次复盘没有通过核验的判断，保留当前有效状态和待复盘消息。")
             with self.store.connect() as db:
                 self.store.log(db, workspace_id, None, "holistic_review_rejected",
@@ -1475,74 +2000,197 @@ class HolisticEngine:
         previous = prior.get("evidence") or []
         prior_claims = prior.get("claims") or []
         final_claims: list[dict] = []
+        claim_audit = {
+            "added": [],
+            "updated": [],
+            "kept": [],
+            "retracted": [],
+            "dropped_invalid": [],
+            "replaced_out": [],
+            "cleared": [],
+            "pruned_cap": [],
+        }
+
+        def _verify_prior_claim(sec: str, pc: dict) -> dict | None:
+            p_quotes = pc.get("quotes") or []
+            checked_q = [verify_quote(sec, q["message_id"], q["quote"]) for q in p_quotes]
+            if not (p_quotes and all(checked_q)):
+                return None
+            p_basis, p_frag = _infer_claim_basis(
+                sec,
+                str(pc.get("basis") or ""),
+                checked_q,
+                pc["text"],
+                msg_content_by_id=msg_content_by_id,
+                allow_user_confirmed=True,
+            )
+            p_cids, _ = _match_supporting_cards_for_claim(
+                pc["text"],
+                checked_q,
+                list(pc.get("card_ids") or []),
+                card_sources_by_msg,
+                msg_content_by_id,
+                cards_by_id_live,
+                card_sources_by_card=card_sources_by_card,
+            )
+            return {
+                "claim_id": str(pc.get("claim_id") or "").strip() or f"clm_{uid()[:10]}",
+                "section": sec,
+                "text": pc["text"],
+                "scope": pc.get("scope", ""),
+                "basis": p_basis,
+                "quote_fragment_warning": p_frag,
+                "card_ids": p_cids,
+                "quotes": [
+                    {
+                        "message_id": q["message_id"],
+                        "quote": q["quote"],
+                        "role": q["role"],
+                        "created_at": q["created_at"],
+                    }
+                    for q in checked_q
+                ],
+                "source_date": pc.get("source_date") or max(q["created_at"] for q in checked_q)[:10],
+                "source_at": pc.get("source_at") or max(q["created_at"] for q in checked_q),
+            }
+
+        def _find_matching_claim_idx(pool: list[dict], cand: dict) -> int:
+            req_cid = str(cand.get("claim_id") or "").strip()
+            if req_cid:
+                for idx, item in enumerate(pool):
+                    if item.get("claim_id") == req_cid:
+                        return idx
+            cand_norm = normalized(cand["text"])
+            cand_mids = {q["message_id"] for q in cand.get("quotes") or []}
+            cand_cards = set(cand.get("card_ids") or [])
+            for idx, item in enumerate(pool):
+                if cand_norm and cand_norm == normalized(item["text"]):
+                    return idx
+                item_mids = {q["message_id"] for q in item.get("quotes") or []}
+                if (cand_mids & item_mids) and _bigram_overlap(cand["text"], item["text"]) >= 0.55:
+                    return idx
+                item_cards = set(item.get("card_ids") or [])
+                if (cand_cards & item_cards) and _bigram_overlap(cand["text"], item["text"]) >= 0.45:
+                    return idx
+            return -1
+
         for sec in blocks:
+            sec_prior_raw = [c for c in prior_claims if isinstance(c, dict) and c.get("section") == sec]
             if sec in clears:
+                for pc in sec_prior_raw:
+                    if pc.get("claim_id"):
+                        claim_audit["cleared"].append(pc["claim_id"])
                 continue
-            if sec in updates:
+
+            valid_prior_sec: list[dict] = []
+            for pc in sec_prior_raw:
+                pcid = str(pc.get("claim_id") or "").strip()
+                if pcid and pcid in retract_ids:
+                    claim_audit["retracted"].append(pcid)
+                    continue
+                verified_pc = _verify_prior_claim(sec, pc)
+                if verified_pc is None:
+                    if pcid:
+                        claim_audit["dropped_invalid"].append(pcid)
+                    continue
+                valid_prior_sec.append(verified_pc)
+
+            if fresh_claims_by_sec[sec]:
+                if sec in replace_secs:
+                    # 显式整栏替换：沿用匹配条目的 claim_id，并审计所有被替换移除的旧条目
+                    merged_sec: list[dict] = []
+                    matched_prior_ids: set[str] = set()
+                    for fc in fresh_claims_by_sec[sec]:
+                        m_idx = _find_matching_claim_idx(valid_prior_sec, fc)
+                        if m_idx != -1:
+                            old_cid = valid_prior_sec[m_idx]["claim_id"]
+                            matched_prior_ids.add(old_cid)
+                            item_out = {**fc, "claim_id": old_cid}
+                            claim_audit["updated"].append(old_cid)
+                        else:
+                            new_cid = fc.get("claim_id") or f"clm_{uid()[:10]}"
+                            item_out = {**fc, "claim_id": new_cid}
+                            claim_audit["added"].append(new_cid)
+                        merged_sec.append(item_out)
+                    for vp in valid_prior_sec:
+                        if vp["claim_id"] not in matched_prior_ids:
+                            claim_audit["replaced_out"].append(vp["claim_id"])
+                else:
+                    # 默认安全增量合并：保留未触及的既有有效条目，避免单条新增静默覆盖整栏
+                    merged_sec = list(valid_prior_sec)
+                    touched_ids: set[str] = set()
+                    for fc in fresh_claims_by_sec[sec]:
+                        m_idx = _find_matching_claim_idx(merged_sec, fc)
+                        if m_idx != -1:
+                            old_cid = merged_sec[m_idx]["claim_id"]
+                            merged_sec[m_idx] = {**fc, "claim_id": old_cid}
+                            touched_ids.add(old_cid)
+                            claim_audit["updated"].append(old_cid)
+                        else:
+                            new_cid = fc.get("claim_id") or f"clm_{uid()[:10]}"
+                            merged_sec.append({**fc, "claim_id": new_cid})
+                            touched_ids.add(new_cid)
+                            claim_audit["added"].append(new_cid)
+                    for vp in valid_prior_sec:
+                        if vp["claim_id"] not in touched_ids:
+                            claim_audit["kept"].append(vp["claim_id"])
+
+                if len(merged_sec) > MAX_CLAIMS_PER_SECTION:
+                    pruned = merged_sec[:-MAX_CLAIMS_PER_SECTION]
+                    merged_sec = merged_sec[-MAX_CLAIMS_PER_SECTION:]
+                    claim_audit["pruned_cap"].extend(p["claim_id"] for p in pruned if p.get("claim_id"))
+
+                final_claims.extend(merged_sec)
+                blocks[sec] = _render_blocks_from_claims(merged_sec)[sec]
+                evidence = [
+                    {
+                        "section": sec,
+                        **q,
+                        "claim": mc["text"][:200],
+                        "scope": mc["scope"],
+                        "basis": mc["basis"],
+                        "card_ids": mc["card_ids"],
+                    }
+                    for mc in merged_sec
+                    for q in mc["quotes"]
+                ]
+            elif sec in updates:
                 blocks[sec] = updates[sec]
                 evidence = fresh[sec]
-                if fresh_claims_by_sec[sec]:
-                    final_claims.extend(fresh_claims_by_sec[sec])
+            elif valid_prior_sec:
+                for vp in valid_prior_sec:
+                    claim_audit["kept"].append(vp["claim_id"])
+                final_claims.extend(valid_prior_sec)
+                blocks[sec] = _render_blocks_from_claims(valid_prior_sec)[sec]
+                evidence = [
+                    {
+                        "section": sec,
+                        **q,
+                        "claim": kc["text"][:200],
+                        "scope": kc["scope"],
+                        "basis": kc["basis"],
+                        "card_ids": kc["card_ids"],
+                    }
+                    for kc in valid_prior_sec
+                    for q in kc["quotes"]
+                ]
             else:
-                sec_prior_claims = [c for c in prior_claims if isinstance(c, dict) and c.get("section") == sec]
-                if sec_prior_claims:
-                    # 仅保留每条引文都通过实时核验的既有结构化条目
-                    kept_sec_claims: list[dict] = []
-                    for pc in sec_prior_claims:
-                        p_quotes = pc.get("quotes") or []
-                        checked_q = [verify_quote(sec, q["message_id"], q["quote"]) for q in p_quotes]
-                        if p_quotes and all(checked_q):
-                            kept_sec_claims.append({
-                                "section": sec,
-                                "text": pc["text"],
-                                "scope": pc.get("scope", ""),
-                                "basis": pc.get("basis") or _infer_claim_basis(sec, "", checked_q, pc["text"]),
-                                "card_ids": pc.get("card_ids") or [],
-                                "quotes": [
-                                    {
-                                        "message_id": q["message_id"],
-                                        "quote": q["quote"],
-                                        "role": q["role"],
-                                        "created_at": q["created_at"],
-                                    }
-                                    for q in checked_q
-                                ],
-                                "source_date": pc.get("source_date") or max(q["created_at"] for q in checked_q)[:10],
-                                "source_at": pc.get("source_at") or max(q["created_at"] for q in checked_q),
-                            })
-                    if kept_sec_claims:
-                        final_claims.extend(kept_sec_claims)
-                        blocks[sec] = _render_blocks_from_claims(kept_sec_claims)[sec]
-                        evidence = [
-                            {
-                                "section": sec,
-                                **q,
-                                "claim": kc["text"][:200],
-                                "scope": kc["scope"],
-                                "basis": kc["basis"],
-                                "card_ids": kc["card_ids"],
-                            }
-                            for kc in kept_sec_claims
-                            for q in kc["quotes"]
-                        ]
-                    else:
-                        continue
-                else:
-                    evidence = [ev for ev in previous if ev.get("section") == sec]
-                    if not prior.get(sec) or not evidence:
-                        continue
-                    # An invalidated source taints the whole legacy paragraph. Never
-                    # carry it forward just because one other citation still exists.
-                    if not all(verify_quote(sec, ev["message_id"], ev["quote"]) for ev in evidence):
-                        continue
-                    blocks[sec] = prior[sec]
+                evidence = [ev for ev in previous if ev.get("section") == sec]
+                if not prior.get(sec) or not evidence:
+                    continue
+                if not all(verify_quote(sec, ev["message_id"], ev["quote"]) for ev in evidence):
+                    continue
+                blocks[sec] = prior[sec]
             for ev in evidence:
                 sig = (sec, ev["message_id"], ev["quote"], ev.get("claim", ""))
                 if sig not in seen_ev:
                     seen_ev.add(sig)
                     verified_evidence.append(ev)
         final_claims = _assign_claim_ids(final_claims)
-        kept_prior = not (updates or clears) and all(blocks[k] == prior.get(k, "") for k in blocks)
+        kept_prior = (
+            not (updates or clears or retract_ids)
+            and all(blocks[k] == prior.get(k, "") for k in blocks)
+        )
 
         # v0.6.0: 只把游标推进到本批实际送给模型的最后一条消息，未送入模型的更晚消息继续保留待整理！
         max_rowid = max(m["rowid"] for m in reviewed_msgs)
@@ -1596,6 +2244,7 @@ class HolisticEngine:
                     "remaining_turns": remaining_turns,
                     "reviewed_max_rowid": max_rowid,
                     "chars": sum(map(len, blocks.values())),
+                    "claim_audit": {k: v for k, v in claim_audit.items() if v},
                     "warnings": warnings[:6],
                 },
                 at,
@@ -1700,6 +2349,7 @@ class HolisticEngine:
             q_terms = _clean_lookup_terms(q)
 
             for card in cards:
+                has_verbatim = bool(card.get("source_quote"))
                 text_for_match = card.get("source_quote") or card["content"]
                 # P1 FIX (Item F): Pure content relevance ONLY — never inherit habit's 0.50 conversational floor!
                 cos = cosine_similarity(q_emb, card.get("embedding")) if (q_emb and card.get("embedding")) else 0.0
@@ -1711,13 +2361,19 @@ class HolisticEngine:
                     key = "card:" + card["id"]
                     if key not in seen_keys:
                         seen_keys.add(key)
+                        snip_info = _extract_match_snippet(text_for_match, q, q_terms, max_len=240)
                         scored.append((
                             round(score, 4),
                             {
                                 "source_type": "archived_card" if card["status"] == "archived" else "active_card",
                                 "id": card["id"],
+                                "message_id": card.get("source_message_id") or "",
+                                "role": "assistant" if card.get("kind") == "agent_stance" else "user",
                                 "date": card.get("source_date") or card["created_at"][:10],
-                                "content": card.get("source_quote") or card["content"],
+                                "content": snip_info["snippet"],
+                                "span": snip_info["span"],
+                                "total_len": snip_info["total_len"],
+                                "is_verbatim": has_verbatim,
                                 "query": q,
                                 "score": round(score, 4),
                             },
@@ -1738,13 +2394,21 @@ class HolisticEngine:
                     key = "msg:" + msg["id"]
                     if key not in seen_keys:
                         seen_keys.add(key)
+                        snip_info = _extract_match_snippet(msg["content"], q, q_terms, max_len=240)
                         scored.append((
                             round(score, 4),
                             {
                                 "source_type": "assistant_message" if msg["role"] == "assistant" else "raw_message",
                                 "id": msg["id"],
+                                "message_id": msg["id"],
+                                "role": msg["role"],
                                 "date": msg["created_at"][:10],
-                                "content": msg["content"].strip()[:240],
+                                "content": snip_info["snippet"],
+                                "span": snip_info["span"],
+                                "total_len": snip_info["total_len"],
+                                "clipped": snip_info["clipped"],
+                                "tail_correction": snip_info["tail_correction"],
+                                "is_verbatim": True,
                                 "query": q,
                                 "score": round(score, 4),
                             },
@@ -1778,21 +2442,36 @@ class HolisticEngine:
         memory_engine,
         *,
         exclude_message_id: str | None = None,
+        snapshot: dict | None = None,
     ) -> tuple[bool, set[str]]:
-        """检查直接对话窗口之外是否存在已压缩或归档的历史记录。"""
+        """检查直接对话窗口之外是否存在已压缩、已归档或已因超时退出日常上下文的可查历史。"""
+        snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
         recent_ids = {m["id"] for m in recent_messages}
         if exclude_message_id:
             recent_ids.add(exclude_message_id)
-        all_valid = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id)
+        all_valid = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id, snapshot=snap)
         valid_ids = {m["id"] for m in all_valid}
         last_rev = int(state.get("last_reviewed_msg_rowid") or 0)
         has_review = last_rev > 0
+        now_iso = snap["now_iso"]
+        cards_by_id = snap["cards_by_id"]
+        card_sources_by_msg = snap["card_sources_by_msg"]
+        merged_into = snap["merged_into_map"]
+        paired_map = snap["paired_user_by_asst"]
         outside_msgs = [
             m for m in all_valid
-            if m["id"] not in recent_ids and (m["rowid"] <= last_rev if has_review else False)
+            if m["id"] not in recent_ids
+            and (
+                (has_review and m["rowid"] <= last_rev)
+                or not self._message_fresh_for_daily_injection(
+                    m, now_iso, cards_by_id, card_sources_by_msg, merged_into, paired_map,
+                )
+            )
         ]
         archived_cards = [
-            c for c in self.eligible_cards(workspace_id, memory_engine, include_archived=True, valid_message_ids=valid_ids)
+            c for c in self.eligible_cards(
+                workspace_id, memory_engine, include_archived=True, valid_message_ids=valid_ids, snapshot=snap,
+            )
             if c["status"] == "archived"
         ]
         return bool(outside_msgs or archived_cards), recent_ids
@@ -1803,16 +2482,23 @@ class HolisticEngine:
         note_ids: list[str],
         *,
         allowed_note_ids: set[str],
+        note_alias_map: dict[str, dict] | None = None,
+        expected_version: int | None = None,
         char_budget: int = LOOKUP_BUDGET_CHARS,
     ) -> tuple[list[dict], list[str]]:
-        """按本轮允许的短编号（如 N1、N3）实时核对并取回原话引文。
-        严格拒绝本轮未出现的编号（如 N99、跨空间编号、已退场/隐藏条目），并在读取时重新核验排除、撤回与编辑状态。
+        """按本轮临时短别名（如 N1、N3）实时核对并取回原话引文。
+        严格通过本轮别名映射（alias -> claim_id + state_version + quote_sigs）与实时 SQLite 重校验绑定：
+        绝不允许未装入条目的同名字符、过期重排编号、跨空间编号或已排除原话绕过权限。
         """
         if not note_ids:
             return [], []
-        live_state = self.get_state(workspace_id)
-        claim_by_id = {c["id"]: c for c in (live_state.get("claims") or []) if c.get("id")}
-        valid_msgs = {m["id"]: m for m in self._valid_messages(workspace_id)}
+        # 工具执行前永远读取最新实时数据库状态（不复用预构建快照）
+        live_snap = self.build_turn_snapshot(workspace_id)
+        live_state = self.get_state(workspace_id, snapshot=live_snap)
+        live_claims = [c for c in (live_state.get("claims") or []) if isinstance(c, dict)]
+        claim_by_stable_id = {c["claim_id"]: c for c in live_claims if c.get("claim_id")}
+        claim_by_alias = {c["id"]: c for c in live_claims if c.get("id")}
+        valid_msgs = {m["id"]: m for m in self._valid_messages(workspace_id, snapshot=live_snap)}
         edited_cards = {
             r["id"]: r["content"]
             for r in self.store.rows(
@@ -1829,15 +2515,49 @@ class HolisticEngine:
         seen_sig: set[tuple[str, str]] = set()
         for raw_nid in note_ids[:3]:
             nid = str(raw_nid or "").strip().upper()
-            if not nid or nid not in allowed_note_ids or nid not in claim_by_id:
+            if not nid or nid not in allowed_note_ids:
                 if nid and nid not in rejected:
                     rejected.append(nid)
                 continue
-            claim = claim_by_id[nid]
+            claim = None
+            required_sigs: set[tuple[str, str]] | None = None
+            if note_alias_map is not None:
+                binding = note_alias_map.get(nid)
+                if not isinstance(binding, dict):
+                    if nid not in rejected:
+                        rejected.append(nid)
+                    continue
+                target_cid = str(binding.get("claim_id") or "").strip()
+                claim = claim_by_stable_id.get(target_cid) if target_cid else None
+                if claim is None:
+                    # 原条目已被移除、改写或 N1 已被新条目重排占用：明确拒绝，绝不按同名编号取新内容
+                    if nid not in rejected:
+                        rejected.append(nid)
+                    continue
+                raw_sigs = binding.get("quote_sigs") or []
+                required_sigs = {(str(m), str(q)) for m, q in raw_sigs if m and q}
+                live_sigs = {(str(q.get("message_id") or ""), str(q.get("quote") or "").strip()) for q in (claim.get("quotes") or [])}
+                if required_sigs and not (required_sigs & live_sigs):
+                    if nid not in rejected:
+                        rejected.append(nid)
+                    continue
+            else:
+                if expected_version is not None and int(live_state.get("version") or 0) != int(expected_version):
+                    if nid not in rejected:
+                        rejected.append(nid)
+                    continue
+                claim = claim_by_alias.get(nid)
+                if claim is None:
+                    if nid not in rejected:
+                        rejected.append(nid)
+                    continue
+
             found_for_nid = False
             for q in claim.get("quotes") or []:
                 mid = q.get("message_id") or ""
                 qt = (q.get("quote") or "").strip()
+                if required_sigs is not None and (mid, qt) not in required_sigs:
+                    continue
                 msg = valid_msgs.get(mid)
                 if not msg or not qt or qt not in msg["content"]:
                     continue
@@ -1860,12 +2580,15 @@ class HolisticEngine:
                 hits.append({
                     "source_type": "note_citation",
                     "note_id": nid,
+                    "claim_id": claim.get("claim_id", ""),
                     "id": mid,
+                    "message_id": mid,
                     "role": msg["role"],
                     "date": msg["created_at"][:10],
                     "content": content,
                     "claim": claim["text"][:140],
-                    "basis": claim.get("basis", "user_fact"),
+                    "basis": claim.get("basis", "model_summary"),
+                    "is_verbatim": True,
                     "query": nid,
                     "score": 1.0,
                 })
@@ -1878,19 +2601,32 @@ class HolisticEngine:
     def format_lookup_hits(self, hits: list[dict], char_budget: int = LOOKUP_BUDGET_CHARS) -> str:
         if not hits:
             return ""
-        hit_lines = ["【主动翻查与按编号核对到的历史原话｜以此为准，不编造未查到的细节】"]
+        hit_lines = ["【主动翻查与按编号核对到的历史记录｜区分逐字原话与卡片摘要，不编造未查到的细节】"]
         for h in hits:
+            mid_short = str(h.get("message_id") or h.get("id") or "")[:8]
+            span = h.get("span")
+            total_len = h.get("total_len")
+            span_note = (
+                f" · 片段 {span[0]}-{span[1]}/{total_len}"
+                if isinstance(span, list) and len(span) == 2 and total_len and (span[0] > 0 or span[1] < total_len)
+                else ""
+            )
             if h["source_type"] == "note_citation":
                 role_tag = "助手原话" if h.get("role") == "assistant" else "用户原话"
-                hit_lines.append(f"- （核对 {h.get('note_id', '')} · {role_tag} · {h['date']}）\"{h['content']}\"")
+                id_note = f" · msg:{mid_short}" if mid_short else ""
+                hit_lines.append(f"- （核对 {h.get('note_id', '')} · {role_tag} · {h['date']}{id_note}）\"{h['content']}\"")
+            elif h["source_type"] in {"archived_card", "active_card"}:
+                prefix = "归档卡片" if h["source_type"] == "archived_card" else "活跃卡片"
+                if h.get("is_verbatim"):
+                    role_tag = "助手原话" if h.get("role") == "assistant" else "用户原话"
+                    id_note = f" · msg:{mid_short}" if mid_short else ""
+                    hit_lines.append(f"- （{prefix}·{role_tag} · {h['date']}{id_note}{span_note}）\"{h['content']}\"")
+                else:
+                    hit_lines.append(f"- （{prefix}摘要·未找到逐字原话 · {h['date']}）{h['content']}")
             else:
-                tag = (
-                    "归档卡片" if h["source_type"] == "archived_card"
-                    else "活跃卡片" if h["source_type"] == "active_card"
-                    else "助手过往回复" if h["source_type"] == "assistant_message"
-                    else "用户历史原话"
-                )
-                hit_lines.append(f"- （{tag} · {h['date']}）\"{h['content']}\"")
+                role_tag = "助手过往回复原话" if h["source_type"] == "assistant_message" else "用户历史原话"
+                id_note = f" · msg:{mid_short}" if mid_short else ""
+                hit_lines.append(f"- （{role_tag} · {h['date']}{id_note}{span_note}）\"{h['content']}\"")
         return _clip_chars("\n".join(hit_lines), char_budget)
 
     def decide_and_lookup(
@@ -1906,6 +2642,7 @@ class HolisticEngine:
         *,
         exclude_message_id: str | None = None,
         history_mode: str = "auto",
+        snapshot: dict | None = None,
     ) -> dict:
         """v0.6.0 受控历史补查（JSON 兜底路径与离线演示）：不再用推荐/吐槽/故障正则提前拦截，
         仅在明确拒绝、纯短寒暄或无更早历史时跳过，其余语义需求交由模型自行决定。
@@ -1930,7 +2667,8 @@ class HolisticEngine:
             }
 
         has_older, recent_ids = self.has_older_history(
-            workspace_id, state, recent_messages, memory_engine, exclude_message_id=exclude_message_id,
+            workspace_id, state, recent_messages, memory_engine,
+            exclude_message_id=exclude_message_id, snapshot=snapshot,
         )
         if not has_older:
             return {
@@ -2035,6 +2773,7 @@ class HolisticEngine:
         exclude_message_id: str | None = None,
         history_mode: str = "auto",
         forced_mention_policy: str | None = None,
+        snapshot: dict | None = None,
     ) -> dict:
         """在 10,000 字符记忆背景预算内拼装上下文；明确拒绝优先，正常对话把语义判断交给模型。"""
         q_str = query or ""
@@ -2042,7 +2781,8 @@ class HolisticEngine:
         no_past_context = policy == "current_only"
         no_past_mention = policy == "implicit_only"
         has_hits = bool(lookup.get("hits"))
-        excluded_all, source_blocked_all, all_rows = self._blocked_message_sets(workspace_id)
+        snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
+        excluded_all, source_blocked_all, _ = self._blocked_message_sets(workspace_id, snapshot=snap)
         excluded_count = len(excluded_all | source_blocked_all)
 
         if no_past_context:
@@ -2050,6 +2790,7 @@ class HolisticEngine:
                 "context": "",
                 "note_span": (0, 0),
                 "rendered_note_ids": [],
+                "note_alias_map": {},
                 "total_chars": 0,
                 "budget_limit": HOLISTIC_TOTAL_CHARS,
                 "budget_used": {
@@ -2081,8 +2822,11 @@ class HolisticEngine:
 
         active_claims = state.get("claims") if isinstance(state.get("claims"), list) else []
         allow_note_tags = bool(active_claims and policy == "normal" and scene_tier != "minimal")
+        rendered_by_sec: dict[str, list[dict]] = {k: [] for k in BLOCK_CAPS}
         if allow_note_tags:
-            tagged_blocks, candidate_note_ids = _render_blocks_and_ids_from_claims(active_claims, include_note_id=True)
+            tagged_blocks, rendered_by_sec, candidate_note_ids = _render_blocks_and_claims_by_section(
+                active_claims, include_note_id=True,
+            )
             structured_secs = {c.get("section") for c in active_claims if isinstance(c, dict)}
             render_blocks = {
                 sec: (tagged_blocks[sec] if sec in structured_secs else (state.get(sec) or ""))
@@ -2105,7 +2849,7 @@ class HolisticEngine:
                 "原则：用户眼前这句话的语气与当下要求永远最高优先；不确定的领域保持留白，不猜测未说明的性别或动机。"
             )
             if allow_note_tags and candidate_note_ids:
-                header += "\n索引提示：条目后的 [N1]/[N2] 为原话索引编号；需要精确复述、核对前后矛盾或确认原话归属时，可在 search_past_memory 中传 note_ids 核对，严禁编造编号。"
+                header += "\n索引提示：条目后的 [N1]/[N2] 仅为本轮临时原话别名；需要精确复述、核对前后矛盾或确认原话归属时，可在 search_past_memory 中传 note_ids 核对，严禁编造编号。"
 
         sections: list[tuple[str, str, str]] = []
         if scene_tier == "minimal":
@@ -2135,6 +2879,7 @@ class HolisticEngine:
         }
         used_sections: list[str] = []
         rendered_note_ids: list[str] = []
+        note_alias_map: dict[str, dict] = {}
         total = len(header)
 
         for key, title, body in sections:
@@ -2144,10 +2889,23 @@ class HolisticEngine:
                 total += len(block) + 2
                 budget_used[key] = len(block)
                 used_sections.append(key)
+                # 严格从实际装入的结构化条目生成本轮许可集合与别名映射，绝不反扫正文中的同形字符（如 [N4]）
                 if allow_note_tags:
-                    for found_id in re.findall(r"\[(N[1-9]\d{0,2})\]", body):
-                        if found_id not in rendered_note_ids:
-                            rendered_note_ids.append(found_id)
+                    for item in rendered_by_sec.get(key, []):
+                        nid = str(item.get("id") or "").strip().upper()
+                        if not nid or nid in note_alias_map:
+                            continue
+                        rendered_note_ids.append(nid)
+                        note_alias_map[nid] = {
+                            "claim_id": str(item.get("claim_id") or ""),
+                            "state_version": int(state.get("version") or 0),
+                            "section": item.get("section", key),
+                            "quote_sigs": [
+                                (str(q.get("message_id") or ""), str(q.get("quote") or "").strip())
+                                for q in (item.get("quotes") or [])
+                                if q.get("message_id") and q.get("quote")
+                            ],
+                        }
 
         note_span = (len(header), total)
         hits = lookup.get("hits") or []
@@ -2159,22 +2917,33 @@ class HolisticEngine:
                 budget_used["lookup_quotes"] = len(lookup_block)
                 used_sections.append("lookup_quotes")
 
-        # 未复盘跨会话原话动态共享剩余预算（跳过纯寒暄与不提往事模式，不暴露具体旧事细节）
+        # 未复盘跨会话原话动态共享剩余预算（跳过纯寒暄与不提往事模式，且过滤已过期/已归档陈旧消息）
+        stale_unreviewed_skipped = 0
         if scene_tier != "minimal" and not no_past_mention:
             remaining_for_recent = max(0, HOLISTIC_TOTAL_CHARS - total - 2)
             recent_ids = {m["id"] for m in recent_messages}
             if exclude_message_id:
                 recent_ids.add(exclude_message_id)
-            all_valid = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id)
-            superseded_msgs = self._superseded_or_retracted_only_messages(workspace_id)
+            all_valid = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id, snapshot=snap)
             last_rev = int(state.get("last_reviewed_msg_rowid") or 0)
             has_review = last_rev > 0
-            cross_msgs = [
-                m for m in all_valid
-                if m["id"] not in recent_ids
-                and m["id"] not in superseded_msgs
-                and (m["rowid"] > last_rev if has_review else True)
-            ]
+            now_iso = snap["now_iso"]
+            cards_by_id = snap["cards_by_id"]
+            card_sources_by_msg = snap["card_sources_by_msg"]
+            merged_into = snap["merged_into_map"]
+            paired_map = snap["paired_user_by_asst"]
+            cross_msgs: list[dict] = []
+            for m in all_valid:
+                if m["id"] in recent_ids:
+                    continue
+                if has_review and m["rowid"] <= last_rev:
+                    continue
+                if self._message_fresh_for_daily_injection(
+                    m, now_iso, cards_by_id, card_sources_by_msg, merged_into, paired_map,
+                ):
+                    cross_msgs.append(m)
+                else:
+                    stale_unreviewed_skipped += 1
             if cross_msgs and remaining_for_recent >= 120:
                 cap = min(remaining_for_recent, DEFAULT_RECENT_VERBATIM_CHARS if budget_used["user_model"] else 5500)
                 chosen_rev: list[str] = []
@@ -2210,6 +2979,8 @@ class HolisticEngine:
             "context": context,
             "note_span": note_span,
             "rendered_note_ids": rendered_note_ids,
+            "note_alias_map": note_alias_map,
+            "stale_unreviewed_skipped": stale_unreviewed_skipped,
             "total_chars": len(context),
             "budget_limit": HOLISTIC_TOTAL_CHARS,
             "budget_used": budget_used,

@@ -1064,6 +1064,17 @@ class Provider:
                 k: prior_state.get(k, "")
                 for k in ("user_model", "relationship_model", "self_model", "recent_digest")
             },
+            "existing_holistic_claims": [
+                {
+                    "claim_id": str(c.get("claim_id") or ""),
+                    "section": c.get("section", "user_model"),
+                    "text": str(c.get("text") or "")[:240],
+                    "basis": c.get("basis", "model_summary"),
+                    "source_date": c.get("source_date", ""),
+                }
+                for c in (prior_state.get("claims") or [])[:20]
+                if isinstance(c, dict) and c.get("text")
+            ],
             "existing_verified_evidence": [
                 {
                     "section": ev.get("section", "user_model"),
@@ -1118,7 +1129,9 @@ class Provider:
         try:
             data = json.loads(raw)
             valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
-            recognized_keys = valid_sections | {"claims", "episodes", "unchanged", "clear_sections"}
+            recognized_keys = valid_sections | {
+                "claims", "episodes", "unchanged", "clear_sections", "replace_sections", "retract_claim_ids",
+            }
             if not isinstance(data, dict) or not (set(data) & recognized_keys):
                 raise ValueError("No recognized review fields")
             # Let Pydantic parse booleans. In Python bool("false") is True.
@@ -1126,10 +1139,33 @@ class Provider:
                 data["clear_sections"] = [s for s in data["clear_sections"] if s in valid_sections]
             else:
                 data.pop("clear_sections", None)
+            if isinstance(data.get("replace_sections"), list):
+                data["replace_sections"] = [s for s in data["replace_sections"] if s in valid_sections]
+            else:
+                data.pop("replace_sections", None)
+            if isinstance(data.get("retract_claim_ids"), list):
+                data["retract_claim_ids"] = [str(cid).strip()[:64] for cid in data["retract_claim_ids"][:20] if str(cid).strip()]
+            else:
+                data.pop("retract_claim_ids", None)
             if isinstance(data, dict) and isinstance(data.get("claims"), list):
                 cleaned_claims = []
                 for item in data["claims"][:20]:
-                    if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+                    if not isinstance(item, dict):
+                        continue
+                    raw_op = str(item.get("op") or "").strip()
+                    if raw_op not in {"", "add", "update", "retract", "keep"}:
+                        raw_op = ""
+                    raw_claim_id = str(item.get("claim_id") or "").strip()[:64]
+                    if raw_op == "retract" and raw_claim_id:
+                        cleaned_claims.append({
+                            "claim_id": raw_claim_id,
+                            "op": "retract",
+                            "section": item.get("section") if item.get("section") in valid_sections else "user_model",
+                            "text": str(item.get("text") or "retract").strip()[:600] or "retract",
+                            "quotes": [],
+                        })
+                        continue
+                    if not str(item.get("text") or "").strip():
                         continue
                     sec = item.get("section", "user_model")
                     if sec not in valid_sections:
@@ -1154,9 +1190,11 @@ class Provider:
                             cleaned_quotes.append({"message_id": mid, "quote": qt})
                     raw_cids = item.get("card_ids") if isinstance(item.get("card_ids"), list) else []
                     raw_basis = str(item.get("basis") or "").strip()
-                    if raw_basis not in {"user_fact", "assistant_view", "inference"}:
+                    if raw_basis not in {"user_quote", "model_summary", "user_fact", "assistant_view", "inference"}:
                         raw_basis = ""
                     cleaned_claims.append({
+                        "claim_id": raw_claim_id,
+                        "op": raw_op,
                         "section": sec,
                         "text": str(item["text"]).strip()[:600],
                         "scope": str(item.get("scope") or "").strip()[:80],

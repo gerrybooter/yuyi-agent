@@ -73,12 +73,14 @@ class HolisticQuoteRef(BaseModel):
 
 
 class HolisticClaim(BaseModel):
-    """v0.6.2 逐条绑定原话依据的整体认识条目：含残缺引文计数与来源性质标注，任意残缺或未通过校验即整条拦截。"""
+    """v0.6.3 逐条绑定原话依据的整体认识条目：含独立稳定 claim_id、操作意图、残缺引文计数与保守来源性质标注。"""
     model_config = ConfigDict(extra="ignore")
+    claim_id: str = Field(default="", max_length=64)
+    op: Literal["", "add", "update", "retract", "keep"] = ""
     section: Literal["user_model", "relationship_model", "self_model", "recent_digest"] = "user_model"
     text: str = Field(min_length=1, max_length=600)
     scope: str = Field(default="", max_length=80)
-    basis: Literal["", "user_fact", "assistant_view", "inference"] = ""
+    basis: Literal["", "user_quote", "model_summary", "user_fact", "assistant_view", "inference", "user_confirmed"] = ""
     card_ids: list[str] = Field(default_factory=list, max_length=6)
     quotes: list[HolisticQuoteRef] = Field(default_factory=list, max_length=4)
     malformed_quotes: int = Field(default=0, ge=0)
@@ -107,10 +109,12 @@ class HolisticEpisodeProposal(BaseModel):
 
 
 class HolisticReviewOutput(BaseModel):
-    """v0.6.0 整体认识定期复盘输出：支持逐条绑定原话的 claims、多原话经历归并 episodes、显式 unchanged 与 clear_sections。"""
+    """v0.6.3 整体认识定期复盘输出：支持独立 claim_id 增量更新/撤回、显式全栏替换 replace_sections、多原话经历归并 episodes 与 unchanged。"""
     model_config = ConfigDict(extra="ignore")
     unchanged: bool = False
     clear_sections: list[Literal["user_model", "relationship_model", "self_model", "recent_digest"]] = Field(default_factory=list)
+    replace_sections: list[Literal["user_model", "relationship_model", "self_model", "recent_digest"]] = Field(default_factory=list)
+    retract_claim_ids: list[str] = Field(default_factory=list, max_length=20)
     claims: list[HolisticClaim] = Field(default_factory=list, max_length=20)
     episodes: list[HolisticEpisodeProposal] = Field(default_factory=list, max_length=6)
     user_model: str = Field(default="", max_length=2000)

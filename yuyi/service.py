@@ -307,11 +307,18 @@ class ChatService:
             context_cutoff = self.store.context_cutoff(workspace_id)
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
                       if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
+            holistic_turn_snap = None
+            stale_window_dropped = 0
             if current_only:
                 recent = []
             elif workspace["strategy"] == "holistic":
-                excluded = self.holistic.excluded_message_ids_with_paired(workspace_id)
+                self.memory.maintain(workspace_id)
+                holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+                excluded = self.holistic.excluded_message_ids_with_paired(workspace_id, snapshot=holistic_turn_snap)
                 recent = [m for m in recent if m["id"] not in excluded]
+                recent, stale_window_dropped = self.holistic.filter_recent_window_messages(
+                    workspace_id, recent, snapshot=holistic_turn_snap,
+                )
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
             use_profile = bool(not current_only and workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
                                and persona_mode == "v2_banter")
@@ -463,7 +470,12 @@ class ChatService:
                         context = workspace["summary"]
                     selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
                 elif workspace["strategy"] == "holistic":
-                    self.memory.maintain(workspace_id)
+                    if holistic_turn_snap is None:
+                        self.memory.maintain(workspace_id)
+                        holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+                    elif changed:
+                        # 仅当本轮抽取确实写入/修改了卡片时刷新快照中的卡片与阻断状态
+                        holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
                     corrected_this_turn = bool(
                         workspace["strategy"] != "none" and not skip_extract
                         and any(c for c in changed)
@@ -472,23 +484,42 @@ class ChatService:
                             (workspace_id, at),
                         )
                     )
-                    h_state = self.holistic.get_state(workspace_id)
-                    active_cards = self.holistic.eligible_cards(workspace_id, self.memory, include_archived=False)
-                    has_older, recent_ids_for_lookup = self.holistic.has_older_history(
-                        workspace_id, h_state, recent, self.memory, exclude_message_id=message_id,
-                    )
+                    minimal_greet = bool(turn_policy == "normal" and is_minimal_greeting(payload.content))
+                    h_state = self.holistic.get_state(workspace_id, snapshot=holistic_turn_snap)
+                    if minimal_greet or current_only:
+                        active_cards = []
+                        has_older = False
+                        recent_ids_for_lookup = {m["id"] for m in recent} | {message_id}
+                    else:
+                        active_cards = self.holistic.eligible_cards(
+                            workspace_id, self.memory, include_archived=False, snapshot=holistic_turn_snap,
+                        )
+                        has_older, recent_ids_for_lookup = self.holistic.has_older_history(
+                            workspace_id, h_state, recent, self.memory,
+                            exclude_message_id=message_id, snapshot=holistic_turn_snap,
+                        )
                     has_active_claims = bool(h_state.get("claims"))
                     forced_mp = config.get("mention_policy") if config_override and "mention_policy" in config_override else None
                     can_tool_lookup = (
                         config.get("provider") == "api"
                         and persona_mode != "v1_calm"
                         and turn_policy == "normal"
-                        and not is_minimal_greeting(payload.content)
+                        and not minimal_greet
                         and (has_older or has_active_claims)
                         and config.get("holistic_tool_lookup", True)
                         and hasattr(self.provider, "reply_with_tools")
                     )
-                    if can_tool_lookup:
+                    if minimal_greet:
+                        lookup_info = {
+                            "need_lookup": False, "queries": [], "note_ids": [], "include_assistant": False,
+                            "reason": "日常短寒暄，跳过历史翻库。", "hits": [], "mode": "skipped",
+                        }
+                    elif current_only:
+                        lookup_info = {
+                            "need_lookup": False, "queries": [], "note_ids": [], "include_assistant": False,
+                            "reason": "用户明确要求本轮仅看当前内容，跳过历史翻库。", "hits": [], "mode": "skipped",
+                        }
+                    elif can_tool_lookup:
                         lookup_info = {
                             "need_lookup": False, "queries": [], "note_ids": [], "include_assistant": False,
                             "reason": "由回复模型按需通过只读工具决定是否核对原话或补查。", "hits": [], "mode": "tool",
@@ -498,14 +529,17 @@ class ChatService:
                             workspace_id, payload.request_id, payload.content, h_state, recent,
                             self.provider, self.memory, config,
                             exclude_message_id=message_id, history_mode=history_mode,
+                            snapshot=holistic_turn_snap,
                         )
                     assembled = self.holistic.assemble_context(
                         workspace_id, payload.content, h_state, recent, lookup_info,
                         active_cards=active_cards, exclude_message_id=message_id,
                         history_mode=history_mode, forced_mention_policy=forced_mp,
+                        snapshot=holistic_turn_snap,
                     )
                     context = assembled["context"]
                     allowed_note_ids = set(assembled.get("rendered_note_ids") or [])
+                    note_alias_map = dict(assembled.get("note_alias_map") or {})
                     config = {**config, "mention_policy": assembled["mention_policy"]}
                     holistic_debug = {
                         "version": assembled["version"],
@@ -520,6 +554,12 @@ class ChatService:
                         "policy_source": assembled["policy_source"],
                         "used_sections": assembled["used_sections"],
                         "rendered_note_ids": list(assembled.get("rendered_note_ids") or []),
+                        "note_alias_bindings": {
+                            k: {"claim_id": v.get("claim_id", ""), "state_version": v.get("state_version", 0)}
+                            for k, v in note_alias_map.items()
+                        },
+                        "stale_window_dropped": stale_window_dropped,
+                        "stale_unreviewed_skipped": int(assembled.get("stale_unreviewed_skipped") or 0),
                         "faded_claims_count": len(h_state.get("faded_claims") or []),
                         "legacy_unstructured": bool(h_state.get("legacy_unstructured")),
                         "filtered_excluded_count": assembled["filtered_excluded_count"],
@@ -594,6 +634,7 @@ class ChatService:
                                 workspace_id,
                                 req_notes,
                                 allowed_note_ids=allowed_note_ids,
+                                note_alias_map=note_alias_map,
                                 char_budget=remaining - 48,
                             )
                             rejected_note_ids_capture.extend(rej_ids)
@@ -623,7 +664,7 @@ class ChatService:
                                     seen_ids.add((sh.get("id"), sh.get("content")))
                                     combined_hits.append(sh)
                         rejection_msg = (
-                            f"以下认识编号不在本轮允许核对范围内或原话已被排除/不可用，已拒绝访问：{', '.join(rejected_note_ids_capture)}。"
+                            f"以下认识编号不在本轮允许核对范围内、对应条目已变更过期或原话已被排除，已拒绝访问（不按同名编号读取新内容）：{', '.join(rejected_note_ids_capture)}。"
                             if rejected_note_ids_capture else ""
                         )
                         if not combined_hits:
@@ -707,6 +748,12 @@ class ChatService:
                 turn_index = self.memory.next_turn_index(workspace_id, session_id)
                 with self.store.connect() as db:
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (response_id, workspace_id, session_id, "assistant", text, at, payload.request_id))
+                    asst_rowid = db.execute("SELECT rowid FROM messages WHERE id=?", (response_id,)).fetchone()["rowid"]
+                if holistic_turn_snap is not None:
+                    holistic_turn_snap["all_rows"].append({
+                        "rowid": asst_rowid, "id": response_id, "session_id": session_id,
+                        "role": "assistant", "content": text, "created_at": at, "request_id": payload.request_id,
+                    })
                 if workspace["strategy"] == "lifecycle" and selected:
                     self.memory.record_delivered_recalls(
                         workspace_id, session_id, turn_index, selected,
@@ -851,6 +898,7 @@ class ChatService:
                             workspace_id,
                             payload.content,
                             corrected=corrected_this_turn,
+                            snapshot=holistic_turn_snap,
                         )
                         if need_rev:
                             try:

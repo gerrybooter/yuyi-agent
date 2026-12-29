@@ -1348,13 +1348,11 @@ async function loadHolistic() {
       for (const claim of secClaims) {
         const item = el('div', '', 'holistic-claim-item');
         const metaRow = el('div', '', 'holistic-claim-meta');
-        const basisKey = 'holistic_basis_' + (claim.basis || 'user_fact');
-        metaRow.append(el('span', tr(basisKey), `claim-basis-badge basis-${claim.basis || 'user_fact'}`));
+        const basisVal = claim.basis || 'model_summary';
+        const basisKey = 'holistic_basis_' + basisVal;
+        metaRow.append(el('span', tr(basisKey), `claim-basis-badge basis-${basisVal}`));
         if (claim.status === 'historical_ref') {
           metaRow.append(el('span', tr('holistic_historical_tag'), 'claim-hist-badge'));
-        }
-        if (claim.id) {
-          metaRow.append(el('span', `[${claim.id}]`, 'claim-note-id dev-only'));
         }
         if (claim.source_date) {
           metaRow.append(el('small', claim.source_date, 'claim-date'));
