@@ -213,6 +213,8 @@ def _has_temp_style_override(query):
 
 def compose(items, query):
     """当下要求 > 特定场景的明确偏好 > 反复观察到的弱线索。只把简短结论写进提示。"""
+    if any("basis" not in item for item in items):
+        raise ValueError("compose requires aggregated profile items from overview(), not raw observations")
     scope = domain(query)
     if is_explicit_recall_query(query):
         return {"reason": "recall", "context": "", "used": []}

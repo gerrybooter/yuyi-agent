@@ -234,11 +234,11 @@ def resolve_past_policy(query: str, history_mode: str = "auto") -> tuple[str, st
     mode = (history_mode or "auto").strip()
     if mode == "current_only":
         return "current_only", "explicit_control"
-    if mode == "no_past_mention":
-        return "implicit_only", "explicit_control"
     text = (query or "").strip()
     if NO_PAST_CONTEXT_RE.search(text):
         return "current_only", "nl_rule"
+    if mode == "no_past_mention":
+        return "implicit_only", "explicit_control"
     if NO_PAST_MENTION_RE.search(text):
         return "implicit_only", "nl_rule"
     return "normal", "default"
@@ -506,7 +506,7 @@ class HolisticEngine:
         if not blocked_user_ids:
             return set()
         blocked_req_ids = {
-            r["request_id"]
+            (r["session_id"], r["request_id"])
             for r in rows
             if r["id"] in blocked_user_ids and r.get("request_id")
         }
@@ -517,9 +517,34 @@ class HolisticEngine:
             if r["role"] == "user":
                 last_user_blocked_by_session[sid] = r["id"] in blocked_user_ids
             elif r["role"] == "assistant":
-                if (r.get("request_id") and r["request_id"] in blocked_req_ids) or last_user_blocked_by_session.get(sid):
+                if (sid, r.get("request_id")) in blocked_req_ids or last_user_blocked_by_session.get(sid):
                     paired.add(r["id"])
         return paired
+
+    def _disjoint_quotes(self, workspace_id: str) -> dict[str, str]:
+        """Retain only separately attested spans, never the blocked full message."""
+        allowed = {}
+        for row in self.store.rows(
+            "SELECT after_json FROM memory_changes WHERE workspace_id=? AND action='holistic_source_blocked'",
+            (workspace_id,),
+        ):
+            data = json.loads(row["after_json"] or "{}")
+            keys = set(data.get("disjoint_card_ids", []))
+            for mid in data.get("message_ids", []):
+                allowed[mid] = allowed.get(mid, keys) & keys
+        candidates = set().union(*allowed.values())
+        if not candidates:
+            return {}
+        rows = self.store.rows(
+            """SELECT s.memory_id,s.message_id,s.quote FROM memory_sources s
+               JOIN memories m ON m.id=s.memory_id
+               WHERE m.workspace_id=? AND s.memory_id IN (SELECT value FROM json_each(?))
+                 AND NOT EXISTS (SELECT 1 FROM memory_sources t
+                                 WHERE t.memory_id=s.memory_id AND t.id<>s.id)""",
+            (workspace_id, dumps(sorted(candidates))),
+        )
+        return {r["memory_id"]: r["quote"] for r in rows
+                if r["memory_id"] in allowed.get(r["message_id"], set())}
 
     def _blocked_message_sets(self, workspace_id: str) -> tuple[set[str], set[str], list[dict]]:
         """统一计算所有不可作为依据的消息 ID（含被排除用户原话及其配对助手回复）。"""
@@ -587,11 +612,14 @@ class HolisticEngine:
         *,
         include_archived: bool = True,
         valid_message_ids: set[str] | None = None,
+        max_msg_rowid: int | None = None,
     ) -> list[dict]:
         """返回对整体认识与自主翻库合规的底层卡片：统一封堵被排除用户原话及配对助手回复衍生的卡片（含 agent_stance）。"""
         excluded_all, blocked, all_rows = self._blocked_message_sets(workspace_id)
         source_map = self._card_source_map(workspace_id)
+        disjoint = self._disjoint_quotes(workspace_id) if blocked else {}
         existing_msg_ids = {r["id"] for r in all_rows}
+        msg_rowid_map = {r["id"]: r["rowid"] for r in all_rows}
         edited_ids = {
             r["memory_id"]
             for r in self.store.rows(
@@ -609,6 +637,11 @@ class HolisticEngine:
             src_ids = source_map.get(card["id"], set())
             if src_ids and not (src_ids & existing_msg_ids):
                 continue
+            # Future batches must never leak into an earlier batch via edited or disjoint cards.
+            if max_msg_rowid is not None and src_ids and any(
+                msg_rowid_map.get(mid, 0) > max_msg_rowid for mid in src_ids
+            ):
+                continue
             # A source can support the topic without supporting every detail of a
             # merged card. Keep valid raw messages searchable, not the old summary.
             if card["id"] in edited_ids:
@@ -616,7 +649,14 @@ class HolisticEngine:
                 # alone never qualifies. attach_recall_quotes also skips rewrites.
                 if src_ids and not ((src_ids - excluded_all) & existing_msg_ids):
                     continue
-            elif src_ids & (excluded_all | blocked) or (
+            elif src_ids & excluded_all:
+                continue
+            elif card["id"] in disjoint:
+                # The original card summary and its embedding may describe more
+                # than the surviving span. Provide only that literal quotation.
+                card = {**card, "content": disjoint[card["id"]], "embedding": None,
+                        "interaction_note": "", "emotion": "", "topics": [], "scope": ""}
+            elif src_ids & blocked or (
                 valid_message_ids is not None and src_ids - valid_message_ids
             ):
                 continue
@@ -698,6 +738,7 @@ class HolisticEngine:
             "last_reviewed_msg_rowid": int(row["last_reviewed_msg_rowid"] or 0),
             "turns_since_review": int(row["turns_since_review"] or 0),
             "dirty": bool(row["dirty"]),
+            "batch_pending": bool(row["batch_pending"]),
             "version": int(row["version"] or 0),
             "updated_at": row["updated_at"],
             "pending_messages": len(unreviewed),
@@ -734,9 +775,9 @@ class HolisticEngine:
             db.execute(
                 """UPDATE holistic_state
                    SET user_model='', relationship_model='', self_model='', recent_digest='',
-                       evidence_json=?, last_reviewed_msg_rowid=0, dirty=1, updated_at=?
+                       evidence_json='[]', last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
                    WHERE workspace_id=?""",
-                (dumps(evidence), stamp, workspace_id),
+                (stamp, workspace_id),
             )
         else:
             db.execute(
@@ -758,6 +799,12 @@ class HolisticEngine:
                 db, workspace_id, None, "holistic_excluded",
                 "用户从整体认识依据中移除了该句原话",
                 None, {"message_id": message_id}, at,
+            )
+            db.execute(
+                """UPDATE mind_buffer
+                   SET status='suppressed', updated_at=?, decision_reason='来源原话已从整体认识依据中移除'
+                   WHERE workspace_id=? AND source_message_id=? AND status='pending'""",
+                (at, workspace_id, message_id),
             )
             self.mark_dirty(db, workspace_id, {message_id}, clear_stale=True, at=at)
         return self.get_state(workspace_id)
@@ -790,6 +837,8 @@ class HolisticEngine:
         unreviewed = [m for m in valid_msgs if m["rowid"] > state["last_reviewed_msg_rowid"]]
         if not unreviewed:
             return False, "up_to_date"
+        if state["batch_pending"]:
+            return True, "next_batch"
         unreviewed_chars = sum(len(m["content"]) for m in unreviewed)
         available_recent = max(
             MIN_RECENT_VERBATIM_CHARS,
@@ -823,12 +872,13 @@ class HolisticEngine:
 
     def _snapshot_guard_token(self, workspace_id: str) -> tuple:
         row = self.store.one(
-            "SELECT version, dirty FROM holistic_state WHERE workspace_id=?",
+            "SELECT version, dirty, last_reviewed_msg_rowid FROM holistic_state WHERE workspace_id=?",
             (workspace_id,),
         )
         return (
             int(row["version"]) if row else 0,
             int(row["dirty"]) if row else 0,
+            int(row["last_reviewed_msg_rowid"]) if row else 0,
             self._invalidation_seq(workspace_id),
         )
 
@@ -845,7 +895,6 @@ class HolisticEngine:
         valid_msgs = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id)
         if not valid_msgs:
             return None
-        valid_ids = {m["id"] for m in valid_msgs}
         at = self.store.now(workspace_id)
 
         if state["dirty"]:
@@ -875,8 +924,13 @@ class HolisticEngine:
                 target_msgs = valid_msgs[-REVIEW_BATCH_LIMIT:]
                 has_more_batches = False
 
+        # A later batch must not leak into the current one through its cards.
+        horizon = target_msgs[-1]["rowid"]
+        valid_ids = {m["id"] for m in valid_msgs if m["rowid"] <= horizon}
         cards = self.eligible_cards(
-            workspace_id, memory_engine, include_archived=True, valid_message_ids=valid_ids,
+            workspace_id, memory_engine, include_archived=True,
+            valid_message_ids=valid_ids,
+            max_msg_rowid=horizon if has_more_batches else None,
         )
         enriched_cards = [
             {
@@ -894,7 +948,7 @@ class HolisticEngine:
             "has_more_batches": has_more_batches,
             "cards": cards,
             "enriched_cards": enriched_cards,
-            "lifecycle_notices": self._recent_lifecycle_notices(workspace_id),
+            "lifecycle_notices": [] if has_more_batches else self._recent_lifecycle_notices(workspace_id),
             "guard_token": self._snapshot_guard_token(workspace_id),
         }
 
@@ -927,11 +981,15 @@ class HolisticEngine:
         # P0 FIX (Item C): ALWAYS verify quotes against LIVE current valid messages in SQLite,
         # never against a stale pre-flight snapshot that may contain deleted/retried messages!
         live_valid_msgs = self._valid_messages(workspace_id)
-        msg_by_id = {m["id"]: m for m in live_valid_msgs}
+        # A model may quote this batch or previous verified sources. Never
+        # accept a future row just because it now exists at commit time.
+        allowed_ids = {r["id"] for r in reviewed_msgs}
+        allowed_ids.update(ev["message_id"] for ev in prior.get("evidence", []))
+        msg_by_id = {m["id"]: m for m in live_valid_msgs if m["id"] in allowed_ids}
         at = self.store.now(workspace_id)
 
         verified_evidence: list[dict] = []
-        seen_ev: set[tuple[str, str, str]] = set()
+        seen_ev: set[tuple[str, str, str, str]] = set()
 
         def verify_quote(section: str, message_id: str, quote: str) -> dict | None:
             src = msg_by_id.get(message_id)
@@ -945,7 +1003,7 @@ class HolisticEngine:
             return {
                 "section": section,
                 "message_id": message_id,
-                "quote": q[:240],
+                "quote": q,
                 "created_at": src["created_at"],
                 "role": src["role"],
             }
@@ -970,180 +1028,77 @@ class HolisticEngine:
                 continue
             verified_episodes.append((ep, ok_ep_quotes))
 
-        all_rejected = False
-        kept_prior = False
-        if output.unchanged and not output.claims and not output.evidence and not any(
-            (getattr(output, k, "") or "").strip() for k in BLOCK_CAPS
-        ):
-            # 显式维持既有认识不变（若当前为 dirty，保持清空后的干净基线而绝不复活已失效旧文）
-            kept_prior = True
-            u_txt = "" if state["dirty"] else prior.get("user_model", "")
-            r_txt = "" if state["dirty"] else prior.get("relationship_model", "")
-            s_txt = "" if state["dirty"] else prior.get("self_model", "")
-            d_txt = "" if state["dirty"] else prior.get("recent_digest", "")
-            if not state["dirty"] and prior.get("evidence"):
-                for old_ev in prior["evidence"]:
-                    mid = old_ev.get("message_id")
-                    q = (old_ev.get("quote") or "").strip()
-                    sec = old_ev.get("section", "user_model")
-                    sig = (sec, mid, q)
-                    if mid in msg_by_id and q in msg_by_id[mid]["content"] and sig not in seen_ev and len(verified_evidence) < 28:
-                        seen_ev.add(sig)
-                        verified_evidence.append(old_ev)
-            if episodes_attempted > 0 and not verified_episodes:
-                all_rejected = True
-        elif output.claims:
-            # P0/P1 ATOMIC GATE: Malformed/missing-field quotes OR any failed quote drops the ENTIRE claim!
-            verified_claims: list[dict] = []
-            attempted_sections: set[str] = set()
-            explicit_clears = set(getattr(output, "clear_sections", None) or [])
-            eligible_card_id_set = {c["id"] for c in cards}
+        # Only verified replacements and explicit clears can change a section.
+        # Omitted, invalid and episodes-only updates leave its valid prior intact.
+        clears = set(output.clear_sections)
+        eligible_ids = {c["id"] for c in cards}
+        updates: dict[str, str] = {}
+        fresh: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
+        if output.claims:
+            claims = []
             for claim in output.claims:
-                sec = claim.section
-                text = (claim.text or "").strip()
-                if not text:
+                sec, text = claim.section, claim.text.strip()
+                if not text or claim.malformed_quotes or not claim.quotes:
+                    warnings.append(f"整体复盘拦截了 1 条缺少依据或含格式残缺引文的 {sec} 判断。")
                     continue
-                attempted_sections.add(sec)
-                if getattr(claim, "malformed_quotes", 0) > 0:
-                    warnings.append(f"整体复盘拦截了 1 条包含格式残缺或超限引文的 {sec} 判断，整条未写入整体认识。")
+                quotes = [verify_quote(sec, item.message_id, item.quote) for item in claim.quotes]
+                if not all(quotes):
+                    warnings.append(f"整体复盘拦截了 1 条含不合格引文的 {sec} 判断。")
                     continue
-                if not claim.quotes:
-                    warnings.append(f"整体复盘拦截了 1 条未提供原话依据的 {sec} 判断，未写入整体认识。")
-                    continue
-                ok_quotes: list[dict] = []
-                any_failed = False
-                for qref in claim.quotes:
-                    checked = verify_quote(sec, qref.message_id, qref.quote)
-                    if checked:
-                        ok_quotes.append(checked)
-                    else:
-                        any_failed = True
-                if any_failed or not ok_quotes:
-                    warnings.append(f"整体复盘拦截了 1 条包含未通过校验引文的 {sec} 判断，整条未写入整体认识。")
-                    continue
-                linked_cards = [cid for cid in (claim.card_ids or []) if cid in eligible_card_id_set]
-                verified_claims.append({
-                    "section": sec,
-                    "text": text,
-                    "scope": (claim.scope or "").strip(),
-                    "card_ids": linked_cards,
-                })
-                for qd in ok_quotes:
-                    sig = (sec, qd["message_id"], qd["quote"])
-                    if sig not in seen_ev and len(verified_evidence) < 28:
-                        seen_ev.add(sig)
-                        verified_evidence.append({
-                            **qd,
-                            "claim": text[:200],
-                            "scope": (claim.scope or "").strip(),
-                            "card_ids": linked_cards,
-                        })
-            all_rejected = not verified_claims
-            rendered = _render_blocks_from_claims(verified_claims)
-            # 增量复盘分区兜底：非 dirty 状态下，若模型本轮未改写某分区（且未声明 clear_sections），
-            # 自动保留上一版中仍通过实时原话核验的该分区内容与证据，防止二次复盘误清空长期认识！
-            if not all_rejected and not state["dirty"]:
-                for sec in ("user_model", "relationship_model", "self_model", "recent_digest"):
-                    if sec in attempted_sections or sec in explicit_clears or not prior.get(sec):
-                        continue
-                    live_prior_evs = []
-                    for old_ev in (prior.get("evidence") or []):
-                        if old_ev.get("section") != sec:
-                            continue
-                        mid = old_ev.get("message_id")
-                        q = (old_ev.get("quote") or "").strip()
-                        if mid in msg_by_id and q and q in msg_by_id[mid]["content"]:
-                            if sec in {"user_model", "relationship_model"} and msg_by_id[mid]["role"] != "user":
-                                continue
-                            live_prior_evs.append(old_ev)
-                    if live_prior_evs:
-                        rendered[sec] = _clip_chars(prior[sec], BLOCK_CAPS[sec])
-                        for old_ev in live_prior_evs:
-                            sig = (sec, old_ev["message_id"], (old_ev.get("quote") or "").strip())
-                            if sig not in seen_ev and len(verified_evidence) < 28:
-                                seen_ev.add(sig)
-                                verified_evidence.append(old_ev)
-            u_txt = rendered["user_model"]
-            r_txt = rendered["relationship_model"]
-            s_txt = rendered["self_model"]
-            d_txt = rendered["recent_digest"]
+                scope = claim.scope.strip()
+                claims.append({"section": sec, "text": text, "scope": scope})
+                card_ids = [cid for cid in claim.card_ids if cid in eligible_ids]
+                for quote in quotes:
+                    fresh[sec].append({**quote, "claim": text[:200], "scope": scope, "card_ids": card_ids})
+            updates = {sec: text for sec, text in _render_blocks_from_claims(claims).items() if text}
         else:
-            # BACKWARD-COMPATIBLE FLAT PATH WITH STRICT REJECTION (including self_model & malformed_evidence!)
-            section_had_rejected: set[str] = set()
-            for bad_sec in getattr(output, "malformed_evidence", []) or []:
-                if bad_sec == "__all__":
-                    section_had_rejected.update(BLOCK_CAPS.keys())
-                else:
-                    section_had_rejected.add(bad_sec)
-            newly_verified_sections: set[str] = set()
+            # Legacy clients may still send the four text fields and flat evidence.
+            bad = set(output.malformed_evidence)
             for item in output.evidence:
-                checked = verify_quote(item.section, item.message_id, item.quote)
-                if not checked:
-                    section_had_rejected.add(item.section)
+                quote = verify_quote(item.section, item.message_id, item.quote)
+                if quote:
+                    fresh[item.section].append({**quote, "claim": item.claim.strip()[:160]})
+                else:
+                    bad.add(item.section)
+            for sec, cap in BLOCK_CAPS.items():
+                text = _clip_chars(getattr(output, sec), cap)
+                if not text or text == prior.get(sec):
                     continue
-                newly_verified_sections.add(item.section)
-                sig = (item.section, checked["message_id"], checked["quote"])
-                if sig not in seen_ev:
-                    seen_ev.add(sig)
-                    verified_evidence.append({
-                        **checked,
-                        "claim": item.claim.strip()[:160],
-                    })
+                if sec in bad or "__all__" in bad or not fresh[sec]:
+                    warnings.append(f"整体复盘拦截了缺少有效新依据或含畸形/假引文的 {sec} 判断。")
+                    continue
+                updates[sec] = text
 
-            if not state["dirty"] and state["evidence"]:
-                for old_ev in state["evidence"]:
-                    mid = old_ev.get("message_id")
-                    q = (old_ev.get("quote") or "").strip()
-                    sec = old_ev.get("section", "user_model")
-                    sig = (sec, mid, q)
-                    if mid in msg_by_id and q in msg_by_id[mid]["content"] and sig not in seen_ev and len(verified_evidence) < 20:
-                        seen_ev.add(sig)
-                        verified_evidence.append(old_ev)
-
-            raw_blocks = {
-                "user_model": _clip_chars(output.user_model, BLOCK_CAPS["user_model"]),
-                "relationship_model": _clip_chars(output.relationship_model, BLOCK_CAPS["relationship_model"]),
-                "self_model": _clip_chars(output.self_model, BLOCK_CAPS["self_model"]),
-                "recent_digest": _clip_chars(output.recent_digest, BLOCK_CAPS["recent_digest"]),
-            }
-            for sec in ("user_model", "relationship_model", "self_model", "recent_digest"):
-                unchanged_prior = (not state["dirty"]) and bool(prior.get(sec)) and raw_blocks[sec] == prior.get(sec)
-                if raw_blocks[sec] and (sec in section_had_rejected or (sec not in newly_verified_sections and not unchanged_prior)):
-                    warnings.append(f"整体复盘拦截了缺少有效新依据或含畸形/假引文的 {sec} 判断，未写入整体认识。")
-                    raw_blocks[sec] = "" if state["dirty"] else prior.get(sec, "")
-            all_rejected = bool(warnings) and not (newly_verified_sections - section_had_rejected) and not verified_episodes
-            u_txt = raw_blocks["user_model"]
-            r_txt = raw_blocks["relationship_model"]
-            s_txt = raw_blocks["self_model"]
-            d_txt = raw_blocks["recent_digest"]
-
-        # Deliberately empty output or unchanged=true can keep/retire notes. A batch with
-        # only invalid claims/episodes must not advance the cursor or restore dirty data.
-        if all_rejected:
+        if warnings and not (updates or verified_episodes or clears):
             warnings.append("本次复盘没有通过核验的判断，保留当前有效状态和待复盘消息。")
             with self.store.connect() as db:
                 self.store.log(db, workspace_id, None, "holistic_review_rejected",
                                "引文核验未通过", None, {"reason": reason}, at)
             return self.get_state(workspace_id), warnings, "rejected"
 
-        # 写入通过核验的跨轮经历卡片（复用底层记忆卡与 memory_sources，多句共用同一 event_id）
-        saved_episode_ids: list[str] = []
-        if memory_engine is not None and verified_episodes:
-            for ep, ok_ep_quotes in verified_episodes:
-                saved = memory_engine.upsert_holistic_episode(
-                    workspace_id,
-                    key=ep.key,
-                    content=ep.content,
-                    verified_quotes=ok_ep_quotes,
-                    event_id=ep.event_id,
-                    kind=ep.kind,
-                    scope=ep.scope,
-                    importance=ep.importance,
-                    topics=ep.topics,
-                    at=at,
-                )
-                if saved:
-                    saved_episode_ids.append(saved["id"])
+        blocks = {name: "" for name in BLOCK_CAPS}
+        previous = prior.get("evidence") or []
+        for sec in blocks:
+            if sec in clears:
+                continue
+            if sec in updates:
+                blocks[sec] = updates[sec]
+                evidence = fresh[sec]
+            else:
+                evidence = [ev for ev in previous if ev.get("section") == sec]
+                if not prior.get(sec) or not evidence:
+                    continue
+                # An invalidated source taints the whole legacy paragraph. Never
+                # carry it forward just because one other citation still exists.
+                if not all(verify_quote(sec, ev["message_id"], ev["quote"]) for ev in evidence):
+                    continue
+                blocks[sec] = prior[sec]
+            for ev in evidence:
+                sig = (sec, ev["message_id"], ev["quote"], ev.get("claim", ""))
+                if sig not in seen_ev:
+                    seen_ev.add(sig)
+                    verified_evidence.append(ev)
+        kept_prior = not (updates or clears) and all(blocks[k] == prior.get(k, "") for k in blocks)
 
         # v0.6.0: 只把游标推进到本批实际送给模型的最后一条消息，未送入模型的更晚消息继续保留待整理！
         max_rowid = max(m["rowid"] for m in reviewed_msgs)
@@ -1151,17 +1106,34 @@ class HolisticEngine:
             1 for m in live_valid_msgs
             if m["role"] == "user" and m["rowid"] > max_rowid
         )
-        new_version = state["version"] if (kept_prior and not saved_episode_ids) else (state["version"] + 1)
-        still_dirty = 1 if (state["dirty"] and prepared.get("has_more_batches")) else 0
+        batch_pending = int(prepared["has_more_batches"])
 
+        # Source changes, episode writes and the review cursor commit together.
+        saved_episode_ids = []
         with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._snapshot_guard_token(workspace_id) != prepared["guard_token"]:
+                return self.get_state(workspace_id), ["复盘来源已变更，丢弃过期结果。"], "discarded_stale"
+            if memory_engine is not None:
+                for ep, quotes in verified_episodes:
+                    saved = memory_engine.upsert_holistic_episode(
+                        workspace_id, key=ep.key, content=ep.content, verified_quotes=quotes,
+                        event_id=ep.event_id, kind=ep.kind, scope=ep.scope, importance=ep.importance,
+                        topics=ep.topics, at=at, connection=db,
+                    )
+                    if saved:
+                        saved_episode_ids.append(saved["id"])
+                    else:
+                        warnings.append("保留旧卡，跳过来源冲突、已手改或已拒绝的合并提案。")
+            new_version = state["version"] + int(not kept_prior or bool(saved_episode_ids))
             db.execute(
                 """UPDATE holistic_state
                    SET user_model=?, relationship_model=?, self_model=?, recent_digest=?,
                        evidence_json=?, last_reviewed_msg_rowid=?, turns_since_review=?,
-                       dirty=?, version=?, updated_at=?
+                       dirty=0, batch_pending=?, version=?, updated_at=?
                    WHERE workspace_id=?""",
-                (u_txt, r_txt, s_txt, d_txt, dumps(verified_evidence), max_rowid, remaining_turns, still_dirty, new_version, at, workspace_id),
+                (blocks["user_model"], blocks["relationship_model"], blocks["self_model"], blocks["recent_digest"],
+                 dumps(verified_evidence), max_rowid, remaining_turns, batch_pending, new_version, at, workspace_id),
             )
             self.store.log(
                 db, workspace_id, None, "holistic_reviewed",
@@ -1179,7 +1151,7 @@ class HolisticEngine:
                     "episodes_saved": len(saved_episode_ids),
                     "remaining_turns": remaining_turns,
                     "reviewed_max_rowid": max_rowid,
-                    "chars": len(u_txt) + len(r_txt) + len(s_txt) + len(d_txt),
+                    "chars": sum(map(len, blocks.values())),
                     "warnings": warnings[:6],
                 },
                 at,
@@ -1500,7 +1472,7 @@ class HolisticEngine:
         for h in (lookup.get("hits") or []):
             candidates.append(("翻库命中", h.get("content") or ""))
         for ev in (state.get("evidence") or []):
-            if ev.get("source_role") == "assistant" and "离线规则演示" in (ev.get("quote") or ""):
+            if ev.get("role") == "assistant" and "离线规则演示" in (ev.get("quote") or ""):
                 continue
             candidates.append(("整体认识依据", ev.get("quote") or ""))
         for source_label, text in candidates:
@@ -1549,6 +1521,7 @@ class HolisticEngine:
         if no_past_context:
             return {
                 "context": "",
+                "note_span": (0, 0),
                 "total_chars": 0,
                 "budget_limit": HOLISTIC_TOTAL_CHARS,
                 "budget_used": {
@@ -1628,6 +1601,7 @@ class HolisticEngine:
                 budget_used[key] = len(block)
                 used_sections.append(key)
 
+        note_span = (len(header), total)
         hits = lookup.get("hits") or []
         if hits:
             lookup_block = self.format_lookup_hits(hits, min(LOOKUP_BUDGET_CHARS, max(0, HOLISTIC_TOTAL_CHARS - total - 2)))
@@ -1686,6 +1660,7 @@ class HolisticEngine:
         assert len(context) <= HOLISTIC_TOTAL_CHARS
         return {
             "context": context,
+            "note_span": note_span,
             "total_chars": len(context),
             "budget_limit": HOLISTIC_TOTAL_CHARS,
             "budget_used": budget_used,

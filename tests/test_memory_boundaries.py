@@ -110,7 +110,8 @@ def test_later_stance_with_selected_source_invalidated_on_session_removal(case):
     view = "我觉得栖云路开书店挺合适。"
     assistant = raw(later, view, "assistant", rid)
     with svc.store.connect() as db:
-        db.execute("INSERT INTO turns VALUES(?,?,?,?,?,?,?, ?,?)",
+        db.execute("""INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,
+                   assistant_message_id,status,debug_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)""",
                    (uid(), wid, later[2], rid, user, assistant, "completed",
                     json.dumps({"selected_memories": [{"id": ids[0]}]}), svc.store.now(wid)))
     stances, _ = svc.memory.ingest_agent_stances(wid, user, assistant, [

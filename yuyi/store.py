@@ -164,6 +164,14 @@ class Store:
                 db.execute("ALTER TABLE workspaces ADD COLUMN profile_enabled INTEGER NOT NULL DEFAULT 1")
             if "demo_only" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
                 db.execute("ALTER TABLE workspaces ADD COLUMN demo_only INTEGER NOT NULL DEFAULT 0")
+            # Keep the request and its effective history boundary even if generation
+            # fails before a debug snapshot exists. NULL identifies pre-0.6.1 turns.
+            turn_columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
+            for name in ("history_mode", "past_policy"):
+                if name not in turn_columns:
+                    db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT")
+            if "batch_pending" not in {row["name"] for row in db.execute("PRAGMA table_info(holistic_state)")}:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN batch_pending INTEGER NOT NULL DEFAULT 0")
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:
                 if col_name not in existing_cols:

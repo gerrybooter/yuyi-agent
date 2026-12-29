@@ -199,7 +199,7 @@ def create_app(data_dir=None, transport=None):
     def messages(wid: str, sid: str):
         items = store.messages(wid, sid)
         turns = store.rows(
-            "SELECT id, request_id, user_message_id, assistant_message_id, status, debug_json FROM turns WHERE workspace_id=? AND session_id=? ORDER BY rowid ASC",
+            "SELECT id, request_id, user_message_id, assistant_message_id, status, debug_json, history_mode FROM turns WHERE workspace_id=? AND session_id=? ORDER BY rowid ASC",
             (wid, sid),
         )
         by_assistant: dict[str, dict] = {}
@@ -222,7 +222,9 @@ def create_app(data_dir=None, transport=None):
                 failed_by_user[t["user_message_id"]] = {
                     "turn_id": t["id"],
                     "failed_turn_request_id": t["request_id"],
+                    "history_mode": t["history_mode"],
                     "turn_status": "failed",
+                    "can_retry": t["id"] == latest_turn_id,
                 }
         enriched = []
         for msg in items:

@@ -10,6 +10,7 @@ import math
 import re
 from datetime import datetime
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from .store import uid, dumps
 from .cues import align_listening, impression_hint, recurring_situation
 
@@ -391,11 +392,14 @@ class MemoryEngine:
 
     def _source_changed(self, db, workspace_id, memory_id, at):
         sources = db.execute("""
-            SELECT s.message_id, s.quote FROM memory_sources s JOIN memories m ON s.memory_id=m.id
-            WHERE m.workspace_id=? AND m.id=? AND m.kind IN ('episode','fact','habit')
+            SELECT s.message_id, s.quote, msg.content AS original
+            FROM memory_sources s JOIN memories m ON s.memory_id=m.id
+            JOIN messages msg ON s.message_id=msg.id AND msg.workspace_id=m.workspace_id
+            WHERE m.workspace_id=? AND m.id=? AND m.kind IN ('episode','fact','habit','agent_stance')
         """, (workspace_id, memory_id)).fetchall()
         ids = {s["message_id"] for s in sources}
         affected = {memory_id}
+        disjoint = set()
         for source in sources:
             # 同一句话可以同时说猫名和电影。只关联同一条消息中共用引文的卡。
             siblings = db.execute("""
@@ -406,6 +410,14 @@ class MemoryEngine:
                       AND h.action='user_edited' AND json_type(h.after_json,'$.content') IS NOT NULL)
             """, (workspace_id, source["message_id"], memory_id)).fetchall()
             for row in siblings:
+                # Do not return the full message after removing one fact. Only an
+                # independently quoted, unambiguous span may still be used.
+                original = source["original"]
+                left, right = source["quote"], row["quote"]
+                if left and right and original.count(left) == original.count(right) == 1:
+                    i, j = original.index(left), original.index(right)
+                    if i + len(left) <= j or j + len(right) <= i:
+                        disjoint.add(row["id"])
                 a, b = normalized(source["quote"]), normalized(row["quote"])
                 if not a or not b or (a not in b and b not in a):
                     continue
@@ -425,24 +437,17 @@ class MemoryEngine:
         ws_row = db.execute("SELECT strategy FROM workspaces WHERE id=?", (workspace_id,)).fetchone()
         if ws_row and ws_row["strategy"] == "holistic" and ids:
             self.store.log(
-                db, workspace_id, memory_id, "holistic_source_blocked",
+                db, workspace_id, None, "holistic_source_blocked",
                 "来源卡片已更正、撤回或删除，仅阻断对应旧原话进入整体认识与翻库",
-                None, {"message_ids": sorted(ids)}, at,
+                None, {"memory_id": memory_id, "message_ids": sorted(ids),
+                       "disjoint_card_ids": sorted(disjoint - affected)}, at,
             )
-        hrow = db.execute("SELECT evidence_json FROM holistic_state WHERE workspace_id=?", (workspace_id,)).fetchone()
-        if hrow:
-            try:
-                old_ev = json.loads(hrow["evidence_json"] or "[]")
-            except ValueError:
-                old_ev = []
-            kept_ev = [ev for ev in old_ev if ev.get("message_id") not in ids]
-            db.execute(
-                """UPDATE holistic_state
-                   SET user_model='', relationship_model='', self_model='', recent_digest='',
-                       evidence_json=?, last_reviewed_msg_rowid=0, dirty=1, updated_at=?
-                   WHERE workspace_id=?""",
-                (dumps(kept_ev), at, workspace_id),
-            )
+        db.execute(
+            """UPDATE holistic_state
+               SET user_model='', relationship_model='', self_model='', recent_digest='',
+                   evidence_json='[]', last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
+               WHERE workspace_id=?""", (at, workspace_id),
+        )
         # 独立于卡片的边界。以后删除旧卡不能令更早的聊天重新进入上下文。
         self.store.log(db, workspace_id, None, "context_reset", "来源变更，重新开始近期上下文", at=at)
         db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
@@ -720,6 +725,7 @@ class MemoryEngine:
         importance: float = 0.55,
         topics: list[str] | None = None,
         at: str | None = None,
+        connection=None,
     ) -> dict | None:
         """由定期复盘将多条围绕同一事件的原话归并写入/更新为一张底层卡片。
 
@@ -731,10 +737,11 @@ class MemoryEngine:
         stamp = at or self.store.now(workspace_id)
         if kind not in {"episode", "fact", "habit"}:
             kind = "episode"
+        transaction = self.store.connect() if connection is None else nullcontext(connection)
         blocked = self.is_rejected_backflow(workspace_id, kind, key, content)
         if blocked:
             msg = f"复盘归并经历「{key}」与已否决记忆高度重合，已阻止回流写入。"
-            with self.store.connect() as db:
+            with transaction as db:
                 self.store.log(
                     db, workspace_id, None, "backflow_blocked", msg,
                     {"candidate_kind": kind, "candidate_key": key, "candidate_content": content[:120]},
@@ -742,85 +749,105 @@ class MemoryEngine:
                 )
             return None
 
-        ordered_quotes = sorted(verified_quotes, key=lambda q: q.get("created_at") or stamp)
-        earliest_at = ordered_quotes[0].get("created_at") or stamp
-        latest_at = ordered_quotes[-1].get("created_at") or stamp
-        quote_msg_ids = {q["message_id"] for q in ordered_quotes if q.get("message_id")}
+        # Inspect the real rows even for internal callers. Never trust a generated
+        # timestamp, a second quote for the same slot, or a foreign workspace id.
+        evidence = {}
+        for item in verified_quotes:
+            mid = item.get("message_id")
+            quote = (item.get("quote") or "").strip()
+            if not mid or not quote or (mid in evidence and evidence[mid] != quote):
+                return None
+            evidence[mid] = quote
+        rows = self.store.rows(
+            """SELECT id, content, created_at FROM messages
+               WHERE workspace_id=? AND role='user' AND id IN (SELECT value FROM json_each(?))
+               ORDER BY created_at, rowid""", (workspace_id, dumps(list(evidence))),
+        )
+        if len(rows) != len(evidence) or any(evidence[row["id"]] not in row["content"] for row in rows):
+            return None
+        ordered_quotes = [{"message_id": row["id"], "quote": evidence[row["id"]]} for row in rows]
+        earliest_at, latest_at = rows[0]["created_at"], rows[-1]["created_at"]
+        key, content = key.strip()[:100], content.strip()[:600]
         ev_id = (event_id or "").strip()[:80] or f"holistic_ev:{normalized(key)[:24]}:{earliest_at[:10]}"
         clean_topics = [str(t).strip()[:32] for t in (topics or []) if str(t).strip()][:8] or topic_tags(content)
         imp = max(0.0, min(1.0, float(importance)))
 
-        with self.store.connect() as db:
+        with transaction as db:
             existing = db.execute(
                 """SELECT * FROM memories
                    WHERE workspace_id=? AND kind=? AND memory_key=? AND status IN ('active','archived')
-                   ORDER BY rowid DESC LIMIT 1""",
-                (workspace_id, kind, key),
+                   ORDER BY rowid DESC LIMIT 1""", (workspace_id, kind, key),
             ).fetchone()
 
-            # 找出未被用户手改正文、且其全部出处都包含在本次归并原话集合内的零散旧卡（避免与逐轮 extract 重复建双胞胎卡）
-            edited_ids = {
-                r["memory_id"]
-                for r in db.execute(
-                    """SELECT DISTINCT memory_id FROM memory_changes
-                       WHERE workspace_id=? AND action='user_edited' AND memory_id IS NOT NULL
-                         AND json_type(after_json, '$.content')='text'""",
-                    (workspace_id,),
+            # Sharing a message alone is insufficient. Only absorb an unambiguous
+            # single-source episode with the same verbatim span. A fact or habit
+            # can share the sentence and still have an independent lifetime.
+            covered_fragments = []
+            if kind == "episode" and len(evidence) > 1:
+                candidates = db.execute(
+                    """SELECT m.id, m.content, s.message_id, s.quote FROM memory_sources s
+                       JOIN memories m ON m.id=s.memory_id
+                       WHERE m.workspace_id=? AND m.kind='episode'
+                         AND m.status IN ('active','archived') AND m.memory_key<>?
+                         AND s.message_id IN (SELECT value FROM json_each(?))
+                         AND NOT EXISTS (SELECT 1 FROM memory_sources x
+                                         WHERE x.memory_id=m.id AND x.id<>s.id)
+                         AND NOT EXISTS (SELECT 1 FROM memory_changes h WHERE h.memory_id=m.id
+                                         AND h.action='user_edited')""",
+                    (workspace_id, key, dumps(list(evidence))),
                 ).fetchall()
-            }
-            covered_fragments: list[dict] = []
-            if quote_msg_ids:
-                cand_rows = db.execute(
-                    """SELECT * FROM memories
-                       WHERE workspace_id=? AND kind IN ('episode','fact','habit') AND status IN ('active','archived')""",
-                    (workspace_id,),
-                ).fetchall()
-                for row in cand_rows:
-                    if existing and row["id"] == existing["id"]:
-                        continue
-                    if row["id"] in edited_ids:
-                        continue
-                    src_rows = db.execute(
-                        "SELECT message_id FROM memory_sources WHERE memory_id=?",
-                        (row["id"],),
-                    ).fetchall()
-                    src_ids = {r["message_id"] for r in src_rows}
-                    if src_ids and src_ids.issubset(quote_msg_ids):
-                        covered_fragments.append(dict(row))
+                counts = Counter(row["message_id"] for row in candidates)
+                covered_fragments = [row for row in candidates
+                                     if counts[row["message_id"]] == 1
+                                     and row["quote"].strip() == evidence[row["message_id"]]]
 
-            # 若无同 key 旧卡、但恰好有 1 张同来源单消息旧卡且本次也是单消息更新，则原地更新避免重造卡片
-            if not existing and len(quote_msg_ids) == 1 and len(covered_fragments) == 1:
-                existing = covered_fragments.pop(0)
+            # Renaming a single-source episode is safe only for an exact unique
+            # match. Never change an unrelated object's key or its source quote.
+            if not existing and kind == "episode" and len(evidence) == 1:
+                mid, quote = next(iter(evidence.items()))
+                matches = db.execute(
+                    """SELECT m.* FROM memories m JOIN memory_sources s ON s.memory_id=m.id
+                       WHERE m.workspace_id=? AND m.kind=? AND m.status IN ('active','archived')
+                         AND s.message_id=? AND s.quote=?
+                         AND NOT EXISTS (SELECT 1 FROM memory_sources x
+                                         WHERE x.memory_id=m.id AND x.id<>s.id)""",
+                    (workspace_id, kind, mid, quote),
+                ).fetchall()
+                if len(matches) == 1:
+                    existing = matches[0]
 
             if existing:
                 memory_id = existing["id"]
-                if memory_id in edited_ids:
-                    return self.get(workspace_id, memory_id)
+                if db.execute("""SELECT 1 FROM memory_changes WHERE memory_id=? AND action='user_edited'
+                                 AND json_type(after_json, '$.content')='text'""", (memory_id,)).fetchone():
+                    return None
+                sources = db.execute(
+                    "SELECT message_id, quote, event_id FROM memory_sources WHERE memory_id=?", (memory_id,),
+                ).fetchall()
+                overlap = [s for s in sources if s["message_id"] in evidence]
+                if any(s["quote"].strip() != evidence[s["message_id"]] for s in overlap):
+                    return None
+                if not overlap and not (event_id and any(s["event_id"] == ev_id for s in sources)):
+                    return None
                 added_count = 0
                 for q in ordered_quotes:
                     added_count += db.execute(
                         "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,0)",
-                        (uid(), memory_id, q["message_id"], q["quote"][:400], ev_id),
+                        (uid(), memory_id, q["message_id"], q["quote"], ev_id),
                     ).rowcount
-                if content.strip() != (existing["content"] or "").strip() or added_count > 0:
+                if content != existing["content"] or key != existing["memory_key"] or added_count:
                     db.execute(
-                        """UPDATE memories
-                           SET content=?, scope=?, topics=?, updated_at=?
+                        """UPDATE memories SET memory_key=?,content=?,scope=?,topics=?,updated_at=?,
+                               embedding_json=NULL,interaction_note='',emotion='',event_time=NULL
                            WHERE id=? AND workspace_id=?""",
-                        (
-                            content.strip()[:600],
-                            scope.strip()[:120] or existing["scope"],
-                            dumps(clean_topics),
-                            stamp,
-                            memory_id,
-                            workspace_id,
-                        ),
+                        (key, content, scope.strip()[:120] or existing["scope"], dumps(clean_topics),
+                         stamp, memory_id, workspace_id),
                     )
                     self.store.log(
                         db, workspace_id, memory_id, "holistic_episode_merged",
-                        f"复盘合并同一事件的多条原话出处（event_id={ev_id}，不额外自强化）",
+                        "原话核对后更新同一事件，不额外强化",
                         {"content": existing["content"]},
-                        {"content": content.strip()[:240], "event_id": ev_id, "added_sources": added_count},
+                        {"content": content[:240], "event_id": ev_id, "added_sources": added_count},
                         stamp,
                     )
                     db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
@@ -846,7 +873,7 @@ class MemoryEngine:
                 for idx, q in enumerate(ordered_quotes):
                     db.execute(
                         "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,?)",
-                        (uid(), memory_id, q["message_id"], q["quote"][:400], ev_id, 1 if idx == 0 else 0),
+                        (uid(), memory_id, q["message_id"], q["quote"], ev_id, 1 if idx == 0 else 0),
                     )
                 self.store.log(
                     db, workspace_id, memory_id, "holistic_episode_created",
@@ -870,7 +897,8 @@ class MemoryEngine:
                     {"merged_into": memory_id, "event_id": ev_id},
                     stamp,
                 )
-        return self.get(workspace_id, memory_id)
+            row = db.execute("SELECT * FROM memories WHERE id=? AND workspace_id=?", (memory_id, workspace_id)).fetchone()
+            return self._hydrate(dict(row), stamp)
 
     def maintain(self, workspace_id, advance_days=0):
         workspace = self.store.workspace(workspace_id)

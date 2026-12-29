@@ -613,6 +613,7 @@ async function selectWorkspace(id, selectedSession, keepInput = false) {
   try {
     if (state.workspace && !state.workspace.demo_only) state.lastWorkspaceId = state.workspace.id;
     state.workspace = state.workspaces.find((item) => item.id === id) || state.workspaces[0];
+    state.historyMode = 'auto';
     state.retry = null;
     state.debug = null;
     if (!keepInput) clearComposerInput();
@@ -720,7 +721,7 @@ function buildMessageActions(message, options = {}) {
   actions.append(copyBtn);
 
   const turnId = options.turnId ?? message.turn_id ?? null;
-  const isFailedUser = message.role === 'user' && message.turn_status === 'failed';
+  const isFailedUser = message.role === 'user' && message.turn_status === 'failed' && message.can_retry !== false;
   const canRetryAssistant = message.role === 'assistant' && Boolean(options.canRetry ?? message.can_retry) && Boolean(turnId);
 
   if (isFailedUser) {
@@ -735,6 +736,7 @@ function buildMessageActions(message, options = {}) {
         turnId,
         content: message.content,
         requestId: message.failed_turn_request_id || message.request_id,
+        historyMode: message.history_mode,
         isFailedUser: true,
       }).catch((error) => toast(error.message, true));
     });
@@ -835,6 +837,10 @@ function syncChatEmptyState(hasMessages) {
 
 async function selectSession(id, keepInput = false) {
   const seq = ++sessionLoadSeq;
+  if (state.session?.id !== id) {
+    state.historyMode = 'auto';
+    renderHistoryModeControls();
+  }
   state.session = state.sessions.find((item) => item.id === id) || state.sessions[0];
   state.inspectedTurnId = null;
   state.retry = null;
@@ -1042,7 +1048,7 @@ async function send() {
   }
 }
 
-async function retryTurn({ turnId, content = '', requestId = '', isFailedUser = false }) {
+async function retryTurn({ turnId, content = '', requestId = '', isFailedUser = false, historyMode }) {
   if (state.busy || !state.workspace || !state.session) return;
   const currentWorkspace = state.workspace.id;
   const currentSession = state.session.id;
@@ -1081,7 +1087,8 @@ async function retryTurn({ turnId, content = '', requestId = '', isFailedUser = 
     } else {
       result = await api(`/api/workspaces/${currentWorkspace}/sessions/${currentSession}/chat`, {
         method: 'POST',
-        body: JSON.stringify({ content, request_id: requestId || crypto.randomUUID() }),
+        body: JSON.stringify({ content, request_id: requestId || crypto.randomUUID(),
+          history_mode: historyMode || 'current_only' }),
       });
     }
     await finalizeBackgroundChat(currentWorkspace, currentSession, result, null);

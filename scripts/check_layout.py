@@ -92,8 +92,11 @@ def check_interactions(page):
     assert page.locator("#profileDemo").is_hidden()
     click("#userBackToChat")
     assert page.locator("#chatView").is_visible()
+    click("#btnCurrentOnly")
+    assert page.locator("#btnCurrentOnly").get_attribute("aria-pressed") == "true"
     click("#userNewSession")
     page.wait_for_selector("#emptyChat")
+    assert page.locator("#btnCurrentOnly").get_attribute("aria-pressed") == "false"
     click("#searchSessions")
     page.fill("#sessionFilter", "地铁")
     assert page.locator(".session-row").count() == 1
@@ -153,6 +156,7 @@ def check_interactions(page):
     page.screenshot(path=str(OUT / "holistic.png"))
     # Also verify legacy lifecycle cross-topic profile demo in developer mode (create/switch via #demoButton -> lifecycle)
     click("#demoButton")
+    page.wait_for_function("() => document.querySelector('#messageInput').value.includes('面试')")
     click('[data-view="memories"]')
     click("#profileDemo")
     page.wait_for_function("() => document.querySelector('#messageInput').value.includes('悬疑片')")

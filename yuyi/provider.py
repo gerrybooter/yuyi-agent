@@ -14,6 +14,7 @@ from .proactive import CLOSURE_CUES, _shares_specific_topic, _text_overlap
 from .timeline import rule_day_footprint
 from .persona import (
     AI_IDENTITY,
+    NO_PAST_MENTION_POLICY,
     SOCIAL_DISTANCE,
     PERSONA_VERSIONS,
     build_rewrite_messages,
@@ -229,7 +230,7 @@ class Provider:
                 raise ProviderError(_api_error_message(response, config))
             result = response.json()
             content = result["choices"][0]["message"]["content"]
-            usage = result.get("usage") or {}
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             if not isinstance(content, str) or not content.strip():
                 raise ProviderError("模型没有返回可用文字。")
             success = True
@@ -283,7 +284,9 @@ class Provider:
                 raise ProviderError(_api_error_message(response, config))
             result = response.json()
             msg = result["choices"][0]["message"]
-            usage = result.get("usage") or {}
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            if not isinstance(msg, dict):
+                raise ProviderError("模型返回的回复格式无效。")
             has_content = isinstance(msg.get("content"), str) and bool(msg["content"].strip())
             has_tools = isinstance(msg.get("tool_calls"), list) and bool(msg["tool_calls"])
             if not has_content and not has_tools:
@@ -321,7 +324,7 @@ class Provider:
             if response.status_code >= 400:
                 raise ProviderError(_api_error_message(response, config))
             result = response.json()
-            usage = result.get("usage") or {}
+            usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
             vectors = [item["embedding"] for item in sorted(result["data"], key=lambda x: x.get("index", 0))]
             if len(vectors) != len(texts):
                 raise ProviderError("Embedding 返回条数与输入不一致。")
@@ -602,6 +605,8 @@ class Provider:
                 "persona_version": "rule-demo-v0.4",
                 "temperature": None,
             }
+            if config.get("mention_policy") == "no_past_mention" and "demo_holistic_info" not in config:
+                return "离线规则演示（未连真实模型）：本轮不提及以往经历。"
             if "demo_profile_used" in config:
                 if config["demo_profile_used"]:
                     return "离线演示：这次有可参考的相处线索。点下方查看本轮依据。"
@@ -632,6 +637,8 @@ class Provider:
                 *[{"role": m["role"], "content": m["content"]} for m in recent[-12:]],
                 {"role": "user", "content": text},
             ]
+            if config.get("mention_policy") == "no_past_mention":
+                messages[0]["content"] += "\n\n" + NO_PAST_MENTION_POLICY
             reply_text = self.complete(workspace_id, request_id, "reply", messages, config)
             self._reply_meta[request_id] = {
                 "persona_mode": "v1_calm",
@@ -660,6 +667,8 @@ class Provider:
         if ai_ism_hits and reply_text.strip():
             try:
                 rewrite_messages = build_rewrite_messages(text, reply_text, ai_ism_hits)
+                if config.get("mention_policy") == "no_past_mention":
+                    rewrite_messages[0]["content"] += "\n\n" + NO_PAST_MENTION_POLICY
                 rewritten_raw = self.complete(workspace_id, request_id, "reply_rewrite", rewrite_messages, config)
                 cleaned = strip_accidental_tags(rewritten_raw)
                 if cleaned:
@@ -738,7 +747,7 @@ class Provider:
             picked_call = None
             for tc in tool_calls:
                 fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
-                if fn.get("name") == "search_past_memory":
+                if isinstance(fn, dict) and fn.get("name") == "search_past_memory":
                     picked_call = tc
                     break
             if picked_call is None:
@@ -752,10 +761,14 @@ class Provider:
                     parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args if isinstance(raw_args, dict) else {})
                 except ValueError:
                     parsed_args = {}
+                if not isinstance(parsed_args, dict):
+                    parsed_args = {}
                 raw_queries = parsed_args.get("queries") if isinstance(parsed_args.get("queries"), list) else []
-                queries = [str(q).strip()[:80] for q in raw_queries if str(q).strip()][:2]
-                include_asst = bool(parsed_args.get("include_assistant", False))
+                queries = [q.strip()[:80] for q in raw_queries if isinstance(q, str) and q.strip()][:2]
+                include_asst = parsed_args.get("include_assistant") is True
                 reason = str(parsed_args.get("reason") or "回复模型申请补查历史记录")[:200]
+                if not queries:
+                    raise ProviderError("回忆查询缺少有效检索词，本轮未执行检索。")
                 tool_text, hits = tool_executor(queries, include_asst, reason)
                 lookup_info = {
                     "need_lookup": bool(queries),
@@ -883,13 +896,10 @@ class Provider:
         try:
             data = json.loads(raw)
             valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
-            recognized_keys = valid_sections | {"claims", "episodes", "unchanged"}
+            recognized_keys = valid_sections | {"claims", "episodes", "unchanged", "clear_sections"}
             if not isinstance(data, dict) or not (set(data) & recognized_keys):
                 raise ValueError("No recognized review fields")
-            if isinstance(data.get("unchanged"), bool):
-                pass
-            elif "unchanged" in data:
-                data["unchanged"] = bool(data["unchanged"])
+            # Let Pydantic parse booleans. In Python bool("false") is True.
             if isinstance(data.get("clear_sections"), list):
                 data["clear_sections"] = [s for s in data["clear_sections"] if s in valid_sections]
             else:

@@ -20,6 +20,21 @@ from .timeline import TimelineEngine, format_near_timeline, format_mid_timeline
 from .digital_life import DigitalLifeEngine, format_digital_life_context
 
 
+def saved_history_controls(turn):
+    """Recover old button choices from 0.6.0. Unknown failed turns default to isolation."""
+    if turn.get("history_mode") and turn.get("past_policy"):
+        return turn["history_mode"], turn["past_policy"]
+    debug = json.loads(turn.get("debug_json") or "{}")
+    info = debug.get("holistic") or {}
+    policy = info.get("past_policy")
+    if policy not in {"normal", "implicit_only", "current_only"}:
+        return "current_only", "current_only"
+    mode = "auto"
+    if info.get("policy_source") == "explicit_control":
+        mode = {"current_only": "current_only", "implicit_only": "no_past_mention"}.get(policy, "auto")
+    return mode, policy
+
+
 def fit_text(text, budget=CONTEXT_BYTES):
     lines, used = [], 0
     for line in text.splitlines():
@@ -256,12 +271,25 @@ class ChatService:
             self.store.session(workspace_id, session_id)
             config = self.workspace_config(workspace, config_override)
             at = self.store.now(workspace_id)
+            requested_mode = payload.history_mode
+            history_mode = requested_mode
+            turn_policy, turn_policy_source = resolve_past_policy(payload.content, history_mode)
             existing = self.store.one("SELECT * FROM turns WHERE workspace_id=? AND session_id=? AND request_id=?", (workspace_id, session_id, payload.request_id))
             if existing:
                 original = self.store.one("SELECT content FROM messages WHERE id=?", (existing["user_message_id"],))
                 if original["content"] != payload.content:
                     raise ValueError("同一个请求标识不能用于不同消息。")
+                saved_mode, saved_policy = saved_history_controls(existing)
+                if requested_mode != saved_mode:
+                    raise ValueError("本次请求的历史设置已改变，请使用新的请求标识。")
+                # A future change to the natural-language rules cannot weaken a retry.
+                if saved_policy == "current_only" and turn_policy != "current_only":
+                    history_mode, turn_policy, turn_policy_source = "current_only", saved_policy, "saved"
+                elif saved_policy == "implicit_only" and turn_policy == "normal":
+                    history_mode, turn_policy, turn_policy_source = "no_past_mention", saved_policy, "saved"
                 if existing["status"] == "completed":
+                    if saved_policy != turn_policy:
+                        raise ValueError("原回复不符合当前历史限制，请使用新的请求标识。")
                     message = self.store.one("SELECT * FROM messages WHERE id=?", (existing["assistant_message_id"],))
                     return {"message": message, "debug": json.loads(existing["debug_json"]), "turn_id": existing["id"], "cached": True}
                 message_id, turn_id = existing["user_message_id"], existing["id"]
@@ -269,11 +297,12 @@ class ChatService:
                 message_id, turn_id = uid(), uid()
                 with self.store.connect() as db:
                     db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (message_id, workspace_id, session_id, "user", payload.content, at, payload.request_id))
-                    db.execute("INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,created_at) VALUES(?,?,?,?,?,'pending',?)", (turn_id, workspace_id, session_id, payload.request_id, message_id, at))
+                    db.execute("""INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,
+                               created_at,history_mode,past_policy) VALUES(?,?,?,?,?,'pending',?,?,?)""",
+                               (turn_id, workspace_id, session_id, payload.request_id, message_id, at,
+                                requested_mode, turn_policy))
                     db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (payload.content[:24], session_id))
-            history_mode = getattr(payload, "history_mode", "auto") or "auto"
-            turn_policy, turn_policy_source = resolve_past_policy(payload.content, history_mode)
-            current_only = workspace["strategy"] == "holistic" and turn_policy == "current_only"
+            current_only = turn_policy == "current_only"
             context_cutoff = self.store.context_cutoff(workspace_id)
             recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
                       if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
@@ -283,9 +312,11 @@ class ChatService:
                 excluded = self.holistic.excluded_message_ids_with_paired(workspace_id)
                 recent = [m for m in recent if m["id"] not in excluded]
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
-            use_profile = bool(workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
+            use_profile = bool(not current_only and workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
                                and persona_mode == "v2_banter")
             config = {**config, "profile_enabled": use_profile}
+            if turn_policy != "normal":
+                config["mention_policy"] = "no_past_mention"
             observations = []
             warnings, changed, consolidated_ids = [], [], []
             habit_report = {}
@@ -357,7 +388,7 @@ class ChatService:
                 profile = None
                 holistic_debug = None
                 can_tool_lookup = False
-                if workspace["strategy"] == "lifecycle":
+                if workspace["strategy"] == "lifecycle" and turn_policy == "normal":
                     card_budget = CONTEXT_BYTES
                     if use_profile:
                         # 本轮只能用先前成功的对话。当前用户消息在回复成功后才参与下次计算。
@@ -411,7 +442,7 @@ class ChatService:
                             retrieval_report.setdefault("selector_mode", "vector" if query_emb else "local")
                     if profile and profile["context"]:
                         context = "\n\n".join(filter(None, (profile["context"], context)))
-                elif workspace["strategy"] == "summary":
+                elif workspace["strategy"] == "summary" and turn_policy == "normal":
                     records = [m for m in self.memory.list(workspace_id) if m["status"] == "active"]
                     workspace = self.store.workspace(workspace_id)
                     if workspace["summary_dirty"]:
@@ -502,7 +533,7 @@ class ChatService:
                 cross_session_tail = []
                 timeline_footprints = []
                 question_key = companion_question_key(payload.content) if persona_mode != "v1_calm" else ""
-                if workspace["strategy"] not in {"none", "holistic"}:
+                if workspace["strategy"] not in {"none", "holistic"} and turn_policy == "normal":
                     if persona_mode == "v1_calm":
                         if len(recent) < 6:
                             cross_session_tail = self.store.recent_cross_session_messages(
@@ -538,6 +569,9 @@ class ChatService:
                     def _run_tool_search(queries: list[str], include_asst: bool, _reason: str) -> tuple[str, list[dict]]:
                         if not queries:
                             return "未提供检索词。", []
+                        remaining = min(LOOKUP_BUDGET_CHARS, HOLISTIC_TOTAL_CHARS - len(context) - 2)
+                        if remaining < 100:
+                            return "本轮历史背景已满，无法核实其他内容。", []
                         q_embs = None
                         if config.get("embedding_model", "").strip():
                             try:
@@ -551,12 +585,12 @@ class ChatService:
                             queries[:2],
                             exclude_message_ids=recent_ids_for_lookup,
                             query_embeddings=q_embs,
-                            char_budget=LOOKUP_BUDGET_CHARS,
+                            char_budget=remaining - 48,
                             include_assistant=allow_asst,
                         )
                         if not hits:
                             return "未在有效历史原话或归档卡片中查到相关记录，请诚实说明没记到，不要编造。", []
-                        return self.holistic.format_lookup_hits(hits, LOOKUP_BUDGET_CHARS), hits
+                        return self.holistic.format_lookup_hits(hits, remaining), hits
 
                     try:
                         text, tool_lookup = self.provider.reply_with_tools(
@@ -573,7 +607,8 @@ class ChatService:
                         if holistic_debug is not None:
                             holistic_debug["lookup"] = tool_lookup
                             if tool_lookup.get("hits"):
-                                hit_block = self.holistic.format_lookup_hits(tool_lookup["hits"], LOOKUP_BUDGET_CHARS)
+                                remaining = min(LOOKUP_BUDGET_CHARS, HOLISTIC_TOTAL_CHARS - len(context) - 2)
+                                hit_block = self.holistic.format_lookup_hits(tool_lookup["hits"], remaining)
                                 if hit_block:
                                     context = (context + "\n\n" + hit_block).strip()
                                     holistic_debug["budget_used"]["lookup_quotes"] = len(hit_block)
@@ -616,8 +651,12 @@ class ChatService:
                         digital_life_notes=digital_life_notes,
                         now_iso=at,
                     )
-                if holistic_debug is not None:
-                    holistic_debug["referenced_past_quotes"] = self.holistic.post_reply_audit(text, h_state, lookup_info)
+                if holistic_debug is not None and not current_only:
+                    seen_sections = set(holistic_debug["used_sections"])
+                    visible = [ev for ev in h_state.get("evidence", []) if ev["section"] in seen_sections]
+                    holistic_debug["referenced_past_quotes"] = self.holistic.post_reply_audit(
+                        text, {"evidence": visible}, lookup_info,
+                    )
                 reply_meta = self.provider.pop_reply_meta(payload.request_id) if hasattr(self.provider, "pop_reply_meta") else {}
                 response_id = uid()
                 at = self.store.now(workspace_id)
@@ -665,6 +704,9 @@ class ChatService:
                 calls = self.store.rows("SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid", (workspace_id, payload.request_id))
                 debug = {
                     "strategy": workspace["strategy"],
+                    "history_mode": requested_mode,
+                    "past_policy": turn_policy,
+                    "policy_source": turn_policy_source,
                     "provider": config["provider"],
                     "model": config["model"] if config["provider"] == "api" else "rule-demo-v0.4",
                     "temperature": reply_meta.get("temperature"),
@@ -722,10 +764,10 @@ class ChatService:
                         save_signals(db, message_id, observations)
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
                 if workspace["strategy"] == "holistic":
-                    self.holistic.bump_turn(workspace_id)
                     review_mode = "skipped"
                     rev_reason = "current_only" if current_only else ("skip_extract" if skip_extract else "not_due")
                     if not skip_extract and not current_only:
+                        self.holistic.bump_turn(workspace_id)
                         need_rev, rev_reason = self.holistic.should_review(
                             workspace_id,
                             payload.content,
@@ -779,12 +821,14 @@ class ChatService:
             if not user_msg:
                 raise LookupError("原始用户消息不存在。")
             was_completed = latest["status"] == "completed"
+            history_mode, saved_policy = saved_history_controls(latest)
             old_assistant_id = latest.get("assistant_message_id")
             new_req_id = uid()
             with self.store.connect() as db:
                 db.execute(
-                    "UPDATE turns SET request_id=?, assistant_message_id=NULL, status='pending', debug_json='{}' WHERE id=?",
-                    (new_req_id, turn_id),
+                    """UPDATE turns SET request_id=?, assistant_message_id=NULL, status='pending',
+                       debug_json='{}', history_mode=?, past_policy=? WHERE id=?""",
+                    (new_req_id, history_mode, saved_policy, turn_id),
                 )
                 if old_assistant_id:
                     old_asst = db.execute("SELECT created_at FROM messages WHERE id=?", (old_assistant_id,)).fetchone()
@@ -823,7 +867,7 @@ class ChatService:
             return self.chat(
                 workspace_id,
                 session_id,
-                ChatInput(content=user_msg["content"], request_id=new_req_id),
+                ChatInput(content=user_msg["content"], request_id=new_req_id, history_mode=history_mode),
                 config_override=config_override,
                 skip_extract=was_completed,
             )
@@ -929,7 +973,10 @@ class ChatService:
                     if remaining is None:
                         db.execute("DELETE FROM memories WHERE workspace_id=? AND id=?", (workspace_id, mem_id))
                         removed_orphan_memories += 1
-                    elif source["original_id"] in msg_ids:
+                    elif source["original_id"] in msg_ids or db.execute(
+                        """SELECT 1 FROM memory_changes WHERE memory_id=?
+                           AND action IN ('holistic_episode_created','holistic_episode_merged')""", (mem_id,)
+                    ).fetchone():
                         # 原始卡片的首条引文也可能已删除。仅使用仍有来源的文字，
                         # 不从另一次提及推断已删除的修饰语，也不覆盖用户手动修订。
                         quote = remaining["quote"][:600]
@@ -1053,7 +1100,7 @@ class ChatService:
         if workspace["strategy"] == "holistic":
             h = self.holistic.get_state(workspace_id)
             parts += [
-                "## 四块整体认识（v0.5.0）", "",
+                "## 四块整体认识", "",
                 "### ① 我眼中的你", h["user_model"] or "（尚未复盘）", "",
                 "### ② 我们之间的关系", h["relationship_model"] or "（尚未复盘）", "",
                 "### ③ 我对自己的认识", h["self_model"] or "（尚未复盘）", "",
