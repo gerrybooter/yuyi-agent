@@ -1,8 +1,10 @@
 """真实模型通过 OpenAI 兼容接口调用；演示后端是显式规则模拟器。"""
 import hashlib
+import inspect
 import json
 import re
 import time
+from urllib.parse import urlsplit
 import httpx
 from .models import (
     Extraction, Candidate, ConsolidationItem, DayFootprint, MemorySelection,
@@ -33,7 +35,155 @@ from .holistic import (
 )
 
 DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_after_lookup", "reply_rewrite", "proactive_rewrite"}
-REASONING_EFFORT_VALUES = {"none", "low", "medium", "high"}
+REASONING_EFFORT_VALUES = {"none", "low", "medium", "high", "max"}
+_TOOLS_ERROR_SUBJECT_RE = re.compile(
+    r"\b(?:tools?|tool_choice|tool_calls?|function_call|function\s+calling|functions)\b|工具调用|函数调用",
+    re.I,
+)
+_TOOLS_ERROR_REASON_RE = re.compile(
+    r"\b(?:unsupported|not\s+supported|does\s+not\s+support|unrecognized|unknown|invalid|not\s+allowed|not\s+implemented|cannot\s+be\s+used|disable[d]?)\b|不支持|不可用|未实现|无效",
+    re.I,
+)
+_NOTE_ID_RE = re.compile(r"^N[1-9]\d{0,2}$")
+
+
+def is_dashscope_endpoint(base_url: str | None) -> bool:
+    host = (urlsplit(str(base_url or "")).hostname or "").lower()
+    return host == "aliyuncs.com" or host.endswith(".aliyuncs.com")
+
+
+def _is_dashscope_v4_flash_family(model: str | None) -> bool:
+    m = (model or "").strip().lower()
+    return "deepseek-v4" in m or "v4.1-flash" in m
+
+
+def adapt_reasoning_params(config: dict) -> dict:
+    """单一供应商/型号思考参数适配函数（普通与工具调用路径共用；严禁发给 embedding）。"""
+    effort = config.get("reasoning_effort")
+    if effort not in REASONING_EFFORT_VALUES:
+        return {}
+    if is_dashscope_endpoint(config.get("base_url")):
+        if effort == "none":
+            return {"enable_thinking": False}
+        if effort == "medium" and _is_dashscope_v4_flash_family(config.get("model")):
+            return {"enable_thinking": True, "reasoning_effort": "high"}
+        return {"enable_thinking": True, "reasoning_effort": effort}
+    return {"reasoning_effort": effort}
+
+
+def reasoning_audit(config: dict) -> dict:
+    """区分用户选择值、实际提交的非敏感参数以及服务端是否确认（不会把提交值说成已确认）。"""
+    selected = config.get("reasoning_effort") if config.get("reasoning_effort") in REASONING_EFFORT_VALUES else None
+    is_api = config.get("provider") == "api"
+    submitted = adapt_reasoning_params(config) if is_api else {}
+    adapter = (
+        "dashscope" if (is_api and is_dashscope_endpoint(config.get("base_url")))
+        else "openai_compatible" if is_api
+        else "demo"
+    )
+    if adapter == "dashscope":
+        if selected is None:
+            note = "跟随服务端默认（未提交思考参数；V4.1 Flash 系列文档默认 high，以服务端实际为准）"
+        elif selected == "none":
+            note = "按阿里云百炼兼容协议发送 enable_thinking=false（关闭思考，不传 reasoning_effort）"
+        elif selected == "medium" and submitted.get("reasoning_effort") == "high":
+            note = "旧保存值 medium：百炼 V4.1 Flash 文档将其映射为 high，已按 enable_thinking=true + reasoning_effort=high 提交"
+        else:
+            note = f"按阿里云百炼兼容协议提交 enable_thinking=true 与 reasoning_effort={submitted.get('reasoning_effort')}"
+    elif adapter == "openai_compatible":
+        if selected is None:
+            note = "跟随服务端默认（未提交 reasoning_effort）"
+        else:
+            note = f"按 OpenAI 兼容协议提交 reasoning_effort={selected}"
+    else:
+        note = "规则演示模式，不向外部模型提交思考参数"
+    return {
+        "selected": selected,
+        "submitted": submitted,
+        "adapter": adapter,
+        "provider_confirmed": False,
+        "applies_to_internal_stages": bool(submitted),
+        "note": note,
+    }
+
+
+def _is_tools_unsupported_error(status: int, response_text: str) -> bool:
+    if status not in {400, 404, 422, 501}:
+        return False
+    text = (response_text or "").strip()
+    if not text:
+        return False
+    return bool(_TOOLS_ERROR_SUBJECT_RE.search(text) and _TOOLS_ERROR_REASON_RE.search(text))
+
+
+def _clip_message_head_tail(content: str, max_len: int = 600) -> tuple[str, bool]:
+    """保留长消息开头语境与末尾更正/反转（避免只切前 600 字丢掉句尾‘刚才说反了’）。"""
+    text = content or ""
+    if len(text) <= max_len:
+        return text, False
+    head_len = 390
+    tail_len = 170
+    omitted = len(text) - head_len - tail_len
+    marker = f"\n…[中间省略 {omitted} 字，未全文送入]…\n"
+    if head_len + len(marker) + tail_len > max_len:
+        head_len = max(120, max_len - len(marker) - tail_len)
+        omitted = max(1, len(text) - head_len - tail_len)
+        marker = f"\n…[中间省略 {omitted} 字，未全文送入]…\n"
+    return text[:head_len].rstrip() + marker + text[-tail_len:].lstrip(), True
+
+
+def _prioritize_review_cards(cards: list[dict], batch_msg_ids: set[str], limit: int = 24) -> tuple[list[dict], int]:
+    """复盘卡片优先级：本批关联卡 > 近期更正/改写/矛盾相关卡 > 活跃卡 > 最近归档卡。"""
+    if not cards:
+        return [], 0
+
+    def rank(card: dict):
+        src_ids = set(card.get("source_message_ids") or [])
+        in_batch = bool(src_ids & batch_msg_ids)
+        has_conflict_or_update = bool(card.get("has_recent_conflict") or card.get("supersedes") or (card.get("updated_at") != card.get("created_at")))
+        is_active = card.get("status") == "active"
+        return (
+            1 if in_batch else 0,
+            1 if has_conflict_or_update else 0,
+            1 if is_active else 0,
+            float(card.get("importance") or 0.0),
+            str(card.get("updated_at") or card.get("created_at") or ""),
+        )
+
+    ordered = sorted(cards, key=rank, reverse=True)
+    picked = ordered[:limit]
+    return picked, max(0, len(ordered) - len(picked))
+
+
+def _balance_review_evidence(evidence: list[dict], limit: int = 24) -> tuple[list[dict], int]:
+    """按四个分区轮询均衡挑选既有依据，避免单一分区占满 24 条上限导致其他分区依据被挤出。"""
+    valid = [ev for ev in (evidence or []) if ev.get("message_id") and ev.get("quote")]
+    if len(valid) <= limit:
+        return valid, 0
+    buckets: dict[str, list[dict]] = {
+        "user_model": [],
+        "relationship_model": [],
+        "self_model": [],
+        "recent_digest": [],
+    }
+    for ev in valid:
+        sec = ev.get("section", "user_model")
+        buckets.setdefault(sec, []).append(ev)
+    picked: list[dict] = []
+    idx = 0
+    while len(picked) < limit:
+        added = False
+        for sec in ("user_model", "relationship_model", "self_model", "recent_digest"):
+            items = buckets.get(sec) or []
+            if idx < len(items):
+                picked.append(items[idx])
+                added = True
+                if len(picked) >= limit:
+                    break
+        if not added:
+            break
+        idx += 1
+    return picked, max(0, len(valid) - len(picked))
 STANCE_TRIGGER_CUES = (
     "我觉得", "我偏", "偏向", "我站", "我更", "我倾向", "更倾向", "在我看来", "我选",
     "我挺喜欢", "我不太喜欢", "改观", "被你说服", "说服我", "收回",
@@ -229,9 +379,7 @@ class Provider:
             body = {"model": config["model"], "messages": messages}
             if stage in DIALOGUE_TEMPERATURE_STAGES and config.get("temperature") is not None:
                 body["temperature"] = float(config["temperature"])
-            effort = config.get("reasoning_effort")
-            if effort in REASONING_EFFORT_VALUES:
-                body["reasoning_effort"] = effort
+            body.update(adapt_reasoning_params(config))
             if json_output and config["json_mode"]:
                 body["response_format"] = {"type": "json_object"}
             headers = {"Content-Type": "application/json"}
@@ -281,9 +429,7 @@ class Provider:
             body: dict = {"model": config["model"], "messages": messages}
             if stage in DIALOGUE_TEMPERATURE_STAGES and config.get("temperature") is not None:
                 body["temperature"] = float(config["temperature"])
-            effort = config.get("reasoning_effort")
-            if effort in REASONING_EFFORT_VALUES:
-                body["reasoning_effort"] = effort
+            body.update(adapt_reasoning_params(config))
             if tools:
                 body["tools"] = tools
                 body["tool_choice"] = tool_choice or "auto"
@@ -293,10 +439,8 @@ class Provider:
             with httpx.Client(timeout=75, transport=self.transport, follow_redirects=False) as client:
                 response = client.post(config["base_url"].rstrip("/") + "/chat/completions", json=body, headers=headers)
             if response.status_code >= 400:
-                if tools and response.status_code in {400, 404, 422, 501}:
-                    low = (response.text or "").lower()
-                    if any(k in low for k in ("tool", "function", "unsupported", "unknown", "invalid")):
-                        raise ToolsUnsupportedError(_api_error_message(response, config))
+                if tools and _is_tools_unsupported_error(response.status_code, response.text or ""):
+                    raise ToolsUnsupportedError(_api_error_message(response, config))
                 raise ProviderError(_api_error_message(response, config))
             result = response.json()
             msg = result["choices"][0]["message"]
@@ -614,6 +758,7 @@ class Provider:
                 "scene_label": "固定身份答复",
                 "temperature": None,
                 "reasoning_effort": None,
+                "reasoning": reasoning_audit({**config, "provider": "demo", "reasoning_effort": None}),
             }
             return "我是余忆，一个 AI，没有性别。"
         if config["provider"] == "demo":
@@ -622,6 +767,7 @@ class Provider:
                 "persona_version": "rule-demo-v0.4",
                 "temperature": None,
                 "reasoning_effort": None,
+                "reasoning": reasoning_audit(config),
             }
             if config.get("mention_policy") == "no_past_mention" and "demo_holistic_info" not in config:
                 return "离线规则演示（未连真实模型）：本轮不提及以往经历。"
@@ -668,6 +814,7 @@ class Provider:
                 "rewritten": False,
                 "temperature": applied_temp,
                 "reasoning_effort": applied_effort,
+                "reasoning": reasoning_audit(config),
             }
             return reply_text
 
@@ -704,6 +851,7 @@ class Provider:
             "rewritten": rewritten,
             "temperature": applied_temp,
             "reasoning_effort": applied_effort,
+            "reasoning": reasoning_audit(config),
         }
         return reply_text
 
@@ -737,9 +885,10 @@ class Provider:
                 "scene_label": "固定身份答复",
                 "temperature": None,
                 "reasoning_effort": None,
+                "reasoning": reasoning_audit({**config, "provider": "demo", "reasoning_effort": None}),
             }
             return "我是余忆，一个 AI，没有性别。", {
-                "need_lookup": False, "queries": [], "reason": "固定身份答复，跳过翻库。", "hits": [], "mode": "skipped",
+                "need_lookup": False, "queries": [], "note_ids": [], "reason": "固定身份答复，跳过翻库。", "hits": [], "mode": "skipped",
             }
 
         applied_temp = config.get("temperature")
@@ -759,6 +908,7 @@ class Provider:
         lookup_info = {
             "need_lookup": False,
             "queries": [],
+            "note_ids": [],
             "include_assistant": False,
             "reason": "回复模型直接判断眼前信息已足够，未调用翻库工具。",
             "hits": [],
@@ -788,33 +938,60 @@ class Provider:
                     parsed_args = {}
                 raw_queries = parsed_args.get("queries") if isinstance(parsed_args.get("queries"), list) else []
                 queries = [q.strip()[:80] for q in raw_queries if isinstance(q, str) and q.strip()][:2]
+                raw_note_ids = parsed_args.get("note_ids") if isinstance(parsed_args.get("note_ids"), list) else []
+                note_ids: list[str] = []
+                for nid in raw_note_ids:
+                    if isinstance(nid, str):
+                        clean_id = nid.strip().upper()
+                        if _NOTE_ID_RE.match(clean_id) and clean_id not in note_ids:
+                            note_ids.append(clean_id)
+                            if len(note_ids) >= 3:
+                                break
                 include_asst = parsed_args.get("include_assistant") is True
                 reason = str(parsed_args.get("reason") or "回复模型申请补查历史记录")[:200]
-                if not queries:
-                    raise ProviderError("回忆查询缺少有效检索词，本轮未执行检索。")
-                tool_text, hits = tool_executor(queries, include_asst, reason)
+                if not queries and not note_ids:
+                    raise ProviderError("回忆查询缺少有效检索词或认识编号，本轮未执行检索。")
+                try:
+                    sig = inspect.signature(tool_executor)
+                    accepts_note_ids = "note_ids" in sig.parameters
+                except (TypeError, ValueError):
+                    accepts_note_ids = False
+                if accepts_note_ids:
+                    tool_text, hits = tool_executor(queries, include_asst, reason, note_ids=note_ids)
+                else:
+                    tool_text, hits = tool_executor(queries, include_asst, reason)
                 lookup_info = {
-                    "need_lookup": bool(queries),
+                    "need_lookup": bool(queries or note_ids),
                     "queries": queries,
+                    "note_ids": note_ids,
                     "include_assistant": include_asst,
                     "reason": reason,
                     "hits": hits,
                     "mode": "tool",
                 }
                 call_id = str(picked_call.get("id") or "call_search_1")
+                echo_args: dict = {"include_assistant": include_asst}
+                if queries:
+                    echo_args["queries"] = queries
+                if note_ids:
+                    echo_args["note_ids"] = note_ids
+                assistant_tool_msg: dict = {
+                    "role": "assistant",
+                    "content": msg.get("content") or "",
+                    "tool_calls": [
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": "search_past_memory", "arguments": json.dumps(echo_args, ensure_ascii=False)},
+                        }
+                    ],
+                }
+                # 思考模式下仅在同轮内存回传协议要求的 reasoning_content，绝不记录、展示或跨轮持久化
+                if isinstance(msg.get("reasoning_content"), str):
+                    assistant_tool_msg["reasoning_content"] = msg["reasoning_content"]
                 followup_messages = [
                     *messages,
-                    {
-                        "role": "assistant",
-                        "content": msg.get("content") or "",
-                        "tool_calls": [
-                            {
-                                "id": call_id,
-                                "type": "function",
-                                "function": {"name": "search_past_memory", "arguments": json.dumps({"queries": queries, "include_assistant": include_asst}, ensure_ascii=False)},
-                            }
-                        ],
-                    },
+                    assistant_tool_msg,
                     {
                         "role": "tool",
                         "tool_call_id": call_id,
@@ -847,6 +1024,7 @@ class Provider:
             "rewritten": rewritten,
             "temperature": applied_temp,
             "reasoning_effort": applied_effort,
+            "reasoning": reasoning_audit(config),
         }
         return reply_text, lookup_info
 
@@ -860,9 +1038,27 @@ class Provider:
         config: dict,
         *,
         lifecycle_notices: list[dict] | None = None,
+        has_more_batches: bool = False,
     ) -> HolisticReviewOutput:
         if config["provider"] == "demo":
             return demo_review_holistic(prior_state, messages, cards)
+        batch_msg_ids = {m["id"] for m in messages}
+        balanced_ev, ev_omitted = _balance_review_evidence(prior_state.get("evidence") or [], limit=24)
+        prioritized_cards, cards_omitted = _prioritize_review_cards(cards, batch_msg_ids, limit=24)
+        clipped_msg_ids: list[str] = []
+        serialized_msgs: list[dict] = []
+        for m in messages:
+            clipped_text, was_clipped = _clip_message_head_tail(m["content"], 600)
+            if was_clipped:
+                clipped_msg_ids.append(m["id"])
+            serialized_msgs.append({
+                "id": m["id"],
+                "session_id": m.get("session_id", "")[:12],
+                "role": m["role"],
+                "date": m["created_at"][:10],
+                "content": clipped_text,
+                "truncated": was_clipped,
+            })
         payload = {
             "existing_holistic_understanding": {
                 k: prior_state.get(k, "")
@@ -876,19 +1072,9 @@ class Provider:
                     "quote": str(ev.get("quote") or "")[:240],
                     "claim": str(ev.get("claim") or "")[:240],
                 }
-                for ev in (prior_state.get("evidence") or [])[:24]
-                if ev.get("message_id") and ev.get("quote")
+                for ev in balanced_ev
             ],
-            "recent_dialogue_messages": [
-                {
-                    "id": m["id"],
-                    "session_id": m.get("session_id", "")[:12],
-                    "role": m["role"],
-                    "date": m["created_at"][:10],
-                    "content": m["content"][:600],
-                }
-                for m in messages
-            ],
+            "recent_dialogue_messages": serialized_msgs,
             "card_lifecycle_snapshot": [
                 {
                     "id": c["id"],
@@ -899,11 +1085,23 @@ class Provider:
                     "age_days": c.get("age_days"),
                     "strength": c.get("current_strength", c.get("strength")),
                     "importance": c["importance"],
+                    "in_current_batch": bool(set(c.get("source_message_ids") or []) & batch_msg_ids),
                     "content": c["content"][:220],
                 }
-                for c in cards[:24]
+                for c in prioritized_cards
             ],
             "recent_lifecycle_notices": (lifecycle_notices or [])[:8],
+            "input_truncation": {
+                "has_more_batches": bool(has_more_batches),
+                "clipped_message_ids": clipped_msg_ids,
+                "cards_total": len(cards),
+                "cards_included": len(prioritized_cards),
+                "cards_omitted": cards_omitted,
+                "evidence_total": len(prior_state.get("evidence") or []),
+                "evidence_included": len(balanced_ev),
+                "evidence_omitted": ev_omitted,
+                "full_history_shown": not (has_more_batches or clipped_msg_ids or cards_omitted or ev_omitted),
+            },
         }
         raw = self.complete(
             workspace_id,
@@ -955,10 +1153,14 @@ class Provider:
                                 continue
                             cleaned_quotes.append({"message_id": mid, "quote": qt})
                     raw_cids = item.get("card_ids") if isinstance(item.get("card_ids"), list) else []
+                    raw_basis = str(item.get("basis") or "").strip()
+                    if raw_basis not in {"user_fact", "assistant_view", "inference"}:
+                        raw_basis = ""
                     cleaned_claims.append({
                         "section": sec,
                         "text": str(item["text"]).strip()[:600],
                         "scope": str(item.get("scope") or "").strip()[:80],
+                        "basis": raw_basis,
                         "card_ids": [str(cid)[:100] for cid in raw_cids[:6] if str(cid).strip()],
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,

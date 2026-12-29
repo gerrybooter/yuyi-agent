@@ -2285,3 +2285,224 @@ dialog .checkbox-label input {
 :root[data-theme="dark"] dialog::backdrop {
   background: rgba(0, 0, 0, 0.62);
 }
+
+/* ==================== v0.6.2 空间选择、旧空间提示与逐条原话依据 ==================== */
+.menu-space-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  margin-bottom: 8px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.menu-space-row strong {
+  color: var(--ink);
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 175px;
+}
+
+.settings-space-box {
+  padding: 10px 12px;
+  border-radius: 11px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+  margin-bottom: 6px;
+}
+
+.legacy-banner {
+  flex-shrink: 0;
+  background: var(--accent-soft);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  color: var(--ink);
+  font-size: 12.5px;
+  padding: 8px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.legacy-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.legacy-banner button {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--accent);
+  padding: 4px 10px;
+  border-radius: 7px;
+  background: var(--bg-surface);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+  white-space: nowrap;
+}
+
+.legacy-banner button.legacy-dismiss {
+  color: var(--ink-secondary);
+  background: transparent;
+  border-color: var(--line-strong);
+  font-weight: 500;
+}
+
+.holistic-user-status {
+  margin: 4px 0 2px;
+  font-size: 12.5px;
+  color: var(--accent);
+  font-weight: 550;
+}
+
+.holistic-review-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
+}
+
+.review-api-hint {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+.holistic-claim-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.holistic-claim-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--line);
+}
+
+.holistic-claim-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+
+.claim-basis-badge,
+.claim-hist-badge,
+.claim-legacy-badge,
+.claim-note-id {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+}
+
+.claim-basis-badge.basis-user_fact {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.claim-basis-badge.basis-assistant_view {
+  background: rgba(111, 86, 200, 0.12);
+  color: #6f56c8;
+}
+
+.claim-basis-badge.basis-inference {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.claim-hist-badge,
+.claim-legacy-badge {
+  background: var(--amber-soft);
+  color: var(--amber);
+}
+
+.claim-note-id {
+  background: var(--bg-surface);
+  color: var(--ink-secondary);
+  border: 1px solid var(--line-strong);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.claim-date {
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-left: auto;
+}
+
+.holistic-claim-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.65;
+  color: var(--ink);
+}
+
+.claim-evidence-details {
+  margin-top: 7px;
+  font-size: 12px;
+}
+
+.claim-evidence-details > summary {
+  cursor: pointer;
+  color: var(--accent);
+  font-weight: 550;
+  user-select: none;
+}
+
+.claim-quote-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.claim-quote-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--line);
+}
+
+.claim-quote-row small {
+  display: block;
+  font-size: 11px;
+  color: var(--ink-muted);
+  margin-bottom: 2px;
+}
+
+.claim-quote-row p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-secondary);
+}
+
+.claim-drop-btn {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  font-size: 11.5px;
+}
+
+:root[data-theme="dark"] .holistic-claim-item,
+:root[data-theme="dark"] .settings-space-box {
+  background: var(--bg-code);
+}
+
+:root[data-theme="dark"] .claim-basis-badge.basis-assistant_view {
+  background: rgba(164, 144, 245, 0.18);
+  color: #c5b6ff;
+}

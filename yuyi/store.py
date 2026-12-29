@@ -154,6 +154,7 @@ class Store:
               self_model TEXT NOT NULL DEFAULT '',
               recent_digest TEXT NOT NULL DEFAULT '',
               evidence_json TEXT NOT NULL DEFAULT '[]',
+              claims_json TEXT NOT NULL DEFAULT '[]',
               last_reviewed_msg_rowid INTEGER NOT NULL DEFAULT 0,
               turns_since_review INTEGER NOT NULL DEFAULT 0,
               dirty INTEGER NOT NULL DEFAULT 0,
@@ -170,8 +171,11 @@ class Store:
             for name in ("history_mode", "past_policy"):
                 if name not in turn_columns:
                     db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT")
-            if "batch_pending" not in {row["name"] for row in db.execute("PRAGMA table_info(holistic_state)")}:
+            holistic_cols = {row["name"] for row in db.execute("PRAGMA table_info(holistic_state)")}
+            if "batch_pending" not in holistic_cols:
                 db.execute("ALTER TABLE holistic_state ADD COLUMN batch_pending INTEGER NOT NULL DEFAULT 0")
+            if "claims_json" not in holistic_cols:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN claims_json TEXT NOT NULL DEFAULT '[]'")
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:
                 if col_name not in existing_cols:

@@ -25,7 +25,7 @@
       <button type="button" id="closeSidebar" class="chrome-icon" data-i18n-aria="close_sidebar" data-i18n-title="close_sidebar">
         <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9 4v16"/></svg>
       </button>
-      <button type="button" class="user-new-chat-btn user-only" id="userNewSession">
+      <button type="button" class="user-new-chat-btn user-only" id="userNewSession" title="新开聊天，继续使用当前空间的记忆" data-i18n-title="user_new_chat_title">
         <svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.65" stroke-linecap="round"/></svg>
         <span data-i18n="user_new_chat">开启新对话</span>
       </button>
@@ -151,6 +151,10 @@
             <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
           </div>
           <div class="menu-separator"></div>
+          <div id="appearanceSpaceRow" class="menu-space-row user-only">
+            <span data-i18n="menu_current_space">当前空间</span>
+            <strong id="appearanceSpaceValue"></strong>
+          </div>
           <button type="button" id="openProfile" class="mode-toggle-button user-only" data-i18n="profile_open">查看余忆对我的印象</button>
           <button type="button" id="modeToggleButton" class="mode-toggle-button" title="在纯净用户界面与开发者研究台之间切换" data-i18n-title="mode_toggle_title">
             <svg class="mode-icon user-only" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -168,6 +172,14 @@
     <div id="demoBanner" class="demo-banner" hidden>
       <span id="demoBannerText">尚未连接对话模型，连接后即可和余忆自由聊天。</span>
       <button type="button" id="bannerSettings">配置模型 →</button>
+    </div>
+
+    <div id="legacySpaceBanner" class="legacy-banner" hidden>
+      <span id="legacyBannerText" data-i18n="legacy_banner_text">当前聊天空间使用「旧版卡片」，是否切换到已有的「整体认识」空间？（历史记录各自保留，不自动搬运）</span>
+      <div class="legacy-banner-actions">
+        <button type="button" id="legacyBannerSwitch" data-i18n="legacy_banner_switch">切换到整体认识空间</button>
+        <button type="button" id="legacyBannerDismiss" class="legacy-dismiss" data-i18n="legacy_banner_dismiss">留在当前空间</button>
+      </div>
     </div>
 
     <div id="toast" class="toast" role="status" hidden></div>
@@ -273,13 +285,15 @@
         <article class="panel portrait holistic-panel" id="holisticPanel" hidden>
           <div class="portrait-header">
             <div>
-              <h3 class="dev-only" data-i18n="holistic_title">四块整体认识（v0.6.1）</h3>
+              <h3 class="dev-only" data-i18n="holistic_title">四块整体认识（v0.6.2 主线）</h3>
               <h3 class="user-only" data-i18n="holistic_title_user">余忆对我的印象</h3>
               <p id="holisticMeta" class="dev-only"></p>
+              <p id="holisticUserStatus" class="holistic-user-status user-only"></p>
               <p id="holisticUserNote" class="user-only" data-i18n="holistic_user_note">这些认识来自你们过去的对话，每条都附有原话出处。你可以随时展开核对或移出不想再作为依据的话。</p>
             </div>
-            <div class="profile-actions">
+            <div class="profile-actions holistic-review-actions">
               <button type="button" class="subtle-button" id="holisticReviewBtn" data-i18n="holistic_review_btn">立即整理</button>
+              <small id="holisticReviewApiHint" class="review-api-hint" hidden data-i18n="holistic_review_api_hint">真实模型模式下点击将发起 1 次整理请求</small>
             </div>
           </div>
           <div id="holisticGrid" class="holistic-grid" aria-live="polite"></div>
@@ -444,6 +458,12 @@
         </div>
         <button type="button" class="close-button" data-close="settingsDialog" aria-label="关闭设置" data-i18n-aria="dlg_settings_close">×</button>
       </div>
+      <div class="settings-space-box">
+        <label><span data-i18n="lbl_current_space">当前聊天空间</span>
+          <select id="userWorkspaceSelect"></select>
+        </label>
+        <small class="field-hint" data-i18n="hint_current_space">不同空间的聊天记录与记忆完全隔离；新对话继续使用当前空间的记忆。</small>
+      </div>
       <label><span data-i18n="lbl_provider">运行方式</span>
         <select id="providerInput">
           <option value="demo" data-i18n="opt_provider_demo">规则演示 · 离线免密钥（仅验证流程）</option>
@@ -472,12 +492,13 @@
         <label><span data-i18n="lbl_reasoning">深度思考强度（Reasoning Effort，默认不传参）</span>
           <select id="reasoningEffortInput">
             <option value="" data-i18n="opt_reasoning_default">跟随服务端默认（不传参）</option>
-            <option value="none" data-i18n="opt_reasoning_none">关闭思考（none）</option>
+            <option value="none" data-i18n="opt_reasoning_none">关闭思考（百炼发送 enable_thinking=false）</option>
             <option value="low" data-i18n="opt_reasoning_low">低强度思考（low · 响应快）</option>
-            <option value="medium" data-i18n="opt_reasoning_medium">中强度思考（medium · 均衡）</option>
             <option value="high" data-i18n="opt_reasoning_high">高强度思考（high · 更深入）</option>
+            <option value="max" data-i18n="opt_reasoning_max">最大强度思考（max · 最深入）</option>
+            <option value="medium" data-i18n="opt_reasoning_medium">旧值 medium（百炼 V4.1 Flash 映射为 high）</option>
           </select>
-          <small class="field-hint" data-i18n="hint_reasoning">仅对支持 reasoning_effort 的思考模型生效（如 DeepSeek V4.1 Flash、Kimi 等）；非思考模型请保持「跟随服务端默认」。</small>
+          <small class="field-hint" data-i18n="hint_reasoning">阿里云百炼 V4.1 Flash 关闭思考时发送 enable_thinking=false，低/高/最大档开启思考并提交 reasoning_effort（旧值 medium 映射为 high）；其他 OpenAI 兼容接口保持原样透传。抽取与复盘沿用同一设置，绝不发给 Embedding。</small>
         </label>
         <label><span data-i18n="lbl_apikey">API 密钥</span>
           <input id="apiKeyInput" type="password" placeholder="尚未设置" data-i18n-placeholder="ph_apikey_empty" autocomplete="new-password">

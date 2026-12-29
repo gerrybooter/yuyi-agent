@@ -190,6 +190,7 @@ class ChatService:
                     prepared["enriched_cards"],
                     cfg_copy,
                     lifecycle_notices=prepared["lifecycle_notices"],
+                    has_more_batches=prepared["has_more_batches"],
                 )
                 with self.locks[workspace_id]:
                     state, rw, outcome = self.holistic.apply_review_output(
@@ -476,20 +477,21 @@ class ChatService:
                     has_older, recent_ids_for_lookup = self.holistic.has_older_history(
                         workspace_id, h_state, recent, self.memory, exclude_message_id=message_id,
                     )
+                    has_active_claims = bool(h_state.get("claims"))
                     forced_mp = config.get("mention_policy") if config_override and "mention_policy" in config_override else None
                     can_tool_lookup = (
                         config.get("provider") == "api"
                         and persona_mode != "v1_calm"
                         and turn_policy == "normal"
                         and not is_minimal_greeting(payload.content)
-                        and has_older
+                        and (has_older or has_active_claims)
                         and config.get("holistic_tool_lookup", True)
                         and hasattr(self.provider, "reply_with_tools")
                     )
                     if can_tool_lookup:
                         lookup_info = {
-                            "need_lookup": False, "queries": [], "include_assistant": False,
-                            "reason": "由回复模型按需通过只读工具决定是否补查。", "hits": [], "mode": "tool",
+                            "need_lookup": False, "queries": [], "note_ids": [], "include_assistant": False,
+                            "reason": "由回复模型按需通过只读工具决定是否核对原话或补查。", "hits": [], "mode": "tool",
                         }
                     else:
                         lookup_info = self.holistic.decide_and_lookup(
@@ -503,6 +505,7 @@ class ChatService:
                         history_mode=history_mode, forced_mention_policy=forced_mp,
                     )
                     context = assembled["context"]
+                    allowed_note_ids = set(assembled.get("rendered_note_ids") or [])
                     config = {**config, "mention_policy": assembled["mention_policy"]}
                     holistic_debug = {
                         "version": assembled["version"],
@@ -516,6 +519,9 @@ class ChatService:
                         "past_policy": assembled["past_policy"],
                         "policy_source": assembled["policy_source"],
                         "used_sections": assembled["used_sections"],
+                        "rendered_note_ids": list(assembled.get("rendered_note_ids") or []),
+                        "faded_claims_count": len(h_state.get("faded_claims") or []),
+                        "legacy_unstructured": bool(h_state.get("legacy_unstructured")),
                         "filtered_excluded_count": assembled["filtered_excluded_count"],
                         "total_chars": assembled["total_chars"],
                         "budget_limit": assembled["budget_limit"],
@@ -523,6 +529,7 @@ class ChatService:
                         "temp_override": assembled["temp_override"],
                         "lookup": assembled["lookup"],
                         "referenced_past_quotes": [],
+                        "referenced_past_quotes_is_heuristic": True,
                     }
                     if workspace["demo_only"] and workspace["name"] == "体验示例 · 整体认识协同":
                         config["demo_holistic_info"] = {
@@ -566,31 +573,66 @@ class ChatService:
                 if workspace["demo_only"] and workspace["name"] == "体验示例 · 跨话题理解":
                     config["demo_profile_used"] = bool(profile and profile["used"])
                 if workspace["strategy"] == "holistic" and can_tool_lookup:
-                    def _run_tool_search(queries: list[str], include_asst: bool, _reason: str) -> tuple[str, list[dict]]:
-                        if not queries:
-                            return "未提供检索词。", []
+                    rejected_note_ids_capture: list[str] = []
+
+                    def _run_tool_search(
+                        queries: list[str],
+                        include_asst: bool,
+                        _reason: str,
+                        note_ids: list[str] | None = None,
+                    ) -> tuple[str, list[dict]]:
+                        req_notes = list(note_ids or [])
+                        if not queries and not req_notes:
+                            return "未提供检索词或认识编号。", []
                         remaining = min(LOOKUP_BUDGET_CHARS, HOLISTIC_TOTAL_CHARS - len(context) - 2)
                         if remaining < 100:
                             return "本轮历史背景已满，无法核实其他内容。", []
-                        q_embs = None
-                        if config.get("embedding_model", "").strip():
-                            try:
-                                q_embs = self.provider.embed(workspace_id, payload.request_id, queries[:2], config)
-                            except Exception:
-                                q_embs = None
-                        allow_asst = bool(include_asst or ASSISTANT_RECALL_RE.search(payload.content))
-                        hits = self.holistic.controlled_search(
-                            workspace_id,
-                            self.memory,
-                            queries[:2],
-                            exclude_message_ids=recent_ids_for_lookup,
-                            query_embeddings=q_embs,
-                            char_budget=remaining - 48,
-                            include_assistant=allow_asst,
+                        combined_hits: list[dict] = []
+                        used_chars = 0
+                        if req_notes:
+                            note_hits, rej_ids = self.holistic.resolve_note_ids(
+                                workspace_id,
+                                req_notes,
+                                allowed_note_ids=allowed_note_ids,
+                                char_budget=remaining - 48,
+                            )
+                            rejected_note_ids_capture.extend(rej_ids)
+                            for nh in note_hits:
+                                combined_hits.append(nh)
+                                used_chars += len(nh["content"]) + 48
+                        if queries and remaining - used_chars >= 120:
+                            q_embs = None
+                            if config.get("embedding_model", "").strip():
+                                try:
+                                    q_embs = self.provider.embed(workspace_id, payload.request_id, queries[:2], config)
+                                except Exception:
+                                    q_embs = None
+                            allow_asst = bool(include_asst or ASSISTANT_RECALL_RE.search(payload.content))
+                            search_hits = self.holistic.controlled_search(
+                                workspace_id,
+                                self.memory,
+                                queries[:2],
+                                exclude_message_ids=recent_ids_for_lookup,
+                                query_embeddings=q_embs,
+                                char_budget=max(100, remaining - used_chars - 48),
+                                include_assistant=allow_asst,
+                            )
+                            seen_ids = {(h.get("id"), h.get("content")) for h in combined_hits}
+                            for sh in search_hits:
+                                if (sh.get("id"), sh.get("content")) not in seen_ids:
+                                    seen_ids.add((sh.get("id"), sh.get("content")))
+                                    combined_hits.append(sh)
+                        rejection_msg = (
+                            f"以下认识编号不在本轮允许核对范围内或原话已被排除/不可用，已拒绝访问：{', '.join(rejected_note_ids_capture)}。"
+                            if rejected_note_ids_capture else ""
                         )
-                        if not hits:
-                            return "未在有效历史原话或归档卡片中查到相关记录，请诚实说明没记到，不要编造。", []
-                        return self.holistic.format_lookup_hits(hits, remaining), hits
+                        if not combined_hits:
+                            base_empty = "未在有效历史原话或归档卡片中查到相关记录，请诚实说明没记到，不要编造。"
+                            return (f"{rejection_msg}\n{base_empty}".strip() if rejection_msg else base_empty), []
+                        formatted = self.holistic.format_lookup_hits(combined_hits, remaining)
+                        if rejection_msg:
+                            formatted = f"{formatted}\n{rejection_msg}"
+                        return formatted, combined_hits
 
                     try:
                         text, tool_lookup = self.provider.reply_with_tools(
@@ -603,6 +645,8 @@ class ChatService:
                             digital_life_notes=digital_life_notes,
                             now_iso=at,
                         )
+                        if rejected_note_ids_capture:
+                            tool_lookup["rejected_note_ids"] = list(dict.fromkeys(rejected_note_ids_capture))
                         lookup_info = tool_lookup
                         if holistic_debug is not None:
                             holistic_debug["lookup"] = tool_lookup
@@ -702,6 +746,38 @@ class ChatService:
                     except ProviderError as exc:
                         warnings.append(str(exc))
                 calls = self.store.rows("SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid", (workspace_id, payload.request_id))
+                recent_window_msgs = recent[-12:]
+                near_tl_text = format_near_timeline(cross_session_tail, now_iso=at) if cross_session_tail else ""
+                mid_tl_text = format_mid_timeline(timeline_footprints, now_iso=at) if timeline_footprints else ""
+                lookup_hits_dbg = (holistic_debug.get("lookup") or {}).get("hits") or [] if holistic_debug else []
+                context_breakdown = {
+                    "long_term": {
+                        "chars": len(context),
+                        "bytes": len(context.encode("utf-8")),
+                        "limit": HOLISTIC_TOTAL_CHARS if workspace["strategy"] == "holistic" else CONTEXT_BYTES,
+                        "unit": "chars" if workspace["strategy"] == "holistic" else "bytes",
+                        "sections": list(holistic_debug.get("used_sections") or []) if holistic_debug else [],
+                        "selected_cards": len(selected) if workspace["strategy"] == "lifecycle" else 0,
+                    },
+                    "current_window": {
+                        "messages": len(recent_window_msgs),
+                        "chars": sum(len(m["content"]) for m in recent_window_msgs),
+                    },
+                    "cross_window": {
+                        "near_messages": len(cross_session_tail),
+                        "near_chars": len(near_tl_text),
+                        "mid_days": len(timeline_footprints),
+                        "mid_chars": len(mid_tl_text),
+                        "unreviewed_verbatim_chars": (holistic_debug.get("budget_used") or {}).get("cross_recent_verbatim", 0) if holistic_debug else 0,
+                    },
+                    "tool_results": {
+                        "hits": len(lookup_hits_dbg),
+                        "chars": (holistic_debug.get("budget_used") or {}).get("lookup_quotes", 0) if holistic_debug else 0,
+                        "note_ids": list((holistic_debug.get("lookup") or {}).get("note_ids") or []) if holistic_debug else [],
+                        "queries": list((holistic_debug.get("lookup") or {}).get("queries") or []) if holistic_debug else [],
+                        "rejected_note_ids": list((holistic_debug.get("lookup") or {}).get("rejected_note_ids") or []) if holistic_debug else [],
+                    },
+                }
                 debug = {
                     "strategy": workspace["strategy"],
                     "history_mode": requested_mode,
@@ -711,6 +787,8 @@ class ChatService:
                     "model": config["model"] if config["provider"] == "api" else "rule-demo-v0.4",
                     "temperature": reply_meta.get("temperature"),
                     "reasoning_effort": reply_meta.get("reasoning_effort"),
+                    "reasoning": reply_meta.get("reasoning"),
+                    "context_breakdown": context_breakdown,
                     "memory_context": context,
                     "memory_bytes": len(context.encode("utf-8")),
                     "budget_bytes": HOLISTIC_TOTAL_CHARS if workspace["strategy"] == "holistic" else CONTEXT_BYTES,
@@ -732,14 +810,14 @@ class ChatService:
                     "retrieval_report": retrieval_report if workspace["strategy"] == "lifecycle" else None,
                     "warnings": warnings,
                     "calls": calls,
-                    "recent_message_ids": [m["id"] for m in recent[-12:]],
+                    "recent_message_ids": [m["id"] for m in recent_window_msgs],
                     "cross_session_tail_ids": [m["id"] for m in cross_session_tail],
                     "cross_session_tail_preview": [
                         {"role": m["role"], "content": m["content"][:120], "created_at": m["created_at"]}
                         for m in cross_session_tail
                     ],
-                    "near_timeline_context": format_near_timeline(cross_session_tail, now_iso=at) if cross_session_tail else "",
-                    "mid_timeline_context": format_mid_timeline(timeline_footprints, now_iso=at) if timeline_footprints else "",
+                    "near_timeline_context": near_tl_text,
+                    "mid_timeline_context": mid_tl_text,
                     "digital_life_context": format_digital_life_context(digital_life_notes, now_iso=at) if digital_life_notes else "",
                     "digital_life_ids": [n["id"] for n in digital_life_notes],
                     "timeline_footprints": [

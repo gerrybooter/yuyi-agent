@@ -153,6 +153,9 @@ def check_interactions(page):
     page.wait_for_function("() => document.querySelector('#profileReason').textContent.includes('只读补查')")
     click('#lessonAction[data-step="holistic"]')
     page.wait_for_function("() => document.querySelectorAll('.holistic-card').length === 4")
+    page.wait_for_selector(".claim-evidence-details summary")
+    page.locator(".claim-evidence-details summary").first.click()
+    page.wait_for_selector(".claim-quote-row")
     page.screenshot(path=str(OUT / "holistic.png"))
     # Also verify legacy lifecycle cross-topic profile demo in developer mode (create/switch via #demoButton -> lifecycle)
     click("#demoButton")
@@ -198,6 +201,66 @@ def check_interactions(page):
     assert page.locator("#sidebar").is_hidden()
 
 
+def check_workspace_selection(browser):
+    """v0.6.2 Spec §1 验收：临时库先建 lifecycle 后建 holistic，验证旧空间提示、切换、刷新、无效链接、删除后回退。"""
+    with TemporaryDirectory() as temp_ws:
+        page = browser.new_page()
+        page.set_default_timeout(7500)
+        ws_errors = []
+        page.on("pageerror", lambda ex: ws_errors.append(str(ex)))
+        page.on("response", lambda r: ws_errors.append(r.url) if r.status >= 400 else None)
+        client = isolated_app(page, temp_ws)
+        try:
+            # 替换默认首空间为先 lifecycle 后 holistic
+            init_ws = client.get("/api/workspaces").json()[0]
+            ws_lc = client.post("/api/workspaces", json={"name": "旧版私人空间", "strategy": "lifecycle"}).json()
+            client.delete(f"/api/workspaces/{init_ws['id']}").raise_for_status()
+            ws_h = client.post("/api/workspaces", json={"name": "整体认识空间", "strategy": "holistic"}).json()
+            assert [w["strategy"] for w in client.get("/api/workspaces").json()] == ["lifecycle", "holistic"]
+
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.goto("http://127.0.0.1/", wait_until="networkidle")
+            page.wait_for_selector("#legacySpaceBanner:not([hidden])")
+            # 1) 点击一键切换到唯一的非演示 holistic 空间
+            page.click("#legacyBannerSwitch")
+            page.wait_for_function("() => document.querySelector('#legacySpaceBanner').hidden === true")
+            assert page.locator("#appearanceSpaceValue").text_content().startswith("整体认识空间")
+
+            # 2) 刷新页面应记住用户主动选择的 holistic 空间，且旧空间提示不再重复弹出
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#messageInput:not([disabled])")
+            assert "整体认识空间" in page.locator("#appearanceSpaceValue").text_content()
+            assert page.locator("#legacySpaceBanner").is_hidden()
+
+            # 3) 访问无效 ?space= 链接应优雅回退到有效空间，不报错
+            page.goto("http://127.0.0.1/?space=nonexistent-space-id", wait_until="networkidle")
+            page.wait_for_selector("#messageInput:not([disabled])")
+            assert "整体认识空间" in page.locator("#appearanceSpaceValue").text_content()
+
+            # 4) 用户模式打开设置能看见并切换空间（简短标签：整体认识 / 旧版卡片）
+            page.click("#openSettings")
+            page.wait_for_selector("#settingsDialog[open]")
+            opts_text = page.locator("#userWorkspaceSelect").inner_text()
+            assert "整体认识" in opts_text and "旧版卡片" in opts_text
+            page.select_option("#userWorkspaceSelect", ws_lc["id"])
+            page.wait_for_function("() => document.querySelector('#appearanceSpaceValue').textContent.includes('旧版私人空间')")
+            page.click('[data-close="settingsDialog"]')
+
+            # 5) 刷新后保持用户新选的 lifecycle 空间；删掉当前空间后重开首页自动回退到剩余 holistic 空间
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#messageInput:not([disabled])")
+            assert "旧版私人空间" in page.locator("#appearanceSpaceValue").text_content()
+            client.delete(f"/api/workspaces/{ws_lc['id']}").raise_for_status()
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#messageInput:not([disabled])")
+            assert "整体认识空间" in page.locator("#appearanceSpaceValue").text_content()
+            assert ws_h["id"] == page.input_value("#workspaceSelect")
+            assert not ws_errors, ws_errors
+        finally:
+            client.close()
+            page.close()
+
+
 def check_layout(page, url):
     messages = [{"role": "user" if i % 2 == 0 else "assistant",
                  "content": f"合成布局检查 {i}，这是一段用于验证长聊天布局的文字。" * 5} for i in range(100)]
@@ -235,6 +298,7 @@ def main():
             if not args.url:
                 client = isolated_app(page, temp)
                 check_interactions(page)
+                check_workspace_selection(browser)
             checks = check_layout(page, args.url or "http://127.0.0.1/")
             if not args.url:
                 assert not client.app.state.store.rows("SELECT 1 FROM llm_calls LIMIT 1")

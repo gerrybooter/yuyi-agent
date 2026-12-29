@@ -3,6 +3,8 @@ const I18N = window.YUYI_I18N;
 const LANG_STORAGE_KEY = 'yuyi_lang';
 const THEME_STORAGE_KEY = 'yuyi_theme';
 const SKIN_STORAGE_KEY = 'yuyi_skin';
+const WORKSPACE_STORAGE_KEY = 'yuyi_last_workspace';
+const LEGACY_BANNER_DISMISSED_KEY = 'yuyi_legacy_banner_dismissed';
 const smallScreen = window.matchMedia('(max-width: 760px)');
 const DEFAULT_SESSION_TITLES = new Set(['新的聊天', 'New Chat', '新しいチャット']);
 
@@ -546,6 +548,58 @@ function setMode(nextMode, syncUrl = true) {
   }
 }
 
+function getStoredWorkspaceId() {
+  try { return localStorage.getItem(WORKSPACE_STORAGE_KEY) || ''; } catch { return ''; }
+}
+
+function setStoredWorkspaceId(id) {
+  try {
+    if (id) localStorage.setItem(WORKSPACE_STORAGE_KEY, id);
+    else localStorage.removeItem(WORKSPACE_STORAGE_KEY);
+  } catch { /* private window */ }
+}
+
+function isLegacyBannerDismissed() {
+  try { return localStorage.getItem(LEGACY_BANNER_DISMISSED_KEY) === '1'; } catch { return false; }
+}
+
+function dismissLegacyBanner() {
+  try { localStorage.setItem(LEGACY_BANNER_DISMISSED_KEY, '1'); } catch { /* private window */ }
+  const banner = $('#legacySpaceBanner');
+  if (banner) banner.hidden = true;
+}
+
+function renderLegacySpaceBanner() {
+  const banner = $('#legacySpaceBanner');
+  if (!banner || !state.workspace) return;
+  const nonDemoHolistic = state.workspaces.filter((w) => !w.demo_only && w.strategy === 'holistic');
+  const shouldShow =
+    !state.workspace.demo_only &&
+    state.workspace.strategy === 'lifecycle' &&
+    nonDemoHolistic.length > 0 &&
+    !isLegacyBannerDismissed();
+  banner.hidden = !shouldShow;
+  if (!shouldShow) return;
+  const switchBtn = $('#legacyBannerSwitch');
+  if (switchBtn) {
+    switchBtn.textContent = nonDemoHolistic.length === 1 ? tr('legacy_banner_switch') : tr('legacy_banner_pick');
+  }
+}
+
+function renderUserWorkspaceSelect() {
+  const userSelect = $('#userWorkspaceSelect');
+  if (!userSelect || !state.workspace) return;
+  userSelect.replaceChildren();
+  const visibleSpaces = state.workspaces.filter((w) => !w.demo_only || w.id === state.workspace.id);
+  for (const w of visibleSpaces) {
+    const shortStrat = trMap('strategyShort', w.strategy, trMap('strategy', w.strategy, w.strategy));
+    const opt = el('option', `${w.name} · ${shortStrat}`);
+    opt.value = w.id;
+    opt.selected = w.id === state.workspace.id;
+    userSelect.append(opt);
+  }
+}
+
 function renderWorkspace() {
   $('#openProfile').hidden = !['lifecycle', 'holistic'].includes(state.workspace.strategy);
   renderHistoryModeControls();
@@ -570,7 +624,7 @@ function renderWorkspace() {
     chooseBtn.addEventListener('click', () => {
       closeWorkspacePopover();
       if (workspace.id !== state.workspace.id && !state.busy) {
-        selectWorkspace(workspace.id).catch((error) => toast(error.message, true));
+        selectWorkspace(workspace.id, null, false, { persist: true }).catch((error) => toast(error.message, true));
       }
     });
     row.append(chooseBtn);
@@ -586,9 +640,12 @@ function renderWorkspace() {
         try {
           await api(`/api/workspaces/${workspace.id}`, { method: 'DELETE' });
           state.workspaces = state.workspaces.filter((w) => w.id !== workspace.id);
+          if (getStoredWorkspaceId() === workspace.id) setStoredWorkspaceId('');
+          if (state.lastWorkspaceId === workspace.id) state.lastWorkspaceId = null;
           closeWorkspacePopover();
           if (state.workspace.id === workspace.id) {
-            await selectWorkspace(state.workspaces[0].id);
+            const fallback = state.workspaces.find((w) => !w.demo_only) || state.workspaces[0];
+            await selectWorkspace(fallback.id, null, false, { persist: !fallback.demo_only });
           } else {
             renderWorkspace();
           }
@@ -604,15 +661,29 @@ function renderWorkspace() {
 
   $('#workspaceCurrentName').textContent = state.workspace.name;
   $('#strategyBadge').textContent = trMap('strategy', state.workspace.strategy, state.workspace.strategy);
+  const spaceVal = $('#appearanceSpaceValue');
+  if (spaceVal) {
+    const shortStrat = trMap('strategyShort', state.workspace.strategy, state.workspace.strategy);
+    spaceVal.textContent = `${state.workspace.name} · ${shortStrat}`;
+  }
+  renderUserWorkspaceSelect();
+  renderLegacySpaceBanner();
   $('#exportLink').href = path('/export');
   renderModeCopy();
 }
 
-async function selectWorkspace(id, selectedSession, keepInput = false) {
+async function selectWorkspace(id, selectedSession, keepInput = false, options = {}) {
+  const { persist = false } = options;
   lock(true);
   try {
     if (state.workspace && !state.workspace.demo_only) state.lastWorkspaceId = state.workspace.id;
-    state.workspace = state.workspaces.find((item) => item.id === id) || state.workspaces[0];
+    const found = state.workspaces.find((item) => item.id === id);
+    const fallback = state.workspaces.find((item) => !item.demo_only) || state.workspaces[0];
+    state.workspace = found || fallback;
+    if (persist && state.workspace && !state.workspace.demo_only) {
+      setStoredWorkspaceId(state.workspace.id);
+      state.lastWorkspaceId = state.workspace.id;
+    }
     state.historyMode = 'auto';
     state.retry = null;
     state.debug = null;
@@ -1213,8 +1284,49 @@ async function loadHolistic() {
     pending: data.pending_messages,
     dirty: statusNote,
   });
+  const userStatus = $('#holisticUserStatus');
+  if (userStatus) {
+    if (data.reviewing) {
+      userStatus.textContent = tr('holistic_status_reviewing');
+    } else if (rs.state === 'failed') {
+      userStatus.textContent = tr('holistic_status_failed');
+    } else if (data.dirty) {
+      userStatus.textContent = tr('holistic_status_dirty');
+    } else if (!data.version) {
+      userStatus.textContent = tr('holistic_status_empty', { pending: data.pending_messages });
+    } else if (data.pending_messages > 0) {
+      userStatus.textContent = tr('holistic_status_pending', { ver: data.version, pending: data.pending_messages });
+    } else {
+      userStatus.textContent = tr('holistic_status_ready', { ver: data.version });
+    }
+  }
+  const apiHint = $('#holisticReviewApiHint');
+  const isLiveApi = state.settings.provider === 'api' && !state.workspace.demo_only;
+  if (apiHint) apiHint.hidden = !isLiveApi;
+  const reviewBtn = $('#holisticReviewBtn');
+  if (reviewBtn) {
+    reviewBtn.title = isLiveApi ? tr('holistic_review_api_hint') : '';
+    if (data.reviewing) {
+      reviewBtn.disabled = true;
+      reviewBtn.textContent = tr('holistic_review_btn_busy');
+    } else if (!reviewBtn.dataset.manualBusy) {
+      reviewBtn.disabled = false;
+      reviewBtn.textContent = tr('holistic_review_btn');
+    }
+  }
+
+  const dropEvidence = async (messageId) => {
+    if (state.workspace?.id !== wid || !confirm(tr('holistic_confirm_drop'))) return;
+    try {
+      await api(path('/holistic/evidence/' + messageId), { method: 'DELETE' });
+      await loadHolistic();
+    } catch (error) { toast(error.message, true); }
+  };
+
   const grid = $('#holisticGrid');
   grid.replaceChildren();
+  const structuredClaims = Array.isArray(data.claims) ? data.claims : [];
+  const fadedClaims = Array.isArray(data.faded_claims) ? data.faded_claims : [];
   const blocks = [
     ['user_model', 'holistic_user'],
     ['relationship_model', 'holistic_rel'],
@@ -1228,10 +1340,74 @@ async function loadHolistic() {
       el('h4', tr(titleKey)),
       el('small', `${data.budget.blocks[field] || 0} / ${data.budget.block_caps[field]}`, 'dev-only'),
     );
-    const body = el('p', data[field] || tr('holistic_empty_block'), 'holistic-text');
-    card.append(head, body);
+    card.append(head);
+
+    const secClaims = structuredClaims.filter((c) => c.section === field);
+    if (secClaims.length) {
+      const list = el('div', '', 'holistic-claim-list');
+      for (const claim of secClaims) {
+        const item = el('div', '', 'holistic-claim-item');
+        const metaRow = el('div', '', 'holistic-claim-meta');
+        const basisKey = 'holistic_basis_' + (claim.basis || 'user_fact');
+        metaRow.append(el('span', tr(basisKey), `claim-basis-badge basis-${claim.basis || 'user_fact'}`));
+        if (claim.status === 'historical_ref') {
+          metaRow.append(el('span', tr('holistic_historical_tag'), 'claim-hist-badge'));
+        }
+        if (claim.id) {
+          metaRow.append(el('span', `[${claim.id}]`, 'claim-note-id dev-only'));
+        }
+        if (claim.source_date) {
+          metaRow.append(el('small', claim.source_date, 'claim-date'));
+        }
+        const displayBody =
+          claim.scope && field === 'user_model' && !String(claim.render_text || claim.text).startsWith('【')
+            ? `【${claim.scope}】${claim.render_text || claim.text}`
+            : (claim.render_text || claim.text);
+        item.append(metaRow, el('p', displayBody, 'holistic-claim-text'));
+
+        const quotes = Array.isArray(claim.quotes) ? claim.quotes : [];
+        if (quotes.length) {
+          const det = el('details', '', 'claim-evidence-details');
+          det.append(el('summary', tr('holistic_claim_ev_count', { n: quotes.length })));
+          const qWrap = el('div', '', 'claim-quote-list');
+          for (const q of quotes) {
+            const qRow = el('div', '', 'claim-quote-row');
+            const qInfo = el('div');
+            const roleLabel = q.role === 'assistant' ? tr('source_role_ai') : tr('source_role_user');
+            qInfo.append(
+              el('small', `${q.date || date(q.created_at)} · ${roleLabel}`),
+              el('p', q.quote),
+            );
+            const dropBtn = el('button', tr('profile_drop'), 'subtle-button claim-drop-btn');
+            dropBtn.type = 'button';
+            dropBtn.addEventListener('click', () => dropEvidence(q.message_id));
+            qRow.append(qInfo, dropBtn);
+            qWrap.append(qRow);
+          }
+          det.append(qWrap);
+          item.append(det);
+        }
+        list.append(item);
+      }
+      card.append(list);
+    } else if (data[field]) {
+      if (data.legacy_unstructured) {
+        const badgeRow = el('div', '', 'holistic-claim-meta');
+        badgeRow.append(el('span', tr('holistic_legacy_badge'), 'claim-legacy-badge'));
+        card.append(badgeRow);
+      }
+      card.append(el('p', data[field], 'holistic-text'));
+      if (data.legacy_unstructured) {
+        card.append(el('small', tr('holistic_legacy_hint'), 'muted'));
+      }
+    } else if (field === 'recent_digest' && fadedClaims.length > 0) {
+      card.append(el('p', tr('holistic_recent_faded_empty', { n: fadedClaims.length }), 'holistic-text muted'));
+    } else {
+      card.append(el('p', tr('holistic_empty_block'), 'holistic-text'));
+    }
     grid.append(card);
   }
+
   const proof = $('#holisticEvidence');
   proof.replaceChildren();
   const evList = data.evidence || [];
@@ -1246,19 +1422,14 @@ async function loadHolistic() {
         : ev.section === 'recent_digest' ? 'holistic_recent'
         : 'holistic_user',
     );
+    const roleLabel = ev.role === 'assistant' ? tr('source_role_ai') : tr('source_role_user');
     info.append(
-      el('small', `${date(ev.created_at)} · ${secLabel} · ${ev.claim}`),
+      el('small', `${date(ev.created_at)} · ${roleLabel} · ${secLabel} · ${ev.claim}`),
       el('p', ev.quote),
     );
     const drop = el('button', tr('profile_drop'), 'subtle-button');
     drop.type = 'button';
-    drop.addEventListener('click', async () => {
-      if (state.workspace?.id !== wid || !confirm(tr('holistic_confirm_drop'))) return;
-      try {
-        await api(path('/holistic/evidence/' + ev.message_id), { method: 'DELETE' });
-        await loadHolistic();
-      } catch (error) { toast(error.message, true); }
-    });
+    drop.addEventListener('click', () => dropEvidence(ev.message_id));
     row.append(info, drop);
     proof.append(row);
   }
@@ -1539,28 +1710,53 @@ async function loadResearch() {
   ]);
   if (wid !== state.workspace?.id || sid !== state.session?.id || inspected !== state.inspectedTurnId) return;
   renderLesson(debug, stats.clock_days);
-  if (debug?.holistic) {
+  const dbgStrategy = debug?.strategy || state.workspace?.strategy || '';
+  if (debug && dbgStrategy === 'holistic' && debug.holistic) {
     const h = debug.holistic;
     const lk = h.lookup || {};
     const tierKey = 'holistic_scene_' + (h.scene_tier || 'holistic');
     const tierLabel = tr(tierKey);
-    const modeLabel = lk.mode || 'direct';
+    const secNames = (h.used_sections || []).map((s) => tr('holistic_sec_' + s));
+    const sectionsLabel = secNames.length ? secNames.join('+') : tr('holistic_sections_none');
+    const lookupTerms = [...(lk.note_ids || []), ...(lk.queries || [])].join(' / ') || '-';
     $('#profileReason').hidden = false;
     $('#profileReason').textContent = lk.need_lookup
-      ? tr('holistic_reason_lookup', {
+      ? tr('holistic_summary_lookup', {
           tier: tierLabel,
-          mode: modeLabel,
+          terms: lookupTerms,
           hits: (lk.hits || []).length,
-          queries: (lk.queries || []).join(' / ') || '-',
+          sections: sectionsLabel,
           used: h.total_chars,
           total: h.budget_limit,
         })
-      : tr((h.past_policy && h.past_policy !== 'normal') || h.temp_override ? 'holistic_reason_override' : 'holistic_reason_direct', {
+      : tr((h.past_policy && h.past_policy !== 'normal') || h.temp_override ? 'holistic_summary_override' : 'holistic_summary_direct', {
           tier: tierLabel,
-          mode: modeLabel,
+          sections: sectionsLabel,
           used: h.total_chars,
           total: h.budget_limit,
         });
+  } else if (debug && dbgStrategy === 'lifecycle') {
+    const cardsN = (debug.selected_memories || []).length;
+    const nearN = debug.timeline_summary?.near_messages ?? (debug.cross_session_tail_ids || []).length;
+    const midN = debug.timeline_summary?.mid_days ?? (debug.timeline_footprints || []).length;
+    const profExtra = debug.profile ? ` · ${tr('profile_reason_' + debug.profile.reason)}` : '';
+    $('#profileReason').hidden = false;
+    $('#profileReason').textContent = tr('lifecycle_summary_line', {
+      cards: cardsN,
+      near: nearN,
+      mid: midN,
+      profileExtra: profExtra,
+    });
+  } else if (debug && dbgStrategy === 'summary') {
+    $('#profileReason').hidden = false;
+    $('#profileReason').textContent = tr('summary_summary_line', {
+      bytes: debug.memory_bytes ?? 0,
+      budget: debug.budget_bytes ?? 6000,
+    });
+  } else if (debug && dbgStrategy === 'none') {
+    const winMsgs = debug.context_breakdown?.current_window?.messages ?? (debug.recent_message_ids || []).length;
+    $('#profileReason').hidden = false;
+    $('#profileReason').textContent = tr('none_summary_line', { msgs: winMsgs });
   } else {
     $('#profileReason').hidden = !debug?.profile;
     $('#profileReason').textContent = debug?.profile ? tr('profile_reason_' + debug.profile.reason) : '';
@@ -1617,7 +1813,7 @@ async function loadResearch() {
   const suppressionEl = $('#contextSuppressionSummary');
   if (suppressionEl) {
     const sc = debug?.retrieval_report?.suppressed_counts;
-    if (sc) {
+    if (sc && dbgStrategy === 'lifecycle') {
       suppressionEl.textContent = tr('th_suppressed', {
         low: sc.low_relevance || 0,
         fade: sc.episode_fade || 0,
@@ -1625,15 +1821,25 @@ async function loadResearch() {
         trim: sc.budget_trimmed || 0,
       });
       suppressionEl.hidden = false;
-    } else if (debug?.holistic) {
+    } else if (debug?.holistic && dbgStrategy === 'holistic') {
       const h = debug.holistic;
+      const lk = h.lookup || {};
+      const secNames = (h.used_sections || []).map((s) => tr('holistic_sec_' + s));
+      const noteTagStr = (h.rendered_note_ids || []).length ? ` [${h.rendered_note_ids.join(',')}]` : '';
+      const visibleStr = `${secNames.length ? secNames.join('+') : tr('holistic_sections_none')}${noteTagStr} (${h.total_chars}/${h.budget_limit})`;
+      const lookedTerms = [...(lk.note_ids || []), ...(lk.queries || [])];
+      const rejStr = (lk.rejected_note_ids || []).length
+        ? tr('holistic_audit_rejected_ids', { ids: lk.rejected_note_ids.join(', ') })
+        : '';
+      const lookedStr = lk.need_lookup
+        ? `${lookedTerms.join(' / ') || '-'} -> ${(lk.hits || []).length}${rejStr}`
+        : `${tr('holistic_audit_none_lookup')}${rejStr}`;
       const refs = (h.referenced_past_quotes || []).length
         ? h.referenced_past_quotes.join('；')
         : tr('th_ai_none');
-      suppressionEl.textContent = tr('holistic_audit_line', {
-        policy: h.past_policy || 'normal',
-        source: h.policy_source || 'default',
-        excluded: h.filtered_excluded_count ?? 0,
+      suppressionEl.textContent = tr('holistic_audit_v2', {
+        visible: visibleStr,
+        looked: lookedStr,
         refs,
       });
       suppressionEl.hidden = false;
@@ -1663,10 +1869,33 @@ async function loadResearch() {
       .slice(-4)
       .map((fp) => `${fp.day_key} (${fp.vibe}): ${fp.summary}`)
       .join('; ');
+    const cb = debug.context_breakdown;
+    const rAud = debug.reasoning;
     const thoughtParts = [
       tr('th_pipeline', { mode: pMode }),
       debug.provider === 'api'
         ? tr('th_temp', { temp: debug.temperature === null || debug.temperature === undefined ? tr('th_temp_default') : debug.temperature })
+        : '',
+      rAud
+        ? tr('th_reasoning', {
+            selected: rAud.selected || tr('th_reasoning_default'),
+            submitted: rAud.submitted && Object.keys(rAud.submitted).length ? JSON.stringify(rAud.submitted) : tr('th_reasoning_none_sent'),
+            internal: rAud.applies_to_internal_stages ? tr('th_yes') : tr('th_no'),
+            note: rAud.note || '',
+          })
+        : '',
+      cb
+        ? tr('th_breakdown', {
+            ltChars: cb.long_term?.chars ?? 0,
+            ltBytes: cb.long_term?.bytes ?? 0,
+            winMsgs: cb.current_window?.messages ?? 0,
+            winChars: cb.current_window?.chars ?? 0,
+            near: cb.cross_window?.near_messages ?? 0,
+            mid: cb.cross_window?.mid_days ?? 0,
+            unrev: cb.cross_window?.unreviewed_verbatim_chars ?? 0,
+            toolHits: cb.tool_results?.hits ?? 0,
+            toolChars: cb.tool_results?.chars ?? 0,
+          })
         : '',
       fam
         ? tr('th_stage', {
@@ -1726,6 +1955,7 @@ async function loadResearch() {
 
 async function openSettings() {
   state.settings = await api('/api/settings');
+  renderUserWorkspaceSelect();
   $('#providerInput').value = state.settings.provider;
   $('#personaModeInput').value = state.settings.persona_mode === 'v1_calm' ? 'v1_calm' : 'v2_banter';
   $('#proactiveEnabledInput').checked = state.settings.proactive_enabled !== false;
@@ -1902,7 +2132,27 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
-handle('#workspaceSelect', 'change', (e) => selectWorkspace(e.target.value));
+handle('#workspaceSelect', 'change', (e) => selectWorkspace(e.target.value, null, false, { persist: true }));
+handle('#userWorkspaceSelect', 'change', async (e) => {
+  const nextId = e.target.value;
+  if (!nextId || nextId === state.workspace?.id || state.busy) return;
+  await selectWorkspace(nextId, null, false, { persist: true });
+  const shortStrat = trMap('strategyShort', state.workspace.strategy, state.workspace.strategy);
+  toast(tr('ws_switched', { name: state.workspace.name, strategy: shortStrat }));
+});
+handle('#legacyBannerSwitch', 'click', async () => {
+  const nonDemoHolistic = state.workspaces.filter((w) => !w.demo_only && w.strategy === 'holistic');
+  if (nonDemoHolistic.length === 1) {
+    dismissLegacyBanner();
+    await selectWorkspace(nonDemoHolistic[0].id, null, false, { persist: true });
+    const shortStrat = trMap('strategyShort', state.workspace.strategy, state.workspace.strategy);
+    toast(tr('ws_switched', { name: state.workspace.name, strategy: shortStrat }));
+  } else {
+    await openSettings();
+    $('#userWorkspaceSelect')?.focus();
+  }
+});
+handle('#legacyBannerDismiss', 'click', () => dismissLegacyBanner());
 handle('#newSession', 'click', newSession);
 handle('#userNewSession', 'click', newSession);
 handle('#modeToggleButton', 'click', () => {
@@ -1924,14 +2174,17 @@ handle('#memoryFilter', 'change', renderMemories);
 handle('#openSettings', 'click', openSettings);
 async function leaveDemoOrConnect() {
   if (!state.workspace?.demo_only) return openSettings();
-  const target = state.workspaces.find(w => w.id === state.lastWorkspaceId && !w.demo_only)
-    || state.workspaces.find(w => !w.demo_only);
+  const storedId = getStoredWorkspaceId();
+  const target =
+    state.workspaces.find((w) => w.id === state.lastWorkspaceId && !w.demo_only) ||
+    state.workspaces.find((w) => w.id === storedId && !w.demo_only) ||
+    state.workspaces.find((w) => !w.demo_only);
   if (!target) {
     setMode('dev');
     $('#workspaceDialog').showModal();
     return;
   }
-  await selectWorkspace(target.id);
+  await selectWorkspace(target.id, null, false, { persist: true });
   setMode('user');
 }
 handle('#bannerSettings', 'click', leaveDemoOrConnect);
@@ -1983,7 +2236,7 @@ handle('#workspaceForm', 'submit', async (e) => {
   });
   state.workspaces.push(workspace);
   $('#workspaceDialog').close();
-  await selectWorkspace(workspace.id);
+  await selectWorkspace(workspace.id, null, false, { persist: true });
 });
 handle('#memoryEditForm', 'submit', async (e) => {
   e.preventDefault();
@@ -2122,13 +2375,17 @@ handle('#holisticReviewBtn', 'click', async () => {
   const btn = $('#holisticReviewBtn');
   if (!btn || btn.disabled) return;
   btn.disabled = true;
+  btn.dataset.manualBusy = '1';
+  btn.textContent = tr('holistic_review_btn_busy');
   try {
     const res = await api(path('/holistic/review'), { method: 'POST', body: JSON.stringify({ force: true }) });
     toast(res.review_mode === 'rejected' ? tr('holistic_review_rejected')
       : tr('holistic_review_done', { ver: res.version }));
     await loadHolistic();
   } finally {
+    delete btn.dataset.manualBusy;
     btn.disabled = false;
+    btn.textContent = tr('holistic_review_btn');
   }
 });
 
@@ -2159,12 +2416,22 @@ handle('#holisticReviewBtn', 'click', async () => {
     setMode(initialMode, false);
     [state.workspaces, state.settings] = await Promise.all([api('/api/workspaces'), api('/api/settings')]);
     renderModeCopy();
-    const defaultSpace =
-      location.searchParams.get('space') ||
-      (initialMode === 'user'
-        ? (state.workspaces.find((w) => !w.name.includes('演示') && !w.name.includes('接口验证')) || state.workspaces[0]).id
-        : state.workspaces[0].id);
-    await selectWorkspace(defaultSpace, location.searchParams.get('chat'));
+
+    const urlSpaceId = location.searchParams.get('space') || '';
+    const savedSpaceId = getStoredWorkspaceId();
+    const urlMatch = urlSpaceId ? state.workspaces.find((w) => w.id === urlSpaceId) : null;
+    const savedMatch = savedSpaceId ? state.workspaces.find((w) => w.id === savedSpaceId && !w.demo_only) : null;
+    const firstNonDemo = state.workspaces.find((w) => !w.demo_only);
+    if (urlSpaceId && !urlMatch) {
+      location.searchParams.delete('space');
+      window.history.replaceState(null, '', location);
+      toast(tr('space_invalid_fallback'));
+    }
+    if (savedSpaceId && !savedMatch) {
+      setStoredWorkspaceId('');
+    }
+    const picked = urlMatch || savedMatch || firstNonDemo || state.workspaces[0];
+    await selectWorkspace(picked.id, location.searchParams.get('chat'), false, { persist: false });
   } catch (error) {
     toast(tr('init_failed', { msg: error.message }), true);
   }

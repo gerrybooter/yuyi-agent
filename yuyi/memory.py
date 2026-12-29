@@ -445,7 +445,7 @@ class MemoryEngine:
         db.execute(
             """UPDATE holistic_state
                SET user_model='', relationship_model='', self_model='', recent_digest='',
-                   evidence_json='[]', last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
+                   evidence_json='[]', claims_json='[]', last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
                WHERE workspace_id=?""", (at, workspace_id),
         )
         # 独立于卡片的边界。以后删除旧卡不能令更早的聊天重新进入上下文。

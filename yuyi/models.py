@@ -73,11 +73,12 @@ class HolisticQuoteRef(BaseModel):
 
 
 class HolisticClaim(BaseModel):
-    """v0.5.3 逐条绑定原话依据的整体认识条目：含残缺引文计数，任意残缺或未通过校验即整条拦截。"""
+    """v0.6.2 逐条绑定原话依据的整体认识条目：含残缺引文计数与来源性质标注，任意残缺或未通过校验即整条拦截。"""
     model_config = ConfigDict(extra="ignore")
     section: Literal["user_model", "relationship_model", "self_model", "recent_digest"] = "user_model"
     text: str = Field(min_length=1, max_length=600)
     scope: str = Field(default="", max_length=80)
+    basis: Literal["", "user_fact", "assistant_view", "inference"] = ""
     card_ids: list[str] = Field(default_factory=list, max_length=6)
     quotes: list[HolisticQuoteRef] = Field(default_factory=list, max_length=4)
     malformed_quotes: int = Field(default=0, ge=0)
@@ -217,7 +218,7 @@ class SettingsInput(BaseModel):
     embedding_api_key: str | None = Field(default=None, max_length=2000)
     persona_mode: Literal["v2_banter", "v2_direct", "v1_calm"] = "v2_banter"
     temperature: float | None = Field(default=0.7, ge=0.0, le=2.0)
-    reasoning_effort: Literal["none", "low", "medium", "high"] | None = None
+    reasoning_effort: Literal["none", "low", "medium", "high", "max"] | None = None
     proactive_enabled: bool = True
     llm_memory_selector: bool = False
     digital_life_enabled: bool = False

@@ -25,7 +25,7 @@ def _validate_http_url(url: str, label: str = "接口地址") -> str:
     return url.rstrip("/")
 
 
-REASONING_EFFORT_VALUES = ("none", "low", "medium", "high")
+REASONING_EFFORT_VALUES = ("none", "low", "medium", "high", "max")
 
 
 def _parse_optional_reasoning_effort(raw: str | None, default: str | None = None) -> str | None:

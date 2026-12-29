@@ -382,17 +382,17 @@ def create_app(data_dir=None, transport=None):
         wid = ws["id"]
         script = (
             (0, "第 0 天 · 放弃老方案", "我决定放弃原来那个纯全文总结方案，因为改写几轮后老把细节搞偏，还找不到原话出处。"),
-            (2, "第 2 天 · 吐槽加班", "最近实习改需求好烦，每天加班到挺晚，真想放假。"),
-            (2, "第 4 天 · 主动钻研", "昨晚自己又熬夜把项目的数据库索引排查了一遍，顺手把推导逻辑补齐了，搞清楚原理还挺有成就感的。"),
-            (2, "第 6 天 · 追问依据", "这个结论有什么证据支持？我想核对一下因果逻辑。"),
+            (20, "第 20 天 · 吐槽加班", "最近实习改需求好烦，每天加班到挺晚，真想放假。"),
+            (2, "第 22 天 · 主动钻研", "昨晚自己又熬夜把项目的数据库索引排查了一遍，顺手把推导逻辑补齐了，搞清楚原理还挺有成就感的。"),
+            (2, "第 24 天 · 追问依据", "这个结论有什么证据支持？我想核对一下因果逻辑。"),
         )
         for advance_days, title, line in script:
             if advance_days:
                 service.memory.maintain(wid, advance_days)
             session = store.create_session(wid, title)
             service.chat(wid, session["id"], ChatInput(content=line, request_id=uid()))
+        service.memory.maintain(wid, 0)
         service.review_holistic(wid, force=True)
-        service.memory.maintain(wid, 18)
         new = store.create_session(wid, "翻库回忆与跨话题推荐")
         return {
             "workspace": store.workspace(wid),
