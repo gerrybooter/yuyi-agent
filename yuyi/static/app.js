@@ -2292,6 +2292,16 @@ handle('#userWorkspaceSelect', 'change', async (e) => {
 });
 handle('#userNewSpaceBtn', 'click', async () => {
   if (state.busy) return;
+  if (
+    $('#settingsDialog')?.open &&
+    state.settings &&
+    $('#providerInput') &&
+    $('#providerInput').value !== state.settings.provider
+  ) {
+    $('#settingsFeedback').textContent = tr('settings_unsaved_provider_before_new_space');
+    $('#settingsForm button[type="submit"]')?.focus();
+    return;
+  }
   await createAndSwitchNewMainlineSpace();
 });
 handle('#legacyBannerSwitch', 'click', async () => {
@@ -2347,6 +2357,11 @@ handle('#bannerSettings', 'click', leaveDemoOrConnect);
 handle('#footAction', 'click', leaveDemoOrConnect);
 handle('#providerInput', 'change', () => {
   $('#apiFields').hidden = $('#providerInput').value !== 'api';
+  if (state.settings && $('#providerInput').value !== state.settings.provider) {
+    $('#settingsFeedback').textContent = tr('settings_unsaved_provider_hint');
+  } else {
+    $('#settingsFeedback').textContent = '';
+  }
 });
 handle('#settingsForm', 'submit', async (e) => {
   e.preventDefault();

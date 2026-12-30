@@ -285,9 +285,40 @@ def check_v080_new_space_page_flow(browser):
             page.click("#openSettings")
             page.wait_for_selector("#settingsDialog[open]")
             assert "旧版整体认识" in page.locator("#userWorkspaceSelect").inner_text()
+            # 验证运行方式未保存变更拦截：切到 api 但不保存 -> 点新建空间留在弹窗并提示先保存，不误切到 api
+            page.select_option("#providerInput", "api")
+            page.click("#userNewSpaceBtn")
+            assert page.locator("#settingsDialog").get_attribute("open") is not None
+            assert "未保存" in page.locator("#settingsFeedback").inner_text()
+            assert client.get("/api/settings").json()["provider"] == "demo"
+            # 切回 demo（与已保存一致）后再新建空间 -> 正常创建并关闭弹窗
+            page.select_option("#providerInput", "demo")
             page.click("#userNewSpaceBtn")
             page.wait_for_function("() => document.querySelector('#appearanceSpaceValue').textContent.includes('新版余忆')")
             assert page.locator("#legacySpaceBanner").is_hidden()
+
+            # 反向校验：若原先保存的是 api，打开设置改成 demo 但不保存时点新建空间同样拦截；保存后再新建并发送 -> 0 次模型请求
+            client.put(
+                "/api/settings",
+                json={
+                    "provider": "api",
+                    "base_url": "https://mock.invalid/v1",
+                    "model": "mock-model",
+                    "api_key": "sk-mock",
+                    "remember_key": False,
+                },
+            ).raise_for_status()
+            page.click("#openSettings")
+            page.wait_for_selector("#settingsDialog[open]")
+            assert page.locator("#providerInput").input_value() == "api"
+            page.select_option("#providerInput", "demo")
+            page.click("#userNewSpaceBtn")
+            assert page.locator("#settingsDialog").get_attribute("open") is not None
+            assert "未保存" in page.locator("#settingsFeedback").inner_text()
+            page.click("#settingsForm button[type='submit']")
+            page.wait_for_function("() => !document.querySelector('#settingsDialog').open")
+            assert client.get("/api/settings").json()["provider"] == "demo"
+            assert not client.app.state.store.rows("SELECT 1 FROM llm_calls LIMIT 1")
 
             # 在新建的新版空间发送一条普通日常 + 一条待跟进申请，打开印象页点击“立即整理”
             page.fill("#messageInput", "昨天和朋友去吃了顿火锅，挺开心的。")

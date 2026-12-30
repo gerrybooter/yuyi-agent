@@ -939,3 +939,103 @@ def test_v080_b2_strict_thread_and_reminder_validation_rejects_bad_batches(tmp_p
     parsed = prov.review_holistic(wid, uid(), {}, store.rows("SELECT rowid, * FROM messages WHERE workspace_id=?", (wid,)), [], cfg)
     assert any("threads[0].invalid_op" in f for f in parsed.malformed_fields)
     assert any("reminders[0].invalid_timing_or_salience" in f for f in parsed.malformed_fields)
+
+
+# ---------------------------------------------------------------------------
+# Wrap-up regression: 报喜当轮压过旧等待状态（且保留另一事项） + 问句“通过了吗？”绝不结案
+# ---------------------------------------------------------------------------
+def test_v080_same_turn_resolution_and_question_vs_statement_pair(tmp_path: Path):
+    # 1) 报喜当轮（“青岚通过了，青川还在等。”）当轮 system 不应带青岚旧等待文案，同时保留青川
+    captured_sys: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        sys_msg = body["messages"][0]["content"]
+        if "跨轮定期复盘整理模块" in sys_msg:
+            payload = json.loads(body["messages"][-1]["content"])
+            u_msgs = [m for m in payload["recent_dialogue_messages"] if m["role"] == "user"]
+            threads = []
+            episodes = []
+            for m in u_msgs:
+                if "青岚" in m["content"] and "等初审通知" in m["content"]:
+                    episodes.append({
+                        "key": "ep:ql_open",
+                        "event_id": "ev:ql_open",
+                        "thread_key": "apply:qinglan",
+                        "kind": "episode",
+                        "content": "提交青岚项目申请，等初审通知。",
+                        "importance": 0.78,
+                        "quotes": [{"message_id": m["id"], "quote": m["content"]}],
+                    })
+                    threads.append({
+                        "op": "open",
+                        "thread_key": "apply:qinglan",
+                        "title": "青岚项目申请",
+                        "last_confirmed_fact": "已提交青岚项目申请，还在等初审通知。",
+                        "episode_keys": ["ep:ql_open"],
+                        "quotes": [{"message_id": m["id"], "quote": m["content"]}],
+                    })
+                elif "青川" in m["content"] and "等结果" in m["content"]:
+                    episodes.append({
+                        "key": "ep:qc_open",
+                        "event_id": "ev:qc_open",
+                        "thread_key": "apply:qingchuan",
+                        "kind": "episode",
+                        "content": "提交青川项目申请，在等结果。",
+                        "importance": 0.78,
+                        "quotes": [{"message_id": m["id"], "quote": m["content"]}],
+                    })
+                    threads.append({
+                        "op": "open",
+                        "thread_key": "apply:qingchuan",
+                        "title": "青川项目申请",
+                        "last_confirmed_fact": "已提交青川项目申请，还在等结果。",
+                        "episode_keys": ["ep:qc_open"],
+                        "quotes": [{"message_id": m["id"], "quote": m["content"]}],
+                    })
+            return httpx.Response(200, json=_chat_json(json.dumps({"unchanged": False, "episodes": episodes, "threads": threads}, ensure_ascii=False)))
+        captured_sys.append(sys_msg)
+        return httpx.Response(200, json=_chat_json("收到！"))
+
+    with TestClient(create_app(tmp_path / "same_turn", httpx.MockTransport(handler))) as client:
+        _configure_mock_api(client)
+        wid = client.get("/api/workspaces").json()[0]["id"]
+        sid1 = client.get(f"/api/workspaces/{wid}/sessions").json()[0]["id"]
+        _send(client, wid, sid1, "今天刚提交了青岚项目申请，目前还在等初审通知。")
+        _send(client, wid, sid1, "另外也提交了青川项目申请，同样在等结果。")
+        client.post(f"/api/workspaces/{wid}/holistic/review", json={"force": True}).raise_for_status()
+
+        client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 2}).raise_for_status()
+        sid2 = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "报喜当轮"}).raise_for_status().json()["id"]
+        captured_sys.clear()
+        _send(client, wid, sid2, "青岚通过了，青川还在等。")
+        sys_turn = captured_sys[-1]
+        assert "已提交青岚项目申请，还在等初审通知" not in sys_turn
+        assert "青川项目申请" in sys_turn
+        assert "以用户最新陈述为准" in sys_turn
+
+    # 2) 成对对比（离线规则演示）：问句“青岚申请通过了吗？”保留进行中与原日期；陈述“青岚申请已经通过了。”正常结案
+    with TestClient(create_app(tmp_path / "pair_question")) as client_q:
+        wid_q = client_q.get("/api/workspaces").json()[0]["id"]
+        sid_q = client_q.get(f"/api/workspaces/{wid_q}/sessions").json()[0]["id"]
+        _send(client_q, wid_q, sid_q, "今天刚提交了青岚项目申请，目前还在等初审通知。")
+        rev_open = client_q.post(f"/api/workspaces/{wid_q}/holistic/review", json={"force": True}).raise_for_status().json()
+        assert len(rev_open["ongoing_threads"]) == 1
+        orig_date = rev_open["ongoing_threads"][0]["last_confirmed_at"]
+
+        client_q.post(f"/api/workspaces/{wid_q}/maintenance", json={"advance_days": 90}).raise_for_status()
+        sid_q2 = client_q.post(f"/api/workspaces/{wid_q}/sessions", json={"title": "90天后追问"}).raise_for_status().json()["id"]
+        r_ask = _send(client_q, wid_q, sid_q2, "青岚申请通过了吗？")
+        assert "青岚" in r_ask["debug"]["memory_context"]
+        rev_after_q = client_q.post(f"/api/workspaces/{wid_q}/holistic/review", json={"force": True}).raise_for_status().json()
+        assert len(rev_after_q["ongoing_threads"]) == 1
+        assert rev_after_q["ongoing_threads"][0]["current_status"] == "ongoing"
+        assert rev_after_q["ongoing_threads"][0]["last_confirmed_at"] == orig_date
+        assert rev_after_q["ended_threads"] == []
+
+        # 随后明确陈述“青岚申请已经通过了。” -> 正确结案进入已完结
+        _send(client_q, wid_q, sid_q2, "刚查到邮箱，青岚申请已经通过了。")
+        rev_after_stmt = client_q.post(f"/api/workspaces/{wid_q}/holistic/review", json={"force": True}).raise_for_status().json()
+        assert rev_after_stmt["ongoing_threads"] == []
+        assert len(rev_after_stmt["ended_threads"]) == 1
+        assert rev_after_stmt["ended_threads"][0]["current_status"] == "resolved"

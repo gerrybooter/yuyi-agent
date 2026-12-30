@@ -241,10 +241,22 @@ _THIRD_PARTY_ATTR_RE = re.compile(
 _ONGOING_WAIT_RE = re.compile(r"等一两个月|等结果|等通知|在等|还没出结果|等待结果|还没消息|还在等|等待回复|等审核|等邮件")
 _RESOLVED_OUTCOME_RE = re.compile(r"(?:已经|终于|刚刚|刚才)?(?:通过|录取|尘埃落定|结束|取消|放弃|拒了|没过|黄了|不去了|拿到(?:通知|offer|录取)|收到(?:录取|结果|拒绝))")
 _CANCEL_OUTCOME_RE = re.compile(r"取消|放弃|不去了|黄了|撤回申请|退出了")
+_OUTCOME_QUESTION_RE = re.compile(r"[吗嘛呢？?]|(?:有没有|是否|是不是|了吗|了没|怎么样|啥情况|什么情况|有消息吗|出结果了吗|过了没|还没消息)")
 _UNREVIEWED_OUTCOME_UPDATE_RE = re.compile(
     r"通过|录取|拒了|没过|黄了|取消|放弃|结束|尘埃落定|不去了|补件|收到(?:邮件|通知|offer|结果|录取)|出结果|改口|有消息了",
     re.I,
 )
+
+
+def _split_clauses_keep_punct(text: str) -> list[str]:
+    return [c.strip() for c in re.split(r"(?<=[，,。！？?!；;\n])", text or "") if c.strip()]
+
+
+def _has_declarative_outcome(text: str, pattern: re.Pattern[str] = _RESOLVED_OUTCOME_RE) -> bool:
+    for clause in _split_clauses_keep_punct(text):
+        if pattern.search(clause) and not _OUTCOME_QUESTION_RE.search(clause):
+            return True
+    return False
 # 保守的明确时效提醒请求（例如“明天下午提醒我交开题报告”），不误伤普通提交申请或日常闲聊
 _EXPLICIT_TIME_REMINDER_RE = re.compile(
     r"(?:明天|后天|今晚|今天下午|今天晚上|下周|周[一二三四五六日天]|\d+点)(?:上午|下午|晚上|早些|前)?(?:记得)?(?:提醒|叫|问)我|"
@@ -1140,8 +1152,8 @@ def demo_review_holistic(
             h = hashlib.sha256(first_u["id"].encode("utf-8")).hexdigest()[:12]
             seg_joined = "；".join(m["content"].strip()[:110] for m in seg_user_msgs[:3])
             third_party = bool(_THIRD_PARTY_ATTR_RE.search(seg_joined))
-            ongoing_wait = bool(_ONGOING_WAIT_RE.search(seg_joined)) and not bool(_RESOLVED_OUTCOME_RE.search(seg_joined))
-            resolved_hit = bool(_RESOLVED_OUTCOME_RE.search(seg_joined))
+            resolved_hit = _has_declarative_outcome(seg_joined, _RESOLVED_OUTCOME_RE)
+            ongoing_wait = bool(_ONGOING_WAIT_RE.search(seg_joined)) and not resolved_hit
             if third_party:
                 ep_content = f"用户替他人（如室友/朋友）询问或转述：{seg_joined[:220]}"
             elif ongoing_wait:
@@ -1158,17 +1170,21 @@ def demo_review_holistic(
             linked_tkey = ""
             if ep_quotes and not third_party:
                 if resolved_hit:
-                    matched_t = _match_existing_thread(seg_joined)
+                    resolved_clauses = "\n".join(
+                        c for c in _split_clauses_keep_punct(seg_joined)
+                        if _has_declarative_outcome(c, _RESOLVED_OUTCOME_RE)
+                    )
+                    matched_t = _match_existing_thread(resolved_clauses or seg_joined)
                     if matched_t and matched_t["thread_key"] not in touched_tkeys:
                         linked_tkey = matched_t["thread_key"]
                         touched_tkeys.add(linked_tkey)
-                        op_t = "cancel" if _CANCEL_OUTCOME_RE.search(seg_joined) else "resolve"
+                        op_t = "cancel" if _CANCEL_OUTCOME_RE.search(resolved_clauses or seg_joined) else "resolve"
                         threads.append(
                             HolisticThreadProposal(
                                 op=op_t,
                                 thread_key=linked_tkey,
                                 title=matched_t["title"],
-                                last_confirmed_fact=seg_joined[:200],
+                                last_confirmed_fact=(resolved_clauses or seg_joined)[:200],
                                 episode_keys=[ep_key],
                                 quotes=ep_quotes[:2],
                             )
@@ -2481,13 +2497,22 @@ class HolisticEngine:
                     rel = max(rel, 0.30)
 
             if for_prompt:
-                # 1) 未复盘原话已有该事项的新进展/结果 -> 立即优先最新原话，跳过陈旧进展
+                # 1) 未复盘原话或本轮用户陈述已有该事项的新进展/结果（排除单纯询问） -> 立即优先最新陈述，跳过陈旧等待进展
                 overridden = False
                 for um in unrev_users:
                     if (um.get("created_at") or "") > (t.get("last_confirmed_at") or ""):
-                        if self._thread_matches_text(t, um.get("content") or "") and _UNREVIEWED_OUTCOME_UPDATE_RE.search(um.get("content") or ""):
+                        if any(
+                            self._thread_matches_text(t, clause) and _has_declarative_outcome(clause, _UNREVIEWED_OUTCOME_UPDATE_RE)
+                            for clause in _split_clauses_keep_punct(um.get("content") or "")
+                        ):
                             overridden = True
                             break
+                if not overridden and q_str:
+                    if any(
+                        self._thread_matches_text(t, clause) and _has_declarative_outcome(clause, _UNREVIEWED_OUTCOME_UPDATE_RE)
+                        for clause in _split_clauses_keep_punct(q_str)
+                    ):
+                        overridden = True
                 if overridden:
                     dedup_skipped.append({"thread_key": t["thread_key"], "reason": "overridden_by_unreviewed_verbatim"})
                     continue
@@ -2579,7 +2604,7 @@ class HolisticEngine:
                 if for_prompt:
                     line = (
                         f"- [{t['last_confirmed_date']} 最后确认] {t['title']}："
-                        f"{_clip_chars(t['last_confirmed_fact'], 120)}（此后未收到新确认，后续结果未知，切勿断言现状）"
+                        f"{_clip_chars(t['last_confirmed_fact'], 120)}（截至上次记录，后续结果未知，切勿断言现状；本轮如有更新，以用户最新陈述为准）"
                     )
                 else:
                     line = f"- [{t['last_confirmed_date']} 最后确认] {t['title']}：{_clip_chars(t['last_confirmed_fact'], 140)}"
