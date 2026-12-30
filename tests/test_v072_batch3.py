@@ -169,7 +169,10 @@ def test_v072_b3_keyboard_interrupt_mid_request_persists_exact_budget_ledger(tmp
     saved = json.loads((out_dir / "report.json").read_text(encoding="utf-8"))
     assert saved["budget_used"] == 3, f"中断后 report.json 必须记录 3 次已占额度，实际={saved['budget_used']}"
     assert saved["stop_reason"] == "interrupted"
-    assert saved["reconciliation"]["matched"] is True
+    assert saved["reconciliation"]["status"] == "incomplete"
+    assert saved["reconciliation"]["sum_arm_attempts"] == 2
+    assert saved["reconciliation"]["unattributed_calls"] == 1
+    assert saved["reconciliation"]["matched"] is False
 
 
 def test_v072_b3_explicit_budget_plan_equal_cap_and_unequal_arm_budgets_194_sim(tmp_path: Path):
@@ -201,7 +204,7 @@ def test_v072_b3_explicit_budget_plan_equal_cap_and_unequal_arm_budgets_194_sim(
         config_override=_mock_cfg(),
     )
     assert (out_eq / "budget_plan.json").exists()
-    assert rep_eq["budget_plan"]["budget_mode"] == "equal_cost_cap"
+    assert rep_eq["budget_plan"]["budget_mode"] == "equal_call_cap"
     assert rep_eq["budget_plan"]["arm_budget_limits"] == {"M": 65, "Y": 65, "S_A": 64}
     assert rep_eq["reconciliation"]["matched"] is True
     assert rep_eq["summary_by_arm"]["M"]["call_execution"]["completed_probes"] == 24

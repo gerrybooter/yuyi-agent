@@ -311,6 +311,11 @@ class ProviderError(RuntimeError):
     pass
 
 
+class ProviderParseError(ProviderError):
+    """模型已响应但结构化 JSON/Schema 解析失败（与网络/HTTP 接口错误区分）。"""
+    pass
+
+
 class ToolsUnsupportedError(ProviderError):
     """服务端不支持 OpenAI-compatible tools 参数时抛出，由上层无感退回受控 JSON 检索判断。"""
     pass
@@ -537,7 +542,7 @@ class Provider:
                 payload.pop("observations", None)
             return Extraction.model_validate(payload)
         except ValueError as exc:
-            raise ProviderError("记忆抽取结果不符合格式，本轮未自动写入新记忆。回复仍可继续。") from exc
+            raise ProviderParseError("记忆抽取结果不符合格式，本轮未自动写入新记忆。回复仍可继续。") from exc
 
     def select_memories(
         self,
@@ -674,7 +679,7 @@ class Provider:
         try:
             return AgentStanceExtraction.model_validate_json(raw)
         except ValueError as exc:
-            raise ProviderError("AI 观点记忆抽取结果格式无效，本轮已跳过自身立场保存。") from exc
+            raise ProviderParseError("AI 观点记忆抽取结果格式无效，本轮已跳过自身立场保存。") from exc
 
     def summarize_day_footprint(
         self,
@@ -1250,9 +1255,13 @@ class Provider:
             if "claims" in data and data["claims"] is not None:
                 if not isinstance(data["claims"], list):
                     raise ValueError("claims must be a list")
+                raw_claims_list = data["claims"]
+                if len(raw_claims_list) > 20:
+                    malformed_fields.append(f"claims.count_exceeds_limit:{len(raw_claims_list)}")
                 cleaned_claims = []
-                for item in data["claims"][:20]:
+                for c_idx, item in enumerate(raw_claims_list[:20]):
                     if not isinstance(item, dict):
+                        malformed_fields.append(f"claims[{c_idx}].not_object")
                         continue
                     raw_op = str(item.get("op") or "").strip()
                     malformed_op = ""
@@ -1275,7 +1284,8 @@ class Provider:
                             "quotes": [],
                         })
                         continue
-                    if not str(item.get("text") or "").strip():
+                    if not isinstance(item.get("text"), str) or not item["text"].strip():
+                        malformed_fields.append(f"claims[{c_idx}].missing_text")
                         continue
                     raw_quotes = item.get("quotes")
                     cleaned_quotes = []
@@ -1311,23 +1321,34 @@ class Provider:
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,
                     })
-                if data["claims"] and not cleaned_claims and not malformed_fields:
+                if raw_claims_list and not cleaned_claims and not any(f.startswith("claims.section:") for f in malformed_fields):
                     raise ValueError("No readable observations in nonempty review")
                 data["claims"] = cleaned_claims
             if "episodes" in data and data["episodes"] is not None:
                 if not isinstance(data["episodes"], list):
                     raise ValueError("episodes must be a list")
+                raw_eps_list = data["episodes"]
+                if len(raw_eps_list) > 6:
+                    malformed_fields.append(f"episodes.count_exceeds_limit:{len(raw_eps_list)}")
                 cleaned_eps = []
-                for item in data["episodes"][:6]:
+                for e_idx, item in enumerate(raw_eps_list[:6]):
                     if not isinstance(item, dict):
+                        malformed_fields.append(f"episodes[{e_idx}].not_object")
                         continue
-                    key = str(item.get("key") or "").strip()[:100]
-                    content = str(item.get("content") or "").strip()[:600]
-                    if not key or not content:
+                    raw_key = item.get("key")
+                    raw_content = item.get("content")
+                    key = raw_key.strip()[:100] if isinstance(raw_key, str) else ""
+                    content = raw_content.strip()[:600] if isinstance(raw_content, str) else ""
+                    if not key:
+                        malformed_fields.append(f"episodes[{e_idx}].missing_key")
+                        continue
+                    if not content:
+                        malformed_fields.append(f"episodes[{e_idx}].missing_content")
                         continue
                     kind = item.get("kind", "episode")
-                    if kind not in {"episode", "fact", "habit"}:
-                        kind = "episode"
+                    if not isinstance(kind, str) or kind not in {"episode", "fact", "habit"}:
+                        malformed_fields.append(f"episodes[{e_idx}].invalid_kind:{str(kind)[:24]}")
+                        continue
                     raw_quotes = item.get("quotes")
                     cleaned_quotes = []
                     malformed_q = 0
@@ -1378,7 +1399,7 @@ class Provider:
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,
                     })
-                if data["episodes"] and not cleaned_eps:
+                if raw_eps_list and not cleaned_eps and not malformed_fields:
                     raise ValueError("No readable episode proposals in nonempty episodes list")
                 data["episodes"] = cleaned_eps
             if malformed_fields:
@@ -1413,7 +1434,7 @@ class Provider:
                     data["malformed_evidence"] = malformed_ev
             return HolisticReviewOutput.model_validate(data)
         except ValueError as exc:
-            raise ProviderError("整体复盘结果不符合 JSON 格式，已保留上一版整体认识。") from exc
+            raise ProviderParseError("整体复盘结果不符合 JSON 格式，已保留上一版整体认识。") from exc
 
     def decide_holistic_lookup(
         self,

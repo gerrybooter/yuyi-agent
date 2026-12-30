@@ -3,7 +3,7 @@ import threading
 from collections import defaultdict
 from .store import uid, dumps
 from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags, _bigram_overlap
-from .provider import ProviderError, ToolsUnsupportedError, should_extract_stance
+from .provider import ProviderError, ProviderParseError, ToolsUnsupportedError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .profile import SELF_VOICE, compose, observe, overview, save_signals
 from .holistic import (
@@ -530,6 +530,25 @@ class ChatService:
             and (run_foreground_extract or local_withdrawal_executed)
         )
 
+        if workspace["strategy"] == "none":
+            extract_skip_reason = "strategy_none"
+        elif skip_extract:
+            extract_skip_reason = "skip_extract"
+        elif current_only:
+            extract_skip_reason = "current_only"
+        elif control_intent.get("is_control_command"):
+            extract_skip_reason = "control_command"
+        else:
+            extract_skip_reason = "write_mode_policy"
+        extract_stage = {
+            "stage": "extract",
+            "status": "skipped_by_policy",
+            "reason": extract_skip_reason,
+            "error": "",
+            "candidate_count": 0,
+            "written_count": 0,
+        }
+
         if run_foreground_extract:
             pending_loops = [
                 {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
@@ -572,8 +591,35 @@ class ChatService:
                     recent = []
                     context_cutoff = self.store.now(workspace_id)
                     self.proactive.sync_lifecycle(workspace_id, cutoff_created_at=context_cutoff)
+                cand_count = len(extraction.memories) + len(extraction.open_loops)
+                extract_stage = {
+                    "stage": "extract",
+                    "status": "succeeded" if cand_count > 0 else "succeeded_empty",
+                    "reason": "extracted" if cand_count > 0 else "no_candidates",
+                    "error": "",
+                    "candidate_count": cand_count,
+                    "written_count": len(ext_changed),
+                }
+            except ProviderParseError as exc:
+                warnings.append(str(exc))
+                extract_stage = {
+                    "stage": "extract",
+                    "status": "parse_error",
+                    "reason": "invalid_extract_json",
+                    "error": type(exc).__name__,
+                    "candidate_count": 0,
+                    "written_count": 0,
+                }
             except ProviderError as exc:
                 warnings.append(str(exc))
+                extract_stage = {
+                    "stage": "extract",
+                    "status": "provider_error",
+                    "reason": "extract_provider_error",
+                    "error": type(exc).__name__,
+                    "candidate_count": 0,
+                    "written_count": 0,
+                }
 
             if workspace["strategy"] == "lifecycle":
                 for topic, episodes in self.memory.find_consolidation_candidates(workspace_id):
@@ -644,6 +690,7 @@ class ChatService:
             "opened_loops": opened_loops,
             "ext_resolved": ext_resolved,
             "auto_resolved": auto_resolved,
+            "extract_stage": extract_stage,
         }
 
     def _run_post_reply_memory_updates(
@@ -671,6 +718,26 @@ class ChatService:
         current_only = turn_policy == "current_only"
         warnings: list[str] = []
         stance_ids: list[str] = []
+        if workspace["strategy"] not in {"lifecycle", "holistic"}:
+            stance_skip_reason = "strategy_unsupported"
+        elif disable_stance:
+            stance_skip_reason = "disabled_by_mode"
+        elif current_only:
+            stance_skip_reason = "current_only"
+        elif persona_mode == "v1_calm":
+            stance_skip_reason = "v1_calm"
+        elif reply_meta.get("scene") == "identity":
+            stance_skip_reason = "identity_scene"
+        else:
+            stance_skip_reason = "no_stance_cue"
+        stance_stage = {
+            "stage": "extract_stance",
+            "status": "skipped_by_policy",
+            "reason": stance_skip_reason,
+            "error": "",
+            "candidate_count": 0,
+            "written_count": 0,
+        }
         if (
             workspace["strategy"] in {"lifecycle", "holistic"}
             and not disable_stance
@@ -705,11 +772,44 @@ class ChatService:
                     workspace_id, message_id, response_id, stance_ext.stances, embeddings=stance_embs,
                 )
                 warnings += stance_rejected
+                stance_stage = {
+                    "stage": "extract_stance",
+                    "status": "succeeded" if stance_ext.stances else "succeeded_empty",
+                    "reason": "extracted" if stance_ext.stances else "no_stances",
+                    "error": "",
+                    "candidate_count": len(stance_ext.stances),
+                    "written_count": len(stance_ids),
+                }
+            except ProviderParseError as exc:
+                warnings.append(str(exc))
+                stance_stage = {
+                    "stage": "extract_stance",
+                    "status": "parse_error",
+                    "reason": "invalid_stance_json",
+                    "error": type(exc).__name__,
+                    "candidate_count": 0,
+                    "written_count": 0,
+                }
             except ProviderError as exc:
                 warnings.append(str(exc))
+                stance_stage = {
+                    "stage": "extract_stance",
+                    "status": "provider_error",
+                    "reason": "stance_provider_error",
+                    "error": type(exc).__name__,
+                    "candidate_count": 0,
+                    "written_count": 0,
+                }
 
         review_mode = "skipped"
         rev_reason = "current_only" if current_only else ("skip_extract" if skip_extract else "not_due")
+        review_stage = {
+            "stage": "holistic_review",
+            "status": "skipped_by_policy",
+            "reason": rev_reason,
+            "outcome": "",
+            "error": "",
+        }
         if workspace["strategy"] == "holistic" and not skip_extract and not current_only:
             self.holistic.bump_turn(workspace_id)
             need_rev, rev_reason = self.holistic.should_review(
@@ -718,14 +818,30 @@ class ChatService:
                 corrected=corrected_this_turn,
                 snapshot=holistic_turn_snap,
             )
+            review_stage["reason"] = rev_reason
             if need_rev:
                 try:
                     review_mode = self._schedule_holistic_review(
                         workspace_id, request_id, config, rev_reason, sync=sync_review,
                     )
+                    if review_mode == "sync":
+                        review_stage.update(status="succeeded", outcome="applied")
+                    elif review_mode == "async":
+                        review_stage.update(status="queued", outcome="async")
+                    elif review_mode == "rejected":
+                        review_stage.update(status="rejected", outcome="rejected", error="review_validation_failed")
+                    elif review_mode == "already_running":
+                        review_stage.update(status="skipped_by_policy", outcome="already_running")
+                    else:
+                        review_stage.update(status="succeeded", outcome=review_mode)
+                except ProviderParseError as exc:
+                    warnings.append("整体复盘未更新：" + str(exc))
+                    review_mode = "failed"
+                    review_stage.update(status="parse_error", outcome="failed", error=type(exc).__name__)
                 except ProviderError as exc:
                     warnings.append("整体复盘未更新：" + str(exc))
                     review_mode = "failed"
+                    review_stage.update(status="provider_error", outcome="failed", error=type(exc).__name__)
             if review_mode in {"sync", "rejected"}:
                 warnings.extend(self.holistic_review_status(workspace_id)["last_warnings"])
         return {
@@ -733,6 +849,8 @@ class ChatService:
             "review_mode": review_mode,
             "review_reason": rev_reason,
             "warnings": warnings,
+            "stance_stage": stance_stage,
+            "review_stage": review_stage,
         }
 
     def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True, skip_extract=False):
@@ -1274,6 +1392,11 @@ class ChatService:
                     "familiarity": familiarity,
                     "retrieval_report": retrieval_report if workspace["strategy"] == "lifecycle" else None,
                     "warnings": warnings,
+                    "stage_outcomes": {
+                        "extract": pre["extract_stage"],
+                        "extract_stance": post["stance_stage"],
+                        "holistic_review": post["review_stage"],
+                    },
                     "calls": calls,
                     "recent_message_ids": [m["id"] for m in recent_window_msgs],
                     "cross_session_tail_ids": [m["id"] for m in cross_session_tail],
@@ -1431,6 +1554,11 @@ class ChatService:
                 "excluded_target_id": pre["excluded_target_id"],
                 "review_mode": review_mode,
                 "review_reason": rev_reason,
+                "stage_outcomes": {
+                    "extract": pre["extract_stage"],
+                    "extract_stance": post["stance_stage"],
+                    "holistic_review": post["review_stage"],
+                },
                 "warnings": warnings,
                 "calls": calls,
             }
