@@ -98,8 +98,25 @@ class Store:
               delivered_at TEXT,
               delivered_session_id TEXT,
               delivered_message_id TEXT,
-              decision_reason TEXT NOT NULL DEFAULT '');
+              decision_reason TEXT NOT NULL DEFAULT '',
+              thread_key TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS mind_buffer_scope ON mind_buffer(workspace_id,status);
+            CREATE TABLE IF NOT EXISTS ongoing_threads (
+              id TEXT PRIMARY KEY,
+              workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+              thread_key TEXT NOT NULL,
+              title TEXT NOT NULL,
+              current_status TEXT NOT NULL DEFAULT 'ongoing',
+              last_confirmed_fact TEXT NOT NULL,
+              last_confirmed_date TEXT NOT NULL,
+              last_confirmed_at TEXT NOT NULL,
+              source_message_ids_json TEXT NOT NULL DEFAULT '[]',
+              evidence_quotes_json TEXT NOT NULL DEFAULT '[]',
+              linked_card_ids_json TEXT NOT NULL DEFAULT '[]',
+              history_json TEXT NOT NULL DEFAULT '[]',
+              updated_at TEXT NOT NULL,
+              UNIQUE(workspace_id, thread_key));
+            CREATE INDEX IF NOT EXISTS ongoing_threads_scope ON ongoing_threads(workspace_id,current_status);
             CREATE TABLE IF NOT EXISTS recall_ledger (
               id TEXT PRIMARY KEY,
               workspace_id TEXT NOT NULL REFERENCES workspaces(id),
@@ -205,6 +222,9 @@ class Store:
             for col_name, col_def in MEMORY_MIGRATIONS:
                 if col_name not in existing_cols:
                     db.execute(f"ALTER TABLE memories ADD COLUMN {col_name} {col_def}")
+            mb_cols = {row["name"] for row in db.execute("PRAGMA table_info(mind_buffer)")}
+            if "thread_key" not in mb_cols:
+                db.execute("ALTER TABLE mind_buffer ADD COLUMN thread_key TEXT NOT NULL DEFAULT ''")
 
     @contextmanager
     def connect(self):

@@ -569,20 +569,61 @@ function dismissLegacyBanner() {
   if (banner) banner.hidden = true;
 }
 
+function isNewMainlineSpace(ws) {
+  return Boolean(ws && ws.strategy === 'holistic' && ws.holistic_mode === 'candidate_b');
+}
+
+function isLegacySpace(ws) {
+  if (!ws || ws.demo_only) return false;
+  return ws.strategy === 'lifecycle' || (ws.strategy === 'holistic' && !isNewMainlineSpace(ws));
+}
+
+function workspaceModeLabel(ws) {
+  if (!ws) return '';
+  if (ws.strategy === 'holistic') {
+    return isNewMainlineSpace(ws)
+      ? trMap('strategyShort', 'holistic_v080', trMap('strategyShort', 'holistic', 'holistic'))
+      : trMap('strategyShort', 'holistic_legacy', trMap('strategyShort', 'holistic', 'holistic'));
+  }
+  return trMap('strategyShort', ws.strategy, trMap('strategy', ws.strategy, ws.strategy));
+}
+
+async function createAndSwitchNewMainlineSpace() {
+  const baseName = tr('new_v080_space_default_name');
+  const existingNames = new Set(state.workspaces.map((w) => w.name));
+  let name = baseName;
+  let seq = 2;
+  while (existingNames.has(name)) {
+    name = `${baseName} ${seq}`;
+    seq += 1;
+  }
+  const workspace = await api('/api/workspaces', {
+    method: 'POST',
+    body: JSON.stringify({ name, strategy: 'holistic' }),
+  });
+  state.workspaces.push(workspace);
+  dismissLegacyBanner();
+  if ($('#settingsDialog')?.open) $('#settingsDialog').close();
+  await selectWorkspace(workspace.id, null, false, { persist: true });
+  toast(tr('new_v080_space_created', { name: workspace.name }));
+}
+
 function renderLegacySpaceBanner() {
   const banner = $('#legacySpaceBanner');
   if (!banner || !state.workspace) return;
-  const nonDemoHolistic = state.workspaces.filter((w) => !w.demo_only && w.strategy === 'holistic');
-  const shouldShow =
-    !state.workspace.demo_only &&
-    state.workspace.strategy === 'lifecycle' &&
-    nonDemoHolistic.length > 0 &&
-    !isLegacyBannerDismissed();
+  const newSpaces = state.workspaces.filter((w) => !w.demo_only && isNewMainlineSpace(w));
+  const shouldShow = isLegacySpace(state.workspace) && !isLegacyBannerDismissed();
   banner.hidden = !shouldShow;
   if (!shouldShow) return;
+  const spaceType = workspaceModeLabel(state.workspace);
+  const bannerText = $('#legacyBannerText');
   const switchBtn = $('#legacyBannerSwitch');
-  if (switchBtn) {
-    switchBtn.textContent = nonDemoHolistic.length === 1 ? tr('legacy_banner_switch') : tr('legacy_banner_pick');
+  if (newSpaces.length > 0) {
+    if (bannerText) bannerText.textContent = tr('legacy_banner_text_switch', { spaceType });
+    if (switchBtn) switchBtn.textContent = newSpaces.length === 1 ? tr('legacy_banner_switch') : tr('legacy_banner_pick');
+  } else {
+    if (bannerText) bannerText.textContent = tr('legacy_banner_text_create', { spaceType });
+    if (switchBtn) switchBtn.textContent = tr('legacy_banner_create');
   }
 }
 
@@ -592,8 +633,7 @@ function renderUserWorkspaceSelect() {
   userSelect.replaceChildren();
   const visibleSpaces = state.workspaces.filter((w) => !w.demo_only || w.id === state.workspace.id);
   for (const w of visibleSpaces) {
-    const shortStrat = trMap('strategyShort', w.strategy, trMap('strategy', w.strategy, w.strategy));
-    const opt = el('option', `${w.name} · ${shortStrat}`);
+    const opt = el('option', `${w.name} · ${workspaceModeLabel(w)}`);
     opt.value = w.id;
     opt.selected = w.id === state.workspace.id;
     userSelect.append(opt);
@@ -619,7 +659,7 @@ function renderWorkspace() {
     chooseBtn.type = 'button';
     chooseBtn.append(
       el('span', workspace.name, 'ws-option-title'),
-      el('span', trMap('strategy', workspace.strategy, workspace.strategy), 'ws-option-sub'),
+      el('span', workspaceModeLabel(workspace), 'ws-option-sub'),
     );
     chooseBtn.addEventListener('click', () => {
       closeWorkspacePopover();
@@ -660,11 +700,10 @@ function renderWorkspace() {
   }
 
   $('#workspaceCurrentName').textContent = state.workspace.name;
-  $('#strategyBadge').textContent = trMap('strategy', state.workspace.strategy, state.workspace.strategy);
+  $('#strategyBadge').textContent = workspaceModeLabel(state.workspace);
   const spaceVal = $('#appearanceSpaceValue');
   if (spaceVal) {
-    const shortStrat = trMap('strategyShort', state.workspace.strategy, state.workspace.strategy);
-    spaceVal.textContent = `${state.workspace.name} · ${shortStrat}`;
+    spaceVal.textContent = `${state.workspace.name} · ${workspaceModeLabel(state.workspace)}`;
   }
   renderUserWorkspaceSelect();
   renderLegacySpaceBanner();
@@ -1327,11 +1366,71 @@ async function loadHolistic() {
   grid.replaceChildren();
   const structuredClaims = Array.isArray(data.claims) ? data.claims : [];
   const fadedClaims = Array.isArray(data.faded_claims) ? data.faded_claims : [];
+  const isDynamicMainline = data.write_mode === 'candidate_b';
+  const ongoingThreads = Array.isArray(data.ongoing_threads) ? data.ongoing_threads : [];
+  const endedThreads = Array.isArray(data.ended_threads) ? data.ended_threads : [];
+  const recentEvents = Array.isArray(data.recent_events) ? data.recent_events : [];
+
+  const renderQuoteEvidenceDetails = (quotes, linkedCardId) => {
+    const footer = el('div', '', 'thread-footer-row');
+    if (quotes.length) {
+      const det = el('details', '', 'claim-evidence-details');
+      det.append(el('summary', tr('holistic_claim_ev_count', { n: quotes.length })));
+      const qWrap = el('div', '', 'claim-quote-list');
+      for (const q of quotes) {
+        const qRow = el('div', '', 'claim-quote-row');
+        const qInfo = el('div');
+        const roleLabel = q.role === 'assistant' ? tr('source_role_ai') : tr('source_role_user');
+        qInfo.append(
+          el('small', `${q.date || date(q.created_at)} · ${roleLabel}`),
+          el('p', q.quote),
+        );
+        const dropBtn = el('button', tr('profile_drop'), 'subtle-button claim-drop-btn');
+        dropBtn.type = 'button';
+        dropBtn.addEventListener('click', () => dropEvidence(q.message_id));
+        qRow.append(qInfo, dropBtn);
+        qWrap.append(qRow);
+      }
+      det.append(qWrap);
+      footer.append(det);
+    }
+    if (linkedCardId) {
+      const editBtn = el('button', tr('thread_edit_card'), 'subtle-button claim-drop-btn');
+      editBtn.type = 'button';
+      editBtn.addEventListener('click', () => openMemory(linkedCardId).catch((error) => toast(error.message, true)));
+      footer.append(editBtn);
+    }
+    return footer;
+  };
+
+  const renderThreadCardItem = (thread) => {
+    const item = el('div', '', 'holistic-claim-item');
+    const headRow = el('div', '', 'thread-item-head');
+    const statusVal = thread.current_status || 'ongoing';
+    headRow.append(
+      el('span', thread.title, 'thread-item-title'),
+      el('span', tr('thread_status_' + statusVal), `thread-status-badge status-${statusVal}`),
+      el('small', tr('thread_last_confirmed', { date: thread.last_confirmed_date || '' }), 'claim-date'),
+    );
+    item.append(headRow, el('p', thread.last_confirmed_fact || '', 'holistic-claim-text'));
+    if (statusVal === 'ongoing' && thread.is_stale) {
+      item.append(el('small', tr('thread_unknown_since'), 'thread-stale-note'));
+    }
+    const quotes = Array.isArray(thread.evidence_quotes) ? thread.evidence_quotes : [];
+    const primaryCardId = Array.isArray(thread.linked_card_ids) && thread.linked_card_ids.length
+      ? thread.linked_card_ids[thread.linked_card_ids.length - 1]
+      : '';
+    if (quotes.length || primaryCardId) {
+      item.append(renderQuoteEvidenceDetails(quotes, primaryCardId));
+    }
+    return item;
+  };
+
   const blocks = [
     ['user_model', 'holistic_user'],
     ['relationship_model', 'holistic_rel'],
     ['self_model', 'holistic_self'],
-    ['recent_digest', 'holistic_recent'],
+    ['recent_digest', isDynamicMainline ? 'holistic_recent_v080' : 'holistic_recent'],
   ];
   for (const [field, titleKey] of blocks) {
     const card = el('section', '', 'profile-column holistic-card');
@@ -1341,6 +1440,54 @@ async function loadHolistic() {
       el('small', `${data.budget.blocks[field] || 0} / ${data.budget.block_caps[field]}`, 'dev-only'),
     );
     card.append(head);
+
+    if (field === 'recent_digest' && isDynamicMainline) {
+      const hasOngoing = ongoingThreads.length > 0;
+      const hasEvents = recentEvents.length > 0;
+      const hasEnded = endedThreads.length > 0;
+      if (hasOngoing) {
+        card.append(el('div', tr('holistic_sec_ongoing'), 'holistic-subsection-title'));
+        const tList = el('div', '', 'holistic-claim-list');
+        for (const t of ongoingThreads) tList.append(renderThreadCardItem(t));
+        card.append(tList);
+      }
+      if (hasEvents) {
+        card.append(el('div', tr('holistic_sec_recent_events'), 'holistic-subsection-title'));
+        const eList = el('div', '', 'holistic-claim-list');
+        for (const ev of recentEvents) {
+          const item = el('div', '', 'holistic-claim-item');
+          const metaRow = el('div', '', 'holistic-claim-meta');
+          metaRow.append(
+            el('span', trMap('kind', ev.kind || 'episode', ev.kind || 'episode'), 'claim-basis-badge basis-model_summary'),
+            el('small', ev.date || '', 'claim-date'),
+          );
+          item.append(metaRow, el('p', ev.content || '', 'holistic-claim-text'));
+          const qs = Array.isArray(ev.quotes) ? ev.quotes : [];
+          if (qs.length || ev.card_id) {
+            item.append(renderQuoteEvidenceDetails(qs, ev.card_id || ''));
+          }
+          eList.append(item);
+        }
+        card.append(eList);
+      }
+      if (hasEnded) {
+        const detEnded = el('details', '', 'ended-threads-details');
+        detEnded.append(el('summary', tr('holistic_sec_ended_threads', { n: endedThreads.length })));
+        const endList = el('div', '', 'holistic-claim-list');
+        for (const t of endedThreads) endList.append(renderThreadCardItem(t));
+        detEnded.append(endList);
+        card.append(detEnded);
+      }
+      if (!hasOngoing && !hasEvents && !hasEnded) {
+        if (data.legacy_recent_digest_preserved && data.recent_digest) {
+          card.append(el('p', data.recent_digest, 'holistic-text'));
+        } else {
+          card.append(el('p', tr('holistic_empty_block'), 'holistic-text'));
+        }
+      }
+      grid.append(card);
+      continue;
+    }
 
     const secClaims = structuredClaims.filter((c) => c.section === field);
     if (secClaims.length) {
@@ -1827,7 +1974,10 @@ async function loadResearch() {
       const lk = h.lookup || {};
       const secNames = (h.used_sections || []).map((s) => tr('holistic_sec_' + s));
       const noteTagStr = (h.rendered_note_ids || []).length ? ` [${h.rendered_note_ids.join(',')}]` : '';
-      const visibleStr = `${secNames.length ? secNames.join('+') : tr('holistic_sections_none')}${noteTagStr} (${h.total_chars}/${h.budget_limit})`;
+      const tCount = (h.recent_digest_thread_keys || []).length;
+      const eCount = (h.recent_digest_event_ids || []).length;
+      const teStr = (tCount || eCount) ? tr('holistic_audit_threads_events', { t: tCount, e: eCount }) : '';
+      const visibleStr = `${secNames.length ? secNames.join('+') : tr('holistic_sections_none')}${noteTagStr}${teStr} (${h.total_chars}/${h.budget_limit})`;
       const lookedTerms = [...(lk.note_ids || []), ...(lk.queries || [])];
       const rejStr = (lk.rejected_note_ids || []).length
         ? tr('holistic_audit_rejected_ids', { ids: lk.rejected_note_ids.join(', ') })
@@ -2138,16 +2288,21 @@ handle('#userWorkspaceSelect', 'change', async (e) => {
   const nextId = e.target.value;
   if (!nextId || nextId === state.workspace?.id || state.busy) return;
   await selectWorkspace(nextId, null, false, { persist: true });
-  const shortStrat = trMap('strategyShort', state.workspace.strategy, state.workspace.strategy);
-  toast(tr('ws_switched', { name: state.workspace.name, strategy: shortStrat }));
+  toast(tr('ws_switched', { name: state.workspace.name, strategy: workspaceModeLabel(state.workspace) }));
+});
+handle('#userNewSpaceBtn', 'click', async () => {
+  if (state.busy) return;
+  await createAndSwitchNewMainlineSpace();
 });
 handle('#legacyBannerSwitch', 'click', async () => {
-  const nonDemoHolistic = state.workspaces.filter((w) => !w.demo_only && w.strategy === 'holistic');
-  if (nonDemoHolistic.length === 1) {
+  if (state.busy) return;
+  const newSpaces = state.workspaces.filter((w) => !w.demo_only && isNewMainlineSpace(w));
+  if (newSpaces.length === 0) {
+    await createAndSwitchNewMainlineSpace();
+  } else if (newSpaces.length === 1) {
     dismissLegacyBanner();
-    await selectWorkspace(nonDemoHolistic[0].id, null, false, { persist: true });
-    const shortStrat = trMap('strategyShort', state.workspace.strategy, state.workspace.strategy);
-    toast(tr('ws_switched', { name: state.workspace.name, strategy: shortStrat }));
+    await selectWorkspace(newSpaces[0].id, null, false, { persist: true });
+    toast(tr('ws_switched', { name: state.workspace.name, strategy: workspaceModeLabel(state.workspace) }));
   } else {
     await openSettings();
     $('#userWorkspaceSelect')?.focus();

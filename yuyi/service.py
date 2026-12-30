@@ -206,13 +206,14 @@ class ChatService:
                     lifecycle_notices=prepared["lifecycle_notices"],
                     has_more_batches=prepared["has_more_batches"],
                     persisted_tail_ids=prepared.get("persisted_tail_ids") or [],
+                    existing_threads=prepared.get("existing_threads") or [],
                     write_mode=write_mode,
                     reason=reason,
                 )
                 with self.locks[workspace_id]:
                     state, rw, outcome = self.holistic.apply_review_output(
                         workspace_id, prepared, output, reason=reason, check_guard=True,
-                        memory_engine=self.memory, write_mode=write_mode,
+                        memory_engine=self.memory, proactive_engine=self.proactive, write_mode=write_mode,
                     )
                 with self._holistic_meta_lock:
                     if outcome == "applied":
@@ -1167,6 +1168,8 @@ class ChatService:
                         "policy_source": assembled["policy_source"],
                         "used_sections": assembled["used_sections"],
                         "recent_digest_mode": assembled.get("recent_digest_mode", "stored_claims"),
+                        "recent_digest_event_ids": list(assembled.get("recent_digest_event_ids") or []),
+                        "recent_digest_thread_keys": list(assembled.get("recent_digest_thread_keys") or []),
                         "rendered_note_ids": list(assembled.get("rendered_note_ids") or []),
                         "note_alias_bindings": {
                             k: {"claim_id": v.get("claim_id", ""), "state_version": v.get("state_version", 0)}
@@ -1850,6 +1853,7 @@ class ChatService:
                         (workspace_id, day_key),
                     )
                 db.execute("UPDATE workspaces SET summary='',summary_dirty=1 WHERE id=?", (workspace_id,))
+                self.holistic.reconcile_threads_in_db(db, workspace_id, at)
                 self.holistic.mark_dirty(db, workspace_id, msg_ids, clear_stale=True, at=at)
                 self.store.log(
                     db,

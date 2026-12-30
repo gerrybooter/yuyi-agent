@@ -72,10 +72,11 @@ def test_candidate_b_stops_writing_recent_digest_and_generates_dynamically_from_
     st_b = svc.holistic.get_state(wid, memory_engine=svc.memory, write_mode="candidate_b", query="青砖面馆的葱油面怎么样")
     assert st_b["recent_digest_mode"] == "dynamic_events"
     assert "青砖面馆" in st_b["recent_digest"]
+    # v0.8.0: 青岚进入「还在跟进的事」，青砖面馆在「最近发生」中按相关性排第一且不重复
     assert "青岚" in st_b["recent_digest"]
-    # 相关性更高的“青砖面馆”应排在动态第④栏第一行
-    first_line = st_b["recent_digest"].splitlines()[0]
-    assert "青砖面馆" in first_line
+    assert st_b["ongoing_threads"] and any("青岚" in t["last_confirmed_fact"] for t in st_b["ongoing_threads"])
+    assert st_b["recent_events"] and "青砖面馆" in st_b["recent_events"][0]["content"]
+    assert "【还在跟进的事】" in st_b["recent_digest"] and "【最近发生】" in st_b["recent_digest"]
 
     # 实际对话拼装上下文包含动态第④栏标题，且不重复输出 active_cards_fallback
     sid2 = store.create_session(wid, "新窗")["id"]

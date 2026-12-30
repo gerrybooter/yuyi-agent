@@ -285,7 +285,7 @@
         <article class="panel portrait holistic-panel" id="holisticPanel" hidden>
           <div class="portrait-header">
             <div>
-              <h3 class="dev-only" data-i18n="holistic_title">四块整体认识（v0.6.2 主线）</h3>
+              <h3 class="dev-only" data-i18n="holistic_title">四块整体认识（近况与进展）</h3>
               <h3 class="user-only" data-i18n="holistic_title_user">余忆对我的印象</h3>
               <p id="holisticMeta" class="dev-only"></p>
               <p id="holisticUserStatus" class="holistic-user-status user-only"></p>
@@ -460,7 +460,10 @@
       </div>
       <div class="settings-space-box">
         <label><span data-i18n="lbl_current_space">当前聊天空间</span>
-          <select id="userWorkspaceSelect"></select>
+          <div class="settings-space-row">
+            <select id="userWorkspaceSelect"></select>
+            <button type="button" id="userNewSpaceBtn" class="subtle-button" data-i18n="btn_new_v080_space">新建新版空间</button>
+          </div>
         </label>
         <small class="field-hint" data-i18n="hint_current_space">不同空间的聊天记录与记忆完全隔离；新对话继续使用当前空间的记忆。</small>
       </div>

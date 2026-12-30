@@ -23,8 +23,9 @@ CLOSURE_CUES = (
     "病好了", "解决了", "搞妥了", "答辩完了",
 )
 BOUNDARY_CUES = (
-    "别烦我", "别问了", "别再提", "不想提", "不用问", "打住", "离我远点", "不想聊这个",
+    "别烦我", "别问了", "先别问了", "不用再问", "别再提", "不想提", "不用问", "打住", "离我远点", "不想聊这个",
 )
+_DEICTIC_TOPIC_CUES = ("这事", "这件事", "那个事", "那件事", "此事", "先别问", "别问了")
 
 
 def _text_overlap(text_a: str, text_b: str) -> float:
@@ -50,7 +51,12 @@ class MindBuffer:
 
     @staticmethod
     def _hours_between(later_iso: str, earlier_iso: str) -> float:
-        return (datetime.fromisoformat(later_iso) - datetime.fromisoformat(earlier_iso)).total_seconds() / 3600.0
+        later = datetime.fromisoformat(later_iso)
+        earlier = datetime.fromisoformat(earlier_iso)
+        if (later.tzinfo is None) != (earlier.tzinfo is None):
+            later = later.replace(tzinfo=None)
+            earlier = earlier.replace(tzinfo=None)
+        return (later - earlier).total_seconds() / 3600.0
 
     def _annotate(self, row: dict, now_iso: str) -> dict:
         item = dict(row)
@@ -197,12 +203,12 @@ class MindBuffer:
                     """INSERT INTO mind_buffer(
                         id,workspace_id,session_id,source_message_id,loop_key,topic,summary,
                         evidence_quote,kind,salience,status,earliest_at,expires_at,created_at,
-                        updated_at,last_checked_at,delivered_at,delivered_session_id,delivered_message_id,decision_reason
-                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?)""",
+                        updated_at,last_checked_at,delivered_at,delivered_session_id,delivered_message_id,decision_reason,thread_key
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?,?)""",
                     (
                         item_id, workspace_id, session_id, message_id, cand.key, cand.topic,
                         cand.summary, cand.evidence_quote, "open_loop", cand.salience, "pending",
-                        earliest_at, expires_at, now_iso, now_iso, "等待进入成熟时间窗",
+                        earliest_at, expires_at, now_iso, now_iso, "等待进入成熟时间窗", "",
                     ),
                 )
                 self.store.log(
@@ -211,6 +217,200 @@ class MindBuffer:
                 )
             opened.append(item_id)
         return opened, resolved, warnings
+
+    def ingest_review_reminders(
+        self,
+        workspace_id: str,
+        verified_reminders: list[tuple],
+        *,
+        ended_thread_keys: set[str] | None = None,
+        at: str | None = None,
+        connection=None,
+    ) -> tuple[list[str], list[str]]:
+        """v0.8.0 后台复盘提议的提醒入队：
+        - 时间窗严格按原话消息 created_at 计算；已过期（at > expires_at）直接跳过，绝不补发；
+        - 关联事项已完结/取消、或该事项/键曾被用户明确抑制（suppressed）时跳过；
+        - 支持在同一 SQLite 事务内连同复盘游标原子提交。
+        """
+        if not verified_reminders:
+            return [], []
+        now_iso = at or self.store.now(workspace_id)
+        ended_keys = set(ended_thread_keys or ())
+        opened: list[str] = []
+        resolved: list[str] = []
+
+        def _run(db):
+            for rp, src_msg in verified_reminders:
+                tkey = (getattr(rp, "thread_key", "") or "").strip()[:100]
+                if rp.operation == "resolve":
+                    pending_rows = [
+                        dict(r)
+                        for r in db.execute(
+                            "SELECT * FROM mind_buffer WHERE workspace_id=? AND status='pending'",
+                            (workspace_id,),
+                        ).fetchall()
+                    ]
+                    for row in pending_rows:
+                        if (
+                            row["loop_key"] == rp.key
+                            or (tkey and row.get("thread_key") == tkey)
+                            or _text_overlap(rp.summary, row["summary"]) >= 0.25
+                        ):
+                            reason = "后台复盘确认该事项已有结果或不再需要提醒，已闭环"
+                            db.execute(
+                                "UPDATE mind_buffer SET status='resolved', updated_at=?, decision_reason=? WHERE id=?",
+                                (now_iso, reason, row["id"]),
+                            )
+                            self.store.log(
+                                db, workspace_id, None, "loop_resolved", reason,
+                                {"id": row["id"]}, {"loop_key": row["loop_key"], "thread_key": tkey}, now_iso,
+                            )
+                            resolved.append(row["id"])
+                    continue
+
+                if tkey and tkey in ended_keys:
+                    continue
+                src_created = src_msg["created_at"]
+                base_dt = datetime.fromisoformat(src_created)
+                earliest_at = (base_dt + timedelta(hours=rp.follow_up_after_hours)).isoformat()
+                expires_hours = max(rp.expires_after_hours, rp.follow_up_after_hours + 6.0)
+                expires_at = (base_dt + timedelta(hours=expires_hours)).isoformat()
+                # 按原话时刻计算时间窗：后台补建时若已过期，绝不补发！
+                if now_iso > expires_at:
+                    continue
+
+                # 已被用户明确抑制（如“这事先别问了”）或该源消息已入队/送达则不重复建
+                prior_suppressed = db.execute(
+                    """SELECT id FROM mind_buffer
+                       WHERE workspace_id=? AND status='suppressed'
+                         AND (loop_key=? OR source_message_id=? OR (?<>'' AND thread_key=?))
+                       LIMIT 1""",
+                    (workspace_id, rp.key, src_msg["id"], tkey, tkey),
+                ).fetchone()
+                if prior_suppressed:
+                    continue
+
+                # 若在该原话之后用户已对该事项说“别问了”，后台补建也绝不复活提醒
+                later_user_msgs = db.execute(
+                    """SELECT content FROM messages
+                       WHERE workspace_id=? AND role='user' AND created_at > ?
+                       ORDER BY rowid ASC""",
+                    (workspace_id, src_created),
+                ).fetchall()
+                suppressed_by_later_boundary = False
+                combined_rp = f"{rp.summary} {rp.evidence_quote} {rp.topic}"
+                for lm in later_user_msgs:
+                    ltxt = lm["content"] or ""
+                    if any(cue in ltxt for cue in BOUNDARY_CUES):
+                        if (
+                            _text_overlap(ltxt, combined_rp) >= 0.16
+                            or _shares_specific_topic(ltxt, combined_rp)
+                            or any(dc in ltxt for dc in _DEICTIC_TOPIC_CUES)
+                        ):
+                            suppressed_by_later_boundary = True
+                            break
+                if suppressed_by_later_boundary:
+                    continue
+
+                existing = db.execute(
+                    """SELECT * FROM mind_buffer
+                       WHERE workspace_id=? AND status='pending'
+                         AND (loop_key=? OR (?<>'' AND thread_key=?))
+                       ORDER BY rowid DESC LIMIT 1""",
+                    (workspace_id, rp.key, tkey, tkey),
+                ).fetchone()
+                if existing:
+                    new_salience = max(existing["salience"], rp.salience)
+                    db.execute(
+                        """UPDATE mind_buffer
+                           SET session_id=?, source_message_id=?, topic=?, summary=?, evidence_quote=?,
+                               salience=?, earliest_at=?, expires_at=?, updated_at=?, decision_reason=?, thread_key=?
+                           WHERE id=?""",
+                        (
+                            src_msg["session_id"], src_msg["id"], rp.topic, rp.summary, rp.evidence_quote,
+                            new_salience, earliest_at, expires_at, now_iso, "后台复盘合并更新提醒",
+                            tkey or existing["thread_key"], existing["id"],
+                        ),
+                    )
+                    opened.append(existing["id"])
+                    continue
+
+                recent_delivered = db.execute(
+                    """SELECT delivered_at FROM mind_buffer
+                       WHERE workspace_id=? AND status='delivered'
+                         AND (loop_key=? OR (?<>'' AND thread_key=?))
+                       ORDER BY rowid DESC LIMIT 1""",
+                    (workspace_id, rp.key, tkey, tkey),
+                ).fetchone()
+                if recent_delivered and recent_delivered["delivered_at"]:
+                    if 0 <= self._hours_between(now_iso, recent_delivered["delivered_at"]) < 72.0:
+                        continue
+
+                item_id = uid()
+                db.execute(
+                    """INSERT INTO mind_buffer(
+                        id,workspace_id,session_id,source_message_id,loop_key,topic,summary,
+                        evidence_quote,kind,salience,status,earliest_at,expires_at,created_at,
+                        updated_at,last_checked_at,delivered_at,delivered_session_id,delivered_message_id,decision_reason,thread_key
+                    ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL,NULL,?,?)""",
+                    (
+                        item_id, workspace_id, src_msg["session_id"], src_msg["id"], rp.key, rp.topic,
+                        rp.summary, rp.evidence_quote, "open_loop", rp.salience, "pending",
+                        earliest_at, expires_at, src_created, now_iso, "后台复盘按原话时刻建窗等待", tkey,
+                    ),
+                )
+                self.store.log(
+                    db, workspace_id, None, "loop_buffered", "后台复盘为待跟进事项登记提醒（按原话时刻计窗）",
+                    None,
+                    {"id": item_id, "loop_key": rp.key, "thread_key": tkey, "summary": rp.summary, "earliest_at": earliest_at, "expires_at": expires_at},
+                    now_iso,
+                )
+                opened.append(item_id)
+
+        if connection is not None:
+            _run(connection)
+        else:
+            with self.store.connect() as db:
+                _run(db)
+        return opened, resolved
+
+    def resolve_for_thread(self, workspace_id: str, thread_key: str, title: str, at: str, *, connection=None) -> list[str]:
+        """当某个长期事项已完结或取消时，同步闭环关联的待提醒条目（不影响其他独立事项）。"""
+        tkey = (thread_key or "").strip()
+        if not tkey and not (title or "").strip():
+            return []
+        resolved: list[str] = []
+
+        def _run(db):
+            pending_rows = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM mind_buffer WHERE workspace_id=? AND status='pending'",
+                    (workspace_id,),
+                ).fetchall()
+            ]
+            for row in pending_rows:
+                hit = (tkey and row.get("thread_key") == tkey) or (
+                    title and _text_overlap(title, f"{row['summary']} {row['evidence_quote']}") >= 0.25
+                )
+                if hit:
+                    reason = "关联长期事项已完结或取消，停止主动提醒"
+                    db.execute(
+                        "UPDATE mind_buffer SET status='resolved', updated_at=?, decision_reason=? WHERE id=? AND status='pending'",
+                        (at, reason, row["id"]),
+                    )
+                    self.store.log(
+                        db, workspace_id, None, "loop_resolved", reason,
+                        {"id": row["id"]}, {"loop_key": row["loop_key"], "thread_key": tkey}, at,
+                    )
+                    resolved.append(row["id"])
+
+        if connection is not None:
+            _run(connection)
+        else:
+            with self.store.connect() as db:
+                _run(db)
+        return resolved
 
     def handle_user_message_side_effects(self, workspace_id: str, text: str, at: str, *, connection=None) -> list[str]:
         def _run(db):
@@ -229,10 +429,12 @@ class MindBuffer:
             if not has_boundary and not has_closure:
                 return []
 
+            matched_any_boundary = False
             for row in pending:
                 combined_row = f"{row['summary']} {row['evidence_quote']} {row['topic']}"
                 matched = _text_overlap(text, combined_row) >= 0.16 or _shares_specific_topic(text, combined_row)
                 if has_boundary and matched:
+                    matched_any_boundary = True
                     reason = "用户明确表示暂不想提或设限，已抑制主动提及"
                     db.execute(
                         "UPDATE mind_buffer SET status='suppressed',updated_at=?,decision_reason=? WHERE id=? AND status='pending'",
@@ -247,6 +449,33 @@ class MindBuffer:
                     )
                     self.store.log(db, workspace_id, None, "loop_resolved", reason, {"id": row["id"]}, {"loop_key": row["loop_key"]}, at)
                     resolved_ids.append(row["id"])
+
+            # “这事先别问了”等指代式边界表达：优先匹配最近一轮上下文指向的待提醒项；若仅剩 1 条待提醒则精准抑制该条（绝不改动事实与长期进展）
+            if has_boundary and not matched_any_boundary and any(dc in text for dc in _DEICTIC_TOPIC_CUES):
+                targets = []
+                if len(pending) == 1:
+                    targets = [pending[0]]
+                else:
+                    recent_rows = db.execute(
+                        "SELECT content FROM messages WHERE workspace_id=? ORDER BY rowid DESC LIMIT 6",
+                        (workspace_id,),
+                    ).fetchall()
+                    recent_blob = " ".join((r["content"] or "") for r in recent_rows[1:])
+                    if recent_blob:
+                        scored = [
+                            (_text_overlap(recent_blob, f"{row['summary']} {row['evidence_quote']} {row['topic']}"), row)
+                            for row in pending
+                        ]
+                        scored.sort(key=lambda pair: pair[0], reverse=True)
+                        if scored and scored[0][0] >= 0.14:
+                            targets = [scored[0][1]]
+                for row in targets:
+                    reason = "用户明确表示这事先别问了，已抑制主动提及（事实仍保留）"
+                    db.execute(
+                        "UPDATE mind_buffer SET status='suppressed',updated_at=?,decision_reason=? WHERE id=? AND status='pending'",
+                        (at, reason, row["id"]),
+                    )
+                    self.store.log(db, workspace_id, None, "loop_suppressed", reason, {"id": row["id"]}, {"loop_key": row["loop_key"]}, at)
             return resolved_ids
 
         if connection is not None:

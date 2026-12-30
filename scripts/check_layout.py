@@ -261,6 +261,70 @@ def check_workspace_selection(browser):
             page.close()
 
 
+def check_v080_new_space_page_flow(browser):
+    """v0.8.0 Spec §4 验收：从已有旧空间一键新建新版普通空间到实际页面「近况与进展」全流程演示（0 付费调用）。"""
+    with TemporaryDirectory() as temp_v080:
+        page = browser.new_page()
+        page.set_default_timeout(7500)
+        v080_errors = []
+        page.on("pageerror", lambda ex: v080_errors.append(str(ex)))
+        page.on("response", lambda r: v080_errors.append(r.url) if r.status >= 400 else None)
+        client = isolated_app(page, temp_v080)
+        try:
+            # 模拟已有旧版整体认识空间（holistic_mode='standard'），验证可一键新建新版空间且旧空间保留
+            init_ws = client.get("/api/workspaces").json()[0]
+            with client.app.state.store.connect() as db:
+                db.execute("UPDATE workspaces SET name='旧版对话空间', holistic_mode='standard' WHERE id=?", (init_ws["id"],))
+
+            page.set_viewport_size({"width": 1280, "height": 800})
+            page.goto("http://127.0.0.1/", wait_until="networkidle")
+            page.wait_for_selector("#legacySpaceBanner:not([hidden])")
+            assert "旧版整体认识" in page.locator("#legacyBannerText").inner_text()
+
+            # 打开设置查看空间下拉与“新建新版空间”按钮，点击新建并自动切换到新版空间
+            page.click("#openSettings")
+            page.wait_for_selector("#settingsDialog[open]")
+            assert "旧版整体认识" in page.locator("#userWorkspaceSelect").inner_text()
+            page.click("#userNewSpaceBtn")
+            page.wait_for_function("() => document.querySelector('#appearanceSpaceValue').textContent.includes('新版余忆')")
+            assert page.locator("#legacySpaceBanner").is_hidden()
+
+            # 在新建的新版空间发送一条普通日常 + 一条待跟进申请，打开印象页点击“立即整理”
+            page.fill("#messageInput", "昨天和朋友去吃了顿火锅，挺开心的。")
+            page.press("#messageInput", "Enter")
+            page.wait_for_selector(".message.assistant:not(.pending)")
+
+            page.click("#userNewSession")
+            page.wait_for_selector("#emptyChat")
+            page.fill("#messageInput", "今天刚提交了青岚项目申请，目前在等通知。")
+            page.press("#messageInput", "Enter")
+            page.wait_for_selector(".message.assistant:not(.pending)")
+
+            page.click("#appearanceButton")
+            page.click("#openProfile")
+            page.wait_for_selector("#holisticPanel:not([hidden])")
+            page.click("#holisticReviewBtn")
+            page.wait_for_function("() => document.querySelector('#holisticGrid').textContent.includes('近况与进展')")
+            grid_text = page.locator("#holisticGrid").inner_text()
+            assert "④ 近况与进展" in grid_text
+            assert "还在跟进的事" in grid_text
+            assert "最近发生" in grid_text
+            assert "青岚" in grid_text
+            assert "火锅" in grid_text
+            assert "最后确认" in grid_text
+            # 确认普通用户页面不出现内部实验组编号
+            assert "S_B" not in grid_text and "candidate_b" not in grid_text
+            page.screenshot(path=str(OUT / "v080-recent-progress.png"))
+
+            # 确认旧版空间原样保留未被改写
+            all_ws = {w["id"]: w for w in client.get("/api/workspaces").json()}
+            assert all_ws[init_ws["id"]]["holistic_mode"] == "standard"
+            assert not v080_errors, v080_errors
+        finally:
+            client.close()
+            page.close()
+
+
 def check_layout(page, url):
     messages = [{"role": "user" if i % 2 == 0 else "assistant",
                  "content": f"合成布局检查 {i}，这是一段用于验证长聊天布局的文字。" * 5} for i in range(100)]
@@ -299,6 +363,7 @@ def main():
                 client = isolated_app(page, temp)
                 check_interactions(page)
                 check_workspace_selection(browser)
+                check_v080_new_space_page_flow(browser)
             checks = check_layout(page, args.url or "http://127.0.0.1/")
             if not args.url:
                 assert not client.app.state.store.rows("SELECT 1 FROM llm_calls LIMIT 1")

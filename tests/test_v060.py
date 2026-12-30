@@ -239,7 +239,7 @@ def test_review_unchanged_preserves_verified_state_without_bumping_version(tmp_p
 
 def test_over_40_messages_chronological_batching_advances_cursor_only_for_reviewed_slice(tmp_path):
     store = Store(tmp_path / "batch40.sqlite3")
-    wid = store.create_workspace("分批推进游标", "holistic")["id"]
+    wid = store.create_workspace("分批推进游标", "holistic", holistic_mode="standard")["id"]
     sid = store.create_session(wid)["id"]
     h, m = HolisticEngine(store), MemoryEngine(store)
 

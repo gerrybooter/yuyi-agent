@@ -96,10 +96,11 @@ class HolisticEvidenceItem(BaseModel):
 
 
 class HolisticEpisodeProposal(BaseModel):
-    """v0.8.0 定期复盘整理出的底层经历卡片提案：支持同事件归并（same_event）与受控独立新事件强化（new_independent_event）。"""
+    """v0.8.0 定期复盘整理出的底层经历卡片提案：支持同事件归并（same_event）、独立强化（new_independent_event）与事项关联（thread_key）。"""
     model_config = ConfigDict(extra="ignore")
     key: str = Field(min_length=1, max_length=100)
     event_id: str = Field(default="", max_length=100)
+    thread_key: str = Field(default="", max_length=100)
     kind: Literal["episode", "fact", "habit"] = "episode"
     evidence_mode: Literal["same_event", "new_independent_event"] = "same_event"
     content: str = Field(min_length=1, max_length=600)
@@ -112,8 +113,35 @@ class HolisticEpisodeProposal(BaseModel):
     malformed_quotes: int = Field(default=0, ge=0)
 
 
+class HolisticThreadProposal(BaseModel):
+    """v0.8.0 长期持续事项（Ongoing Threads）的唯一当前进展提案；每段事实由用户原话与数据库时间核验。"""
+    model_config = ConfigDict(extra="ignore")
+    op: Literal["open", "update", "resolve", "cancel"]
+    thread_key: str = Field(min_length=1, max_length=100)
+    title: str = Field(min_length=1, max_length=120)
+    last_confirmed_fact: str = Field(min_length=1, max_length=320)
+    episode_keys: list[str] = Field(default_factory=list, max_length=6)
+    quotes: list[HolisticQuoteRef] = Field(default_factory=list, max_length=4)
+    malformed_quotes: int = Field(default=0, ge=0)
+
+
+class HolisticReminderProposal(BaseModel):
+    """v0.8.0 后台复盘为确实值得跟进的事项提出的提醒提案（按原话时刻计算时间窗，过期不补发）。"""
+    model_config = ConfigDict(extra="ignore")
+    key: str = Field(min_length=1, max_length=100)
+    thread_key: str = Field(default="", max_length=100)
+    summary: str = Field(min_length=1, max_length=300)
+    topic: str = Field(default="", max_length=60)
+    salience: float = Field(default=0.65, ge=0, le=1)
+    follow_up_after_hours: float = Field(default=18.0, ge=0.5, le=168.0)
+    expires_after_hours: float = Field(default=96.0, ge=2.0, le=720.0)
+    operation: Literal["open", "resolve"] = "open"
+    message_id: str = Field(min_length=1, max_length=100)
+    evidence_quote: str = Field(min_length=1, max_length=1000)
+
+
 class HolisticReviewOutput(BaseModel):
-    """v0.6.3 整体认识定期复盘输出：支持独立 claim_id 增量更新/撤回、显式全栏替换 replace_sections、多原话经历归并 episodes 与 unchanged。"""
+    """v0.8.0 整体认识定期复盘输出：统一完成经历归并、长期事项进展更新、按需提醒与有依据认识修订。"""
     model_config = ConfigDict(extra="ignore")
     unchanged: bool = False
     clear_sections: list[Literal["user_model", "relationship_model", "self_model", "recent_digest"]] = Field(default_factory=list)
@@ -122,6 +150,8 @@ class HolisticReviewOutput(BaseModel):
     pending_tail_message_ids: list[str] = Field(default_factory=list, max_length=64)
     claims: list[HolisticClaim] = Field(default_factory=list, max_length=20)
     episodes: list[HolisticEpisodeProposal] = Field(default_factory=list, max_length=6)
+    threads: list[HolisticThreadProposal] = Field(default_factory=list, max_length=6)
+    reminders: list[HolisticReminderProposal] = Field(default_factory=list, max_length=3)
     user_model: str = Field(default="", max_length=2000)
     relationship_model: str = Field(default="", max_length=1400)
     self_model: str = Field(default="", max_length=1400)

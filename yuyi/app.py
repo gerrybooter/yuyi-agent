@@ -171,6 +171,7 @@ def create_app(data_dir=None, transport=None):
                 raise ValueError("至少需要保留一个记忆空间。")
             with store.connect() as db:
                 db.execute("DELETE FROM digital_life_notes WHERE workspace_id=?", (wid,))
+                db.execute("DELETE FROM ongoing_threads WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM holistic_state WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (wid,))
                 db.execute("DELETE FROM recall_ledger WHERE workspace_id=?", (wid,))

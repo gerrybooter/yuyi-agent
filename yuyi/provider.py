@@ -1082,12 +1082,18 @@ class Provider:
         lifecycle_notices: list[dict] | None = None,
         has_more_batches: bool = False,
         persisted_tail_ids: list[str] | None = None,
+        existing_threads: list[dict] | None = None,
         write_mode: str = "standard",
         reason: str = "auto",
     ) -> HolisticReviewOutput:
         if config["provider"] == "demo":
             return demo_review_holistic(
-                prior_state, messages, cards, write_mode=write_mode, reason=reason,
+                prior_state,
+                messages,
+                cards,
+                existing_threads=existing_threads,
+                write_mode=write_mode,
+                reason=reason,
             )
         batch_msg_ids = {m["id"] for m in messages}
         balanced_ev, ev_omitted = _balance_review_evidence(prior_state.get("evidence") or [], limit=24)
@@ -1156,6 +1162,17 @@ class Provider:
                 for c in prioritized_cards
             ],
             "recent_lifecycle_notices": (lifecycle_notices or [])[:8],
+            "existing_ongoing_threads": [
+                {
+                    "thread_key": str(t.get("thread_key") or ""),
+                    "title": str(t.get("title") or "")[:100],
+                    "current_status": str(t.get("current_status") or "ongoing"),
+                    "last_confirmed_date": str(t.get("last_confirmed_date") or ""),
+                    "last_confirmed_fact": str(t.get("last_confirmed_fact") or "")[:200],
+                }
+                for t in (existing_threads or [])[:12]
+                if isinstance(t, dict) and t.get("thread_key")
+            ],
             "input_truncation": {
                 "has_more_batches": bool(has_more_batches),
                 "clipped_message_ids": clipped_msg_ids,
@@ -1189,7 +1206,7 @@ class Provider:
             data = json.loads(raw)
             valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
             recognized_keys = valid_sections | {
-                "claims", "episodes", "unchanged", "clear_sections",
+                "claims", "episodes", "threads", "reminders", "unchanged", "clear_sections",
                 "replace_sections", "retract_claim_ids", "pending_tail_message_ids",
             }
             if not isinstance(data, dict) or not (set(data) & recognized_keys):
@@ -1197,7 +1214,7 @@ class Provider:
             # Let Pydantic parse booleans. In Python bool("false") is True.
             malformed_fields: list[str] = []
             payload_list_keys = (
-                "claims", "episodes", "clear_sections", "replace_sections",
+                "claims", "episodes", "threads", "reminders", "clear_sections", "replace_sections",
                 "retract_claim_ids", "pending_tail_message_ids",
             )
             if data.get("unchanged") in (False, "false", "False", 0):
@@ -1394,9 +1411,18 @@ class Provider:
                         imp = max(0.0, min(1.0, float(item.get("importance", 0.55))))
                     except (TypeError, ValueError):
                         imp = 0.55
+                    raw_tkey = item.get("thread_key")
+                    if raw_tkey is None:
+                        ep_tkey = ""
+                    elif isinstance(raw_tkey, str):
+                        ep_tkey = raw_tkey.strip()[:100]
+                    else:
+                        malformed_fields.append(f"episodes[{e_idx}].invalid_thread_key")
+                        continue
                     cleaned_eps.append({
                         "key": key,
                         "event_id": str(item.get("event_id") or "").strip()[:100],
+                        "thread_key": ep_tkey,
                         "kind": kind,
                         "evidence_mode": ev_mode,
                         "content": content,
@@ -1411,6 +1437,120 @@ class Provider:
                 if raw_eps_list and not cleaned_eps and not malformed_fields:
                     raise ValueError("No readable episode proposals in nonempty episodes list")
                 data["episodes"] = cleaned_eps
+            if "threads" in data and data["threads"] is not None:
+                if not isinstance(data["threads"], list):
+                    raise ValueError("threads must be a list")
+                raw_threads = data["threads"]
+                if len(raw_threads) > 6:
+                    malformed_fields.append(f"threads.count_exceeds_limit:{len(raw_threads)}")
+                cleaned_threads = []
+                for t_idx, item in enumerate(raw_threads[:6]):
+                    if not isinstance(item, dict):
+                        malformed_fields.append(f"threads[{t_idx}].not_object")
+                        continue
+                    op = item.get("op")
+                    if not isinstance(op, str) or op.strip() not in {"open", "update", "resolve", "cancel"}:
+                        malformed_fields.append(f"threads[{t_idx}].invalid_op:{str(op)[:24]}")
+                        continue
+                    tkey = item.get("thread_key").strip()[:100] if isinstance(item.get("thread_key"), str) else ""
+                    title = item.get("title").strip()[:120] if isinstance(item.get("title"), str) else ""
+                    fact = item.get("last_confirmed_fact").strip()[:320] if isinstance(item.get("last_confirmed_fact"), str) else ""
+                    if not tkey:
+                        malformed_fields.append(f"threads[{t_idx}].missing_thread_key")
+                        continue
+                    if not title:
+                        malformed_fields.append(f"threads[{t_idx}].missing_title")
+                        continue
+                    if not fact:
+                        malformed_fields.append(f"threads[{t_idx}].missing_fact")
+                        continue
+                    raw_ep_keys = item.get("episode_keys")
+                    ep_keys = []
+                    if raw_ep_keys is not None:
+                        if not isinstance(raw_ep_keys, list) or any(not isinstance(ek, str) for ek in raw_ep_keys):
+                            malformed_fields.append(f"threads[{t_idx}].invalid_episode_keys")
+                            continue
+                        ep_keys = [ek.strip()[:100] for ek in raw_ep_keys[:6] if ek.strip()]
+                    raw_quotes = item.get("quotes")
+                    cleaned_quotes = []
+                    malformed_q = 0
+                    if not isinstance(raw_quotes, list) or not raw_quotes:
+                        malformed_q = 1
+                    else:
+                        if len(raw_quotes) > 4:
+                            malformed_q += len(raw_quotes) - 4
+                        for qr in raw_quotes[:4]:
+                            if not isinstance(qr, dict):
+                                malformed_q += 1
+                                continue
+                            mid = str(qr.get("message_id") or "").strip() if isinstance(qr.get("message_id"), str) else ""
+                            qt = str(qr.get("quote") or "").strip() if isinstance(qr.get("quote"), str) else ""
+                            if not mid or not qt or len(mid) > 100 or len(qt) > 500:
+                                malformed_q += 1
+                                continue
+                            cleaned_quotes.append({"message_id": mid, "quote": qt})
+                    cleaned_threads.append({
+                        "op": op.strip(),
+                        "thread_key": tkey,
+                        "title": title,
+                        "last_confirmed_fact": fact,
+                        "episode_keys": ep_keys,
+                        "quotes": cleaned_quotes,
+                        "malformed_quotes": malformed_q,
+                    })
+                data["threads"] = cleaned_threads
+            if "reminders" in data and data["reminders"] is not None:
+                if not isinstance(data["reminders"], list):
+                    raise ValueError("reminders must be a list")
+                raw_rems = data["reminders"]
+                if len(raw_rems) > 3:
+                    malformed_fields.append(f"reminders.count_exceeds_limit:{len(raw_rems)}")
+                cleaned_rems = []
+                for r_idx, item in enumerate(raw_rems[:3]):
+                    if not isinstance(item, dict):
+                        malformed_fields.append(f"reminders[{r_idx}].not_object")
+                        continue
+                    rkey = item.get("key").strip()[:100] if isinstance(item.get("key"), str) else ""
+                    summary = item.get("summary").strip()[:300] if isinstance(item.get("summary"), str) else ""
+                    op = item.get("operation", "open")
+                    mid = item.get("message_id").strip()[:100] if isinstance(item.get("message_id"), str) else ""
+                    quote = item.get("evidence_quote").strip()[:1000] if isinstance(item.get("evidence_quote"), str) else ""
+                    if not rkey or not summary or not mid or not quote:
+                        malformed_fields.append(f"reminders[{r_idx}].missing_required")
+                        continue
+                    if not isinstance(op, str) or op.strip() not in {"open", "resolve"}:
+                        malformed_fields.append(f"reminders[{r_idx}].invalid_operation:{str(op)[:24]}")
+                        continue
+                    raw_rtk = item.get("thread_key")
+                    if raw_rtk is None:
+                        rtk = ""
+                    elif isinstance(raw_rtk, str):
+                        rtk = raw_rtk.strip()[:100]
+                    else:
+                        malformed_fields.append(f"reminders[{r_idx}].invalid_thread_key")
+                        continue
+                    try:
+                        sal = float(item.get("salience", 0.65))
+                        fu = float(item.get("follow_up_after_hours", 18.0))
+                        ex = float(item.get("expires_after_hours", 96.0))
+                        if not (0.0 <= sal <= 1.0 and 0.5 <= fu <= 168.0 and 2.0 <= ex <= 720.0):
+                            raise ValueError("out of range")
+                    except (TypeError, ValueError):
+                        malformed_fields.append(f"reminders[{r_idx}].invalid_timing_or_salience")
+                        continue
+                    cleaned_rems.append({
+                        "key": rkey,
+                        "thread_key": rtk,
+                        "summary": summary,
+                        "topic": str(item.get("topic") or "").strip()[:60],
+                        "salience": sal,
+                        "follow_up_after_hours": fu,
+                        "expires_after_hours": ex,
+                        "operation": op.strip(),
+                        "message_id": mid,
+                        "evidence_quote": quote,
+                    })
+                data["reminders"] = cleaned_rems
             if malformed_fields:
                 data["malformed_fields"] = malformed_fields
             if isinstance(data, dict) and isinstance(data.get("evidence"), list):
