@@ -50,6 +50,8 @@ REVIEW_GAP_HOURS = 24.0
 REVIEW_GAP_MIN_TURNS = 3
 REVIEW_BATCH_LIMIT = 40
 MAX_PENDING_TAIL_MESSAGES = 10
+MAX_REVIEW_RETRIES = 3
+FINALIZE_REVIEW_REASONS = frozenset({"manual", "history_end", "exclude_rebuild", "dirty_rebuild", "time_gap"})
 UNREVIEWED_CARDLESS_FRESH_DAYS = 14.0
 UNREVIEWED_ACTIVE_MAX_DAYS = 30.0
 MAX_CLAIMS_PER_SECTION = 8
@@ -153,9 +155,11 @@ HOLISTIC_REVIEW_PROMPT = """你是长期对话伙伴「余忆」的跨轮定期�
 {
   "unchanged": false,
   "retract_claim_ids": ["可选：需明确撤回或不再适用的既有 claim_id"],
+  "pending_tail_message_ids": ["可选：仅当 review_control.must_finalize_all 为 false 且本批末尾刚开启尚未收尾的新话题时，放入末尾连续成对问答消息 ID（最多 10 条，不可含整批）"],
   "claims": [
     {
-      "claim_id": "可选：修改已有条目时沿用其既有 claim_id，新增可留空",
+      "op": "add|update|keep|retract",
+      "claim_id": "op 为 update/keep/retract 时必填既有 claim_id；op 为 add 时留空由系统分配",
       "section": "user_model|relationship_model|self_model|recent_digest",
       "text": "用自然简练的散文写出这一条原子化、单一焦点的认识或阶段概括（不必套用固定标签）",
       "scope": "适用情境（可留空）",
@@ -175,18 +179,19 @@ HOLISTIC_REVIEW_PROMPT = """你是长期对话伙伴「余忆」的跨轮定期�
       "scope": "适用情境（可留空）",
       "importance": 0.55,
       "topics": ["可选主题词"],
+      "message_ids": ["该片段在同一会话内按时间有序、连续且完整的成对问答消息 ID（可含配对助手回复用于定位上下文）"],
       "quotes": [
-        {"message_id": "用户消息ID", "quote": "必须原封不动逐字取自该条用户消息"}
+        {"message_id": "必须属于本条 message_ids 且 role='user' 的用户消息ID", "quote": "必须原封不动逐字取自该条用户消息"}
       ]
     }
   ]
 }
 严格规则（完整片段理解、增量安全不失忆、归属精准、去臆测、可溯源）：
-1. 【增量安全更新 + 独立条目身份】每条既有认识都有稳定的 `claim_id`（见 `existing_holistic_claims`）。你可以只输出新增或需要修改的条目（系统默认保留未触及且仍有效的既有条目，不会静默覆盖清空）；修改旧条目时沿用原 `claim_id`，需要撤回已过期/推翻的旧条目时将其 `claim_id` 放入 `retract_claim_ids`，确实需整栏重写才填入 `replace_sections`。不要在 `user_model` 和 `recent_digest` 里重复写同一件事。
-2. 【允许维持不变】如果本批新增消息只是普通闲聊，不需要改变既有四块认识，可直接输出 {"unchanged": true, "claims": [], "episodes": []}（若仅需补充经历卡也可在 episodes 中填写）。绝不要为了填满四栏而强行拼凑。
-3. 【跨多轮完整理解，不截取半句定性】把同一会话或跨会话围绕同一件事的多次发言放在一起看：先抱怨、后补充原因、几天后有新进展，应合起来形成一条带多条 quotes 的完整经历（写入 `episodes` 并共用同一个 `event_id`），在 `user_model` 中忠实写出背景与具体诱因，绝不拿一句气话推出用户讨厌某件事。若 `card_lifecycle_snapshot` 中已有同一事件或习惯的 `key`，直接沿用该 `key` 更新，避免重复建卡；仅对跨多轮合并或需补充完整背景的事件输出 `episodes`。
+1. 【增量安全更新 + 严格 op 语义】每条既有认识都有稳定的 `claim_id`（见 `existing_holistic_claims`）。每条 `claims` 应明确写出 `op`（`add` 新增留空 ID、`update` 修改同栏既有 ID、`keep` 原文保留既有 ID、`retract` 撤回既有 ID）。未触及且仍有效的既有条目会自动保留；需要撤回旧条目时放入 `retract_claim_ids` 或用 `op="retract"`（撤回最高优先，同批不可重加复活）；确实需整栏重写才填入 `replace_sections`（必须提供该栏完整合法新条目，清空请用 `clear_sections`）。不要在 `user_model` 和 `recent_digest` 里重复写同一件事。
+2. 【允许维持不变与收尾要求】如果本批新增消息只是普通闲聊、不值得建卡或改认识，可直接输出 {"unchanged": true, "claims": [], "episodes": []}（若仅需补充经历卡也可只填 `episodes`）。绝不要为了填满四栏而强行拼凑。当输入中的 `review_control.must_finalize_all` 为 `true`（如手动整理/历史收尾/重建）时，必须在本批处理完全部消息，`pending_tail_message_ids` 必须为空数组 `[]`。
+3. 【跨多轮完整理解 + 片段成员与事实证据分离】把围绕同一件事的连续多轮问答合起来形成 1 条 `episodes`（共用同一个 `event_id`）：`message_ids` 记录该片段同会话内按时间有序、连续且成对的消息成员（可含助手回复以定位上下文）；`quotes` 只放属于该 `message_ids` 的 `role='user'` 原话作为事实证据（助手原话不能证明用户偏好）。若 `card_lifecycle_snapshot` 中已有同一事件或习惯的 `key`，直接沿用该 `key` 更新，避免重复建卡；仅对跨多轮合并或需补充完整背景的事件输出 `episodes`。
 4. 【禁止猜测人口属性与未明说的动机】如果原话没有明确说明性别、年龄、职业或身份，**一律称“用户”或省略主语，绝不擅自写“他/她”**；绝不从简短发言脑补“自嘲/焦虑型性格”等未明说的心理动机或人格标签。
-5. 【逐条全量引文核验 + 完整主语与否定语境】每一条 claim 与每一条 episode 都必须附带 1～4 条真实存在的 quotes（message_id 与 quote 必须原封不动取自输入消息或 `existing_verified_evidence`）。服务端会全量核验每条引文，任意一条不通过将整条丢弃。`user_model`、`relationship_model` 和 `episodes` 只能引用 `role='user'` 的消息，绝不把助手的发言当成用户事实。**带原话引文并不等于不会理解错**：引文必须完整包含该分句的主语、否定词与时间词（例如严禁只摘后半截而漏掉“我朋友/表弟/其实不是”），严禁把转述的他人偏好记成用户本人；同句出现两个人时必须明确区分各自归属；当用户明确改口时写清“以前……后来……”。按性质保守标注 `basis`：`user_quote`（几乎原话直述）、`model_summary`（余忆对原话的概括）、`assistant_view`（余忆自身观点或定位）、`inference`（综合多轮归纳或暂时推测）。
+5. 【逐条全量引文核验 + 完整主语与否定语境】每一条 claim 与每一条 episode 都必须附带 1～4 条真实存在的 quotes（message_id 与 quote 必须原封不动取自输入消息或 `existing_verified_evidence`）。服务端会全量核验每条引文与片段范围，任意一条不通过将整条丢弃。`user_model`、`relationship_model` 和 `episodes` 的 `quotes` 只能引用 `role='user'` 的消息，绝不把助手的发言当成用户事实。**带原话引文并不等于不会理解错**：引文必须完整包含该分句的主语、否定词与时间词（例如严禁只摘后半截而漏掉“我朋友/表弟/其实不是”），严禁把转述的他人偏好记成用户本人；同句出现两个人时必须明确区分各自归属；当用户明确改口时写清“以前……后来……”。按性质保守标注 `basis`：`user_quote`（几乎原话直述）、`model_summary`（余忆对原话的概括）、`assistant_view`（余忆自身观点或定位）、`inference`（综合多轮归纳或暂时推测）。
 6. 【保留强有力过程细节与两面证据】如果用户在同一领域既经历过挫败，也有具体解决问题的成功过程或反例，必须把有说服力的具体过程与两面证据并列保留在 `user_model` 中，并标注适用情境与不确定性（不要只留表面喜好变化而漏掉关键经历）；对未聊过的领域保持留白。
 7. 【继承底层卡片的遗忘与更正 + 诚实对待输入截断】参考 `card_lifecycle_snapshot` 与 `recent_lifecycle_notices`：已归档且久未提及的早期琐事自然淡出 `recent_digest`；用户明确改变偏好或看法时，明确区分“以前如此”与“现在如此”，优先反映最新立场。若 `input_truncation.full_history_shown` 为 false，不得假定或声明已读过完整历史，尤其注意长消息末尾可能出现的更正。
 8. 【关系与自我认识】`relationship_model` 写清双方真实形成的互动默契与边界；`self_model` 写余忆作为无肉身 AI 伙伴的观点取舍与互动调整（不虚构人类线下经历）。若某分区确实应被清空，可将其写入可选字段 `"clear_sections": [...]`。
@@ -196,9 +201,9 @@ CANDIDATE_A_REVIEW_APPENDIX = """
 
 【候选 A 补充规则：成对问答分段与待续尾段】
 - 请把 `recent_dialogue_messages` 按成对问答（用户发言 + 紧随其后的助手回复）阅读；若有 `persisted_pending_tail_ids`，表示上一批未聊完的尾段延续到本批开头。
-- 围绕同一件事的连续多轮问答合并为 1 条 `episodes`（共享同一 `event_id`，`quotes` 只放用户原话，绝不把助手发言当用户偏好证据；助手发言仅可作为 `self_model` 依据证明助手说过什么）。
+- 围绕同一件事的连续多轮问答合并为 1 条 `episodes`（共享同一 `event_id`，填写同会话有序成对的 `message_ids`，`quotes` 只放该段内的用户原话；助手原话仅可定位上下文或作为 `self_model` 依据证明助手说过什么，不能证明用户偏好）。
 - 事件分段只回答“这几轮是否在讲同一件事”：一段对话聊完不代表现实中的等待事项（如已提交的申请）已经出结果，禁止擅自宣布未确认的结果。
-- 如果本批最末尾 1～2 轮明显刚刚开启了一个尚未收尾的新话题，可将末尾连续的成对消息 ID 放入可选字段 `"pending_tail_message_ids": [...]` 交由下批继续整理；已说完的片段必须立即产出并推进游标。"""
+- 当 `review_control.must_finalize_all` 为 `true` 时，禁止输出非空 `pending_tail_message_ids`；为 `false` 时，最多将末尾连续且完整的 `review_control.max_pending_tail_messages`（10）条未收尾成对消息放入 `pending_tail_message_ids`，不得把整批全部推迟，且不可与已完成片段重叠。"""
 
 CANDIDATE_B_REVIEW_APPENDIX = """
 
@@ -772,23 +777,25 @@ def _match_supporting_cards_for_claim(
     return linked, rejected_explicit
 
 
+def _is_same_qa_pair(prev_msg: dict, cur_msg: dict) -> bool:
+    """判断相邻两条消息是否属于同一轮成对问答（user + 紧随其后的同会话配对 assistant）。"""
+    return (
+        prev_msg.get("role") == "user"
+        and cur_msg.get("role") == "assistant"
+        and cur_msg.get("session_id") == prev_msg.get("session_id")
+        and (
+            (bool(prev_msg.get("request_id")) and cur_msg.get("request_id") == prev_msg.get("request_id"))
+            or not prev_msg.get("request_id")
+        )
+    )
+
+
 def _keep_qa_pair_batch(pool: list[dict], limit: int) -> tuple[list[dict], bool]:
     """按批切片时保持成对问答完整，不在第 40/41 条之间把同一轮用户提问与助手回复拆到两批。"""
     if len(pool) <= limit:
         return list(pool), False
     batch = list(pool[:limit])
-    nxt = pool[limit]
-    last = batch[-1]
-    same_turn = (
-        last.get("role") == "user"
-        and nxt.get("role") == "assistant"
-        and nxt.get("session_id") == last.get("session_id")
-        and (
-            (last.get("request_id") and nxt.get("request_id") == last.get("request_id"))
-            or not last.get("request_id")
-        )
-    )
-    if same_turn and len(batch) > 1:
+    if _is_same_qa_pair(batch[-1], pool[limit]) and len(batch) > 1:
         batch = batch[:-1]
     return batch, True
 
@@ -802,18 +809,9 @@ def _group_qa_pairs(messages: list[dict]) -> list[list[dict]]:
         cur = messages[idx]
         if cur.get("role") == "user":
             pair = [cur]
-            if idx + 1 < n:
-                nxt = messages[idx + 1]
-                if (
-                    nxt.get("role") == "assistant"
-                    and nxt.get("session_id") == cur.get("session_id")
-                    and (
-                        (cur.get("request_id") and nxt.get("request_id") == cur.get("request_id"))
-                        or not cur.get("request_id")
-                    )
-                ):
-                    pair.append(nxt)
-                    idx += 1
+            if idx + 1 < n and _is_same_qa_pair(cur, messages[idx + 1]):
+                pair.append(messages[idx + 1])
+                idx += 1
             pairs.append(pair)
         else:
             if pairs and pairs[-1][-1].get("role") == "user" and pairs[-1][0].get("session_id") == cur.get("session_id"):
@@ -882,11 +880,15 @@ def demo_review_holistic(
     if is_candidate_ab:
         pairs = _group_qa_pairs(messages)
         segments = _segment_qa_pairs(pairs)
-        flush_all = reason in {"manual", "history_end", "exclude_rebuild", "dirty_rebuild", "time_gap"}
+        flush_all = reason in FINALIZE_REVIEW_REASONS
         if not flush_all and len(segments) >= 2 and len(segments[-1]) == 1:
             tail_seg = segments[-1]
-            completed_segs = segments[:-1]
-            pending_tail_ids = [m["id"] for pair in tail_seg for m in pair]
+            cand_tail_ids = [m["id"] for pair in tail_seg for m in pair]
+            if 0 < len(cand_tail_ids) <= MAX_PENDING_TAIL_MESSAGES and len(cand_tail_ids) < len(messages):
+                completed_segs = segments[:-1]
+                pending_tail_ids = cand_tail_ids
+            else:
+                completed_segs = segments
         else:
             completed_segs = segments
         completed_msgs = [m for seg in completed_segs for pair in seg for m in pair]
@@ -924,7 +926,7 @@ def demo_review_holistic(
                         scope="对话片段整理",
                         importance=imp,
                         topics=_clean_lookup_terms(seg_joined)[:4],
-                        message_ids=[m["id"] for m in seg_msgs[:12]],
+                        message_ids=[m["id"] for m in seg_msgs[:40]],
                         quotes=ep_quotes,
                     )
                 )
@@ -1532,8 +1534,10 @@ class HolisticEngine:
                 """INSERT OR IGNORE INTO holistic_state(
                     workspace_id,user_model,relationship_model,self_model,recent_digest,
                     evidence_json,claims_json,structured_sections_json,pending_tail_json,
-                    last_reviewed_msg_rowid,turns_since_review,dirty,version,updated_at
-                ) VALUES(?,?,?,?,?,'[]','[]','[]','[]',0,0,0,0,?)""",
+                    last_reviewed_msg_rowid,rebuild_active,rebuild_cursor_rowid,
+                    review_retry_count,review_retry_anchor,
+                    turns_since_review,dirty,batch_pending,version,updated_at
+                ) VALUES(?,?,?,?,?,'[]','[]','[]','[]',0,0,0,0,'',0,0,0,0,?)""",
                 (workspace_id, "", "", "", "", at),
             )
         return self.store.one("SELECT * FROM holistic_state WHERE workspace_id=?", (workspace_id,))
@@ -1866,7 +1870,12 @@ class HolisticEngine:
         pending_tail_ids = [str(mid) for mid in raw_pending_tail if isinstance(mid, str) and mid in valid_ids]
         pending_tail_set = set(pending_tail_ids)
         last_rev_rowid = int(row["last_reviewed_msg_rowid"] or 0)
-        unreviewed = [m for m in valid_msgs if m["rowid"] > last_rev_rowid or m["id"] in pending_tail_set]
+        rebuild_active = bool(row.get("rebuild_active"))
+        rebuild_cursor_rowid = int(row.get("rebuild_cursor_rowid") or 0)
+        review_retry_count = int(row.get("review_retry_count") or 0)
+        review_retry_anchor = str(row.get("review_retry_anchor") or "")
+        progress_cursor = 0 if row["dirty"] else (rebuild_cursor_rowid if rebuild_active else last_rev_rowid)
+        unreviewed = [m for m in valid_msgs if m["rowid"] > progress_cursor or m["id"] in pending_tail_set]
 
         evaluated = self.evaluate_claims(workspace_id, raw_claims, snapshot=snap) if raw_claims else {
             "blocks_plain": {k: "" for k in BLOCK_CAPS},
@@ -1938,6 +1947,10 @@ class HolisticEngine:
             "evidence": evidence,
             "pending_tail_message_ids": pending_tail_ids,
             "last_reviewed_msg_rowid": last_rev_rowid,
+            "rebuild_active": rebuild_active,
+            "rebuild_cursor_rowid": rebuild_cursor_rowid,
+            "review_retry_count": review_retry_count,
+            "review_retry_anchor": review_retry_anchor,
             "turns_since_review": int(row["turns_since_review"] or 0),
             "dirty": bool(row["dirty"]),
             "batch_pending": bool(row["batch_pending"]),
@@ -1986,13 +1999,20 @@ class HolisticEngine:
                    SET user_model='', relationship_model='', self_model='', recent_digest='',
                        evidence_json='[]', claims_json='[]', structured_sections_json='[]',
                        pending_tail_json='[]',
-                       last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
+                       last_reviewed_msg_rowid=0, rebuild_active=0, rebuild_cursor_rowid=0,
+                       review_retry_count=0, review_retry_anchor='',
+                       dirty=1, batch_pending=0, updated_at=?
                    WHERE workspace_id=?""",
                 (stamp, workspace_id),
             )
         else:
             db.execute(
-                "UPDATE holistic_state SET evidence_json=?, pending_tail_json=?, dirty=1, updated_at=? WHERE workspace_id=?",
+                """UPDATE holistic_state
+                   SET evidence_json=?, pending_tail_json=?,
+                       rebuild_active=0, rebuild_cursor_rowid=0,
+                       review_retry_count=0, review_retry_anchor='',
+                       dirty=1, batch_pending=0, updated_at=?
+                   WHERE workspace_id=?""",
                 (dumps(evidence), dumps(pending_tail), stamp, workspace_id),
             )
 
@@ -2028,6 +2048,58 @@ class HolisticEngine:
                 (workspace_id,),
             )
 
+    @staticmethod
+    def _progress_cursor(state: dict) -> int:
+        if state.get("dirty"):
+            return 0
+        if state.get("rebuild_active"):
+            return int(state.get("rebuild_cursor_rowid") or 0)
+        return int(state.get("last_reviewed_msg_rowid") or 0)
+
+    def _review_retry_anchor(self, state: dict, valid_msgs: list[dict]) -> str:
+        cursor = self._progress_cursor(state)
+        tail_set = set(state.get("pending_tail_message_ids") or [])
+        pending = [m for m in valid_msgs if m["rowid"] > cursor or m["id"] in tail_set]
+        first_rowid = pending[0]["rowid"] if pending else 0
+        return (
+            f"d={int(bool(state.get('dirty')))}|"
+            f"ra={int(bool(state.get('rebuild_active')))}|"
+            f"rc={int(state.get('rebuild_cursor_rowid') or 0)}|"
+            f"lr={int(state.get('last_reviewed_msg_rowid') or 0)}|"
+            f"first={first_rowid}"
+        )
+
+    def record_review_failure(
+        self,
+        workspace_id: str,
+        *,
+        reason: str,
+        error: str,
+        action: str = "holistic_review_failed",
+        log_msg: str = "复盘失败，保留当前进度",
+        details: dict | None = None,
+        anchor: str | None = None,
+        at: str | None = None,
+    ) -> int:
+        """在复盘被拒或调用异常时递增当前停滞批次的连续失败计数（绝不静默推进游标）。"""
+        row = self._ensure_row(workspace_id)
+        if anchor is None:
+            snap = self.build_turn_snapshot(workspace_id)
+            st = self.get_state(workspace_id, snapshot=snap)
+            anchor = self._review_retry_anchor(st, self._valid_messages(workspace_id, snapshot=snap))
+        prev_anchor = str(row.get("review_retry_anchor") or "")
+        prev_count = int(row.get("review_retry_count") or 0)
+        next_count = (prev_count + 1) if prev_anchor == anchor else 1
+        stamp = at or self.store.now(workspace_id)
+        payload = {"reason": reason, "error": error, "retry_count": next_count, **(details or {})}
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE holistic_state SET review_retry_count=?, review_retry_anchor=? WHERE workspace_id=?",
+                (next_count, anchor, workspace_id),
+            )
+            self.store.log(db, workspace_id, None, action, log_msg, None, payload, stamp)
+        return next_count
+
     def should_review(
         self,
         workspace_id: str,
@@ -2045,13 +2117,20 @@ class HolisticEngine:
             return False, "no_messages"
         if force:
             return True, "manual"
+        retry_anchor = self._review_retry_anchor(state, valid_msgs)
+        if (
+            int(state.get("review_retry_count") or 0) >= MAX_REVIEW_RETRIES
+            and str(state.get("review_retry_anchor") or "") == retry_anchor
+        ):
+            return False, "retry_limit_reached"
         if state["dirty"] or corrected:
             return True, "dirty_rebuild"
+        progress_cursor = self._progress_cursor(state)
         tail_set = set(state.get("pending_tail_message_ids") or [])
-        unreviewed = [m for m in valid_msgs if m["rowid"] > state["last_reviewed_msg_rowid"] or m["id"] in tail_set]
+        unreviewed = [m for m in valid_msgs if m["rowid"] > progress_cursor or m["id"] in tail_set]
         if not unreviewed:
             return False, "up_to_date"
-        if state["batch_pending"]:
+        if state["batch_pending"] or state.get("rebuild_active"):
             return True, "next_batch"
         unreviewed_chars = sum(len(m["content"]) for m in unreviewed)
         available_recent = max(
@@ -2086,13 +2165,16 @@ class HolisticEngine:
 
     def _snapshot_guard_token(self, workspace_id: str) -> tuple:
         row = self.store.one(
-            "SELECT version, dirty, last_reviewed_msg_rowid FROM holistic_state WHERE workspace_id=?",
+            """SELECT version, dirty, last_reviewed_msg_rowid, rebuild_active, rebuild_cursor_rowid
+               FROM holistic_state WHERE workspace_id=?""",
             (workspace_id,),
         )
         return (
             int(row["version"]) if row else 0,
             int(row["dirty"]) if row else 0,
             int(row["last_reviewed_msg_rowid"]) if row else 0,
+            int(row["rebuild_active"]) if row and row.get("rebuild_active") is not None else 0,
+            int(row["rebuild_cursor_rowid"]) if row and row.get("rebuild_cursor_rowid") is not None else 0,
             self._invalidation_seq(workspace_id),
         )
 
@@ -2113,7 +2195,11 @@ class HolisticEngine:
 
         persisted_tail_ids = list(state.get("pending_tail_message_ids") or [])
         persisted_tail_set = set(persisted_tail_ids)
+        is_rebuild = False
+        rebuild_base_cursor = int(state.get("last_reviewed_msg_rowid") or 0)
         if state["dirty"]:
+            is_rebuild = True
+            rebuild_base_cursor = 0
             prior = {
                 "user_model": "",
                 "relationship_model": "",
@@ -2126,6 +2212,25 @@ class HolisticEngine:
             # v0.6.0/v0.7.0: 分批按时间顺序处理，且保持第 40/41 条成对问答不跨批拆散
             target_msgs, has_more_batches = _keep_qa_pair_batch(valid_msgs, REVIEW_BATCH_LIMIT)
             persisted_tail_ids = []
+        elif state.get("rebuild_active"):
+            is_rebuild = True
+            rebuild_base_cursor = int(state.get("rebuild_cursor_rowid") or 0)
+            prior = {
+                "user_model": state["user_model"],
+                "relationship_model": state["relationship_model"],
+                "self_model": state["self_model"],
+                "recent_digest": state["recent_digest"],
+                "evidence": state["evidence"],
+                "claims": state.get("all_claims") or [],
+                "structured_sections": list(state.get("structured_sections") or []),
+            }
+            remaining = [
+                m for m in valid_msgs
+                if m["rowid"] > rebuild_base_cursor or m["id"] in persisted_tail_set
+            ]
+            if not remaining:
+                return None
+            target_msgs, has_more_batches = _keep_qa_pair_batch(remaining, REVIEW_BATCH_LIMIT)
         else:
             prior = {
                 "user_model": state["user_model"],
@@ -2179,6 +2284,9 @@ class HolisticEngine:
             "target_msgs": target_msgs,
             "persisted_tail_ids": [mid for mid in persisted_tail_ids if any(m["id"] == mid for m in target_msgs)],
             "has_more_batches": has_more_batches,
+            "is_rebuild": is_rebuild,
+            "rebuild_base_cursor": rebuild_base_cursor,
+            "retry_anchor": self._review_retry_anchor(state, valid_msgs),
             "cards": cards,
             "enriched_cards": enriched_cards,
             "lifecycle_notices": [] if has_more_batches else self._recent_lifecycle_notices(workspace_id),
@@ -2215,12 +2323,44 @@ class HolisticEngine:
         # P0 FIX (Item C): ALWAYS verify quotes against LIVE current valid messages in SQLite,
         # never against a stale pre-flight snapshot that may contain deleted/retried messages!
         live_valid_msgs = self._valid_messages(workspace_id)
+        live_valid_ids = {m["id"] for m in live_valid_msgs}
         # A model may quote this batch or previous verified sources. Never
         # accept a future row just because it now exists at commit time.
         allowed_ids = {r["id"] for r in reviewed_msgs}
         allowed_ids.update(ev["message_id"] for ev in prior.get("evidence", []))
         msg_by_id = {m["id"]: m for m in live_valid_msgs if m["id"] in allowed_ids}
+        reviewed_rowid_by_id = {m["id"]: m["rowid"] for m in reviewed_msgs}
+        reviewed_idx_by_id = {m["id"]: i for i, m in enumerate(reviewed_msgs)}
+        reviewed_by_id = {m["id"]: m for m in reviewed_msgs}
+        pair_ids_by_msg_id: dict[str, set[str]] = {}
+        for pair in _group_qa_pairs(reviewed_msgs):
+            p_ids = {pm["id"] for pm in pair}
+            for pm in pair:
+                pair_ids_by_msg_id[pm["id"]] = p_ids
         at = self.store.now(workspace_id)
+        retry_anchor = prepared.get("retry_anchor")
+
+        def _reject_review(log_msg: str, error_code: str, details: dict | None = None) -> tuple[dict, list[str], str]:
+            self.record_review_failure(
+                workspace_id,
+                reason=reason,
+                error=error_code,
+                action="holistic_review_rejected",
+                log_msg=log_msg,
+                details=details,
+                anchor=retry_anchor,
+                at=at,
+            )
+            return self.get_state(workspace_id), warnings, "rejected"
+
+        malformed_fields = [str(f) for f in (getattr(output, "malformed_fields", None) or []) if str(f)]
+        if malformed_fields:
+            warnings.append(f"整体复盘返回包含畸形字段（{', '.join(malformed_fields[:4])}），已拒绝本次提交并保留原进度。")
+            return _reject_review(
+                "复盘返回含畸形字段",
+                "malformed_fields",
+                {"malformed_fields": malformed_fields[:10]},
+            )
 
         verified_evidence: list[dict] = []
         seen_ev: set[tuple[str, str, str, str]] = set()
@@ -2242,33 +2382,85 @@ class HolisticEngine:
                 "role": src["role"],
             }
 
-        # v0.6.0: 验证跨多轮归并经历提案（多条用户原话共享同一 event_id，不误计为多次独立强化）
-        verified_episodes: list[tuple[HolisticEpisodeProposal, list[dict]]] = []
-        episodes_attempted = len(output.episodes or [])
+        claim_audit = {
+            "added": [],
+            "updated": [],
+            "kept": [],
+            "retracted": [],
+            "dropped_invalid": [],
+            "replaced_out": [],
+            "cleared": [],
+            "pruned_cap": [],
+            "rejected_ops": [],
+        }
+
+        # v0.6.0/v0.7.1: 区分片段成员（message_ids）与事实证据（quotes）两种关联并严格核验
+        verified_episodes: list[tuple[HolisticEpisodeProposal, list[dict], list[str]]] = []
         for ep in (output.episodes or []):
+            if getattr(ep, "malformed_message_ids", 0) > 0:
+                warnings.append(f"复盘经历提案「{ep.key}」包含格式残缺的 message_ids，已拦截。")
+                claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "malformed_message_ids"})
+                continue
+            ep_mids = [str(x).strip() for x in (getattr(ep, "message_ids", None) or []) if str(x).strip()]
+            ep_mid_set: set[str] | None = None
+            if ep_mids:
+                if any(mid not in reviewed_idx_by_id or mid not in live_valid_ids for mid in ep_mids):
+                    warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 包含不存在或越批消息，已拦截。")
+                    claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_invalid_message_id"})
+                    continue
+                ep_idxs = [reviewed_idx_by_id[mid] for mid in ep_mids]
+                if len(set(ep_mids)) != len(ep_mids) or ep_idxs != sorted(ep_idxs):
+                    warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 存在重复或非时间有序，已拦截。")
+                    claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_unordered_message_ids"})
+                    continue
+                ep_sessions = {reviewed_by_id[mid]["session_id"] for mid in ep_mids}
+                if len(ep_sessions) != 1:
+                    warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 跨越多个会话，已拦截。")
+                    claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_cross_session"})
+                    continue
+                ep_sess = next(iter(ep_sessions))
+                expected_slice = [
+                    m["id"] for m in reviewed_msgs[ep_idxs[0] : ep_idxs[-1] + 1]
+                    if m["session_id"] == ep_sess
+                ]
+                if ep_mids != expected_slice:
+                    warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 在会话内不连续，已拦截。")
+                    claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_noncontiguous_segment"})
+                    continue
+                ep_mid_set = set(ep_mids)
+                if any(not pair_ids_by_msg_id.get(mid, {mid}).issubset(ep_mid_set) for mid in ep_mids):
+                    warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 拆散了成对问答，已拦截。")
+                    claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_incomplete_qa_pair"})
+                    continue
             if getattr(ep, "malformed_quotes", 0) > 0 or not ep.quotes:
                 warnings.append(f"复盘经历提案「{ep.key}」缺少有效原话引文或引文格式残缺，已拦截。")
+                claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "missing_or_malformed_quotes"})
                 continue
             ok_ep_quotes: list[dict] = []
             ep_failed = False
             for qref in ep.quotes:
+                if ep_mid_set is not None and qref.message_id not in ep_mid_set:
+                    warnings.append(f"复盘经历提案「{ep.key}」的事实引文不属于声明的 message_ids 范围，已拦截。")
+                    claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_quote_outside_segment"})
+                    ep_failed = True
+                    continue
                 checked = verify_quote("episode", qref.message_id, qref.quote)
                 if checked:
                     ok_ep_quotes.append(checked)
                 else:
                     ep_failed = True
             if ep_failed or not ok_ep_quotes:
-                warnings.append(f"复盘经历提案「{ep.key}」含未通过实时核验的引文，整条已拦截。")
+                warnings.append(f"复盘经历提案「{ep.key}」含未通过实时核验的引文或片段范围冲突，整条已拦截。")
                 continue
-            verified_episodes.append((ep, ok_ep_quotes))
+            verified_episodes.append((ep, ok_ep_quotes, ep_mids))
 
         # Only verified updates, explicit retracts, and explicit clears/replaces can change a section.
-        # Strict operation semantics (v0.6.4):
+        # Strict operation semantics (v0.6.4 + v0.7.1 unified plan validation):
         # - add: server allocates new claim_id; colliding claim_id rejected; never fuzzy-overwrites distinct facts.
         # - update: must hit an existing valid claim_id in the same workspace & section (never becomes add).
         # - keep: must hit an existing valid claim_id and must not alter text.
-        # - retract / retract_claim_ids: highest priority, never resurrected by concurrent update/keep in same batch.
-        # - structured sections stay empty when last claim is retracted (never resurrected from legacy text).
+        # - retract / retract_claim_ids: highest priority, blocks both explicit ID and idless same-text+same-source re-add.
+        # - replace_sections: validated as an atomic section plan first; any invalid/conflict/empty replacement preserves original section.
         clears = set(output.clear_sections)
         replace_secs = set(getattr(output, "replace_sections", None) or [])
         raw_retract_ids = {str(cid).strip() for cid in (getattr(output, "retract_claim_ids", None) or []) if str(cid).strip()}
@@ -2294,18 +2486,6 @@ class HolisticEngine:
             if isinstance(pc, dict) and str(pc.get("claim_id") or "").strip()
         }
 
-        claim_audit = {
-            "added": [],
-            "updated": [],
-            "kept": [],
-            "retracted": [],
-            "dropped_invalid": [],
-            "replaced_out": [],
-            "cleared": [],
-            "pruned_cap": [],
-            "rejected_ops": [],
-        }
-
         retract_ids: set[str] = set()
         retracted_secs_touched: set[str] = set()
         for rcid in raw_retract_ids:
@@ -2320,6 +2500,7 @@ class HolisticEngine:
         updates: dict[str, str] = {}
         fresh: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
         fresh_claims_by_sec: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
+        pre_section_errors: dict[str, list[str]] = {name: [] for name in BLOCK_CAPS}
         if output.claims:
             for claim in output.claims:
                 sec, text = claim.section, claim.text.strip()
@@ -2329,17 +2510,21 @@ class HolisticEngine:
                 if malformed_op:
                     warnings.append(f"整体复盘拦截了未知操作 op={malformed_op} 的 {sec} 条目。")
                     claim_audit["rejected_ops"].append({"op": malformed_op, "claim_id": req_cid, "reason": "unknown_op"})
+                    pre_section_errors[sec].append("unknown_op")
                     continue
                 if op == "retract":
                     if not req_cid:
                         warnings.append(f"整体复盘拦截了缺少 claim_id 的撤回操作（{sec}）。")
                         claim_audit["rejected_ops"].append({"op": "retract", "claim_id": "", "reason": "missing_claim_id"})
+                        pre_section_errors[sec].append("missing_claim_id")
                     elif req_cid not in all_prior_cids:
                         warnings.append(f"整体复盘忽略了未知撤回目标 claim_id={req_cid}。")
                         claim_audit["rejected_ops"].append({"op": "retract", "claim_id": req_cid, "reason": "unknown_claim_id"})
+                        pre_section_errors[sec].append("unknown_claim_id")
                     elif prior_cid_to_sec.get(req_cid) != sec:
                         warnings.append(f"整体复盘拦截了跨分栏撤回操作 claim_id={req_cid}。")
                         claim_audit["rejected_ops"].append({"op": "retract", "claim_id": req_cid, "reason": "section_mismatch"})
+                        pre_section_errors[sec].append("section_mismatch")
                     else:
                         retract_ids.add(req_cid)
                         retracted_secs_touched.add(sec)
@@ -2347,11 +2532,13 @@ class HolisticEngine:
                 if not text or claim.malformed_quotes or not claim.quotes:
                     warnings.append(f"整体复盘拦截了 1 条缺少依据或含格式残缺引文的 {sec} 判断。")
                     claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "missing_or_malformed_quotes"})
+                    pre_section_errors[sec].append("missing_or_malformed_quotes")
                     continue
                 quotes = [verify_quote(sec, item.message_id, item.quote) for item in claim.quotes]
                 if not all(quotes):
                     warnings.append(f"整体复盘拦截了 1 条含不合格引文的 {sec} 判断。")
                     claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "quote_verification_failed"})
+                    pre_section_errors[sec].append("quote_verification_failed")
                     continue
                 scope = claim.scope.strip()
                 explicit_cids = [cid for cid in claim.card_ids if cid in eligible_ids]
@@ -2423,6 +2610,7 @@ class HolisticEngine:
         previous = prior.get("evidence") or []
         final_claims: list[dict] = []
         final_structured_secs: set[str] = set(prior_structured_secs)
+        committed_claim_rowids: list[int] = []
 
         def _claim_quote_sigs(item: dict) -> frozenset[tuple[str, str]]:
             return frozenset(
@@ -2501,7 +2689,198 @@ class HolisticEngine:
                     return idx
             return -1
 
-        any_structured_mutation = bool(clears or retract_ids or replace_secs)
+        def _plan_section_claims(
+            sec: str,
+            valid_prior_sec: list[dict],
+            incoming: list[dict],
+            retracted_prior_sec: list[dict],
+            *,
+            is_replace: bool,
+        ) -> tuple[list[dict], bool]:
+            """统一校验并生成单栏变更计划（增量与整栏替换共用同一套操作规则），验证通过后再提交。"""
+            sec_errors: list[str] = list(pre_section_errors[sec])
+            sec_added: list[str] = []
+            sec_updated: list[str] = []
+            sec_kept: list[str] = []
+            sec_replaced_out: list[str] = []
+            sec_mutated = False
+            sec_touched_rowids: list[int] = []
+
+            if is_replace and not incoming:
+                sec_errors.append("empty_replace_section")
+                warnings.append(f"整体复盘整栏替换 {sec} 缺少有效替换条目，清空请使用 clear_sections，已保留原栏。")
+                claim_audit["rejected_ops"].append({"op": "replace_section", "claim_id": "", "reason": "empty_replace_section"})
+
+            # 同一批次内对同一 claim_id 的多次冲突操作拦截（保留原条目，不按先后静默覆盖）
+            by_req_cid: dict[str, list[dict]] = {}
+            for fc in incoming:
+                rc = str(fc.get("claim_id") or "").strip()
+                if rc:
+                    by_req_cid.setdefault(rc, []).append(fc)
+            conflicted_cids: set[str] = set()
+            for rc, items in by_req_cid.items():
+                if len(items) < 2:
+                    continue
+                sigs = {
+                    (it.get("op", ""), normalized(it.get("text", "")), it.get("scope", ""), _claim_quote_sigs(it))
+                    for it in items
+                }
+                if len(sigs) > 1 or any(it.get("op") == "add" for it in items):
+                    conflicted_cids.add(rc)
+                    sec_errors.append("conflicting_target_ops")
+                    warnings.append(f"整体复盘拦截了针对同一条目 {rc} 的多次冲突操作，保留原条目不变。")
+                    claim_audit["rejected_ops"].append({"op": "conflict", "claim_id": rc, "reason": "conflicting_target_ops"})
+
+            planned: list[dict] = [] if is_replace else list(valid_prior_sec)
+            matched_prior_ids: set[str] = set()
+            seen_dedup_cids: set[str] = set()
+
+            for fc in incoming:
+                op = fc.get("op", "")
+                req_cid = str(fc.get("claim_id") or "").strip()
+                if req_cid and req_cid in conflicted_cids:
+                    continue
+                if req_cid and req_cid in seen_dedup_cids:
+                    continue
+                if req_cid and req_cid in retract_ids:
+                    sec_errors.append("retracted_in_batch")
+                    warnings.append(f"整体复盘拒绝了针对同批已撤回条目 {req_cid} 的 {op or '写入'} 操作，撤回优先。")
+                    claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
+                    continue
+                # 撤回优先级覆盖同批相同正文与相同来源的无 ID 重加，不误伤同句另一独立事实
+                if op in {"add", ""} and any(_is_exact_same_claim(rpc, fc) for rpc in retracted_prior_sec):
+                    sec_errors.append("retracted_in_batch")
+                    warnings.append(f"整体复盘拒绝了同批重新加回已撤回条目的 {op or '写入'} 操作（相同正文与来源），撤回优先。")
+                    claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
+                    continue
+
+                if op == "add":
+                    if req_cid and (req_cid in all_prior_cids or _find_by_claim_id(planned, req_cid) != -1):
+                        sec_errors.append("duplicate_claim_id")
+                        warnings.append(f"整体复盘拒绝了新增撞号操作 claim_id={req_cid}，保留原条目不变。")
+                        claim_audit["rejected_ops"].append({"op": "add", "claim_id": req_cid, "reason": "duplicate_claim_id"})
+                        continue
+                    dup_idx = _find_exact_idx(planned, fc)
+                    if dup_idx != -1:
+                        old_cid = planned[dup_idx]["claim_id"]
+                        matched_prior_ids.add(old_cid)
+                        sec_kept.append(old_cid)
+                        continue
+                    new_cid = f"clm_{uid()[:10]}"
+                    planned.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
+                    matched_prior_ids.add(new_cid)
+                    sec_added.append(new_cid)
+                    sec_mutated = True
+                    sec_touched_rowids.extend(reviewed_rowid_by_id.get(q["message_id"], 0) for q in fc["quotes"])
+                elif op == "update":
+                    if not req_cid:
+                        sec_errors.append("missing_claim_id")
+                        warnings.append(f"整体复盘拒绝了缺少 claim_id 的更新操作（{sec}）。")
+                        claim_audit["rejected_ops"].append({"op": "update", "claim_id": "", "reason": "missing_claim_id"})
+                        continue
+                    p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
+                    if p_idx == -1:
+                        sec_errors.append("unknown_or_cross_section_target")
+                        warnings.append(f"整体复盘拒绝了未知或跨分栏目标的更新操作 claim_id={req_cid}。")
+                        claim_audit["rejected_ops"].append({"op": "update", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                        continue
+                    seen_dedup_cids.add(req_cid)
+                    old_cid = valid_prior_sec[p_idx]["claim_id"]
+                    updated_item = _clean_stored_claim({**fc, "claim_id": old_cid})
+                    if is_replace:
+                        planned.append(updated_item)
+                    else:
+                        planned[_find_by_claim_id(planned, old_cid)] = updated_item
+                    matched_prior_ids.add(old_cid)
+                    sec_updated.append(old_cid)
+                    sec_mutated = True
+                    sec_touched_rowids.extend(reviewed_rowid_by_id.get(q["message_id"], 0) for q in fc["quotes"])
+                elif op == "keep":
+                    if not req_cid:
+                        sec_errors.append("missing_claim_id")
+                        warnings.append(f"整体复盘拒绝了缺少 claim_id 的保留操作（{sec}）。")
+                        claim_audit["rejected_ops"].append({"op": "keep", "claim_id": "", "reason": "missing_claim_id"})
+                        continue
+                    p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
+                    if p_idx == -1:
+                        sec_errors.append("unknown_or_cross_section_target")
+                        warnings.append(f"整体复盘拒绝了未知或跨分栏目标的保留操作 claim_id={req_cid}。")
+                        claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                        continue
+                    seen_dedup_cids.add(req_cid)
+                    if normalized(fc["text"]) != normalized(valid_prior_sec[p_idx]["text"]):
+                        sec_errors.append("keep_cannot_modify_text")
+                        warnings.append(f"整体复盘拒绝了携带改文的保留操作 claim_id={req_cid}，保留原条目不变。")
+                        claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "keep_cannot_modify_text"})
+                        continue
+                    old_cid = valid_prior_sec[p_idx]["claim_id"]
+                    if is_replace:
+                        planned.append(valid_prior_sec[p_idx])
+                    matched_prior_ids.add(old_cid)
+                    sec_kept.append(old_cid)
+                else:
+                    # 兼容无 op 的旧结构化格式：带 claim_id 必须精准命中；无 claim_id 仅按完全一致去重，禁止模糊覆盖
+                    if req_cid:
+                        p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
+                        if p_idx == -1:
+                            sec_errors.append("unknown_or_cross_section_target")
+                            warnings.append(f"整体复盘拒绝了未知或跨分栏目标 claim_id={req_cid}。")
+                            claim_audit["rejected_ops"].append({"op": "legacy", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                            continue
+                        seen_dedup_cids.add(req_cid)
+                        old_cid = valid_prior_sec[p_idx]["claim_id"]
+                        updated_item = _clean_stored_claim({**fc, "claim_id": old_cid})
+                        if is_replace:
+                            planned.append(updated_item)
+                        else:
+                            planned[_find_by_claim_id(planned, old_cid)] = updated_item
+                        matched_prior_ids.add(old_cid)
+                        sec_updated.append(old_cid)
+                        sec_mutated = True
+                        sec_touched_rowids.extend(reviewed_rowid_by_id.get(q["message_id"], 0) for q in fc["quotes"])
+                    else:
+                        prior_idx = _find_exact_idx(valid_prior_sec, fc) if is_replace else _find_exact_idx(planned, fc)
+                        if prior_idx != -1:
+                            src_item = valid_prior_sec[prior_idx] if is_replace else planned[prior_idx]
+                            old_cid = src_item["claim_id"]
+                            if is_replace and _find_by_claim_id(planned, old_cid) == -1:
+                                planned.append(src_item)
+                            matched_prior_ids.add(old_cid)
+                            sec_kept.append(old_cid)
+                        elif _find_exact_idx(planned, fc) == -1:
+                            new_cid = f"clm_{uid()[:10]}"
+                            planned.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
+                            matched_prior_ids.add(new_cid)
+                            sec_added.append(new_cid)
+                            sec_mutated = True
+                            sec_touched_rowids.extend(reviewed_rowid_by_id.get(q["message_id"], 0) for q in fc["quotes"])
+
+            if is_replace:
+                if sec_errors or not planned:
+                    warnings.append(f"整体复盘整栏替换 {sec} 存在非法目标、冲突或缺漏，已中止替换并保留原栏。")
+                    claim_audit["rejected_ops"].append({"op": "replace_section", "claim_id": sec, "reason": "replace_plan_invalid"})
+                    for vp in valid_prior_sec:
+                        claim_audit["kept"].append(vp["claim_id"])
+                    return list(valid_prior_sec), False
+                for vp in valid_prior_sec:
+                    if vp["claim_id"] not in matched_prior_ids:
+                        sec_replaced_out.append(vp["claim_id"])
+                if sec_replaced_out:
+                    sec_mutated = True
+            else:
+                for vp in valid_prior_sec:
+                    if vp["claim_id"] not in matched_prior_ids:
+                        sec_kept.append(vp["claim_id"])
+
+            claim_audit["added"].extend(sec_added)
+            claim_audit["updated"].extend(sec_updated)
+            claim_audit["kept"].extend(sec_kept)
+            claim_audit["replaced_out"].extend(sec_replaced_out)
+            committed_claim_rowids.extend(r for r in sec_touched_rowids if r > 0)
+            return planned, sec_mutated
+
+        # 声明 replace_sections 本身绝不算核验成功；仅实际通过校验的变更才计入 any_structured_mutation
+        any_structured_mutation = bool(clears or retract_ids)
 
         for sec in blocks:
             if write_mode == "candidate_b" and sec == "recent_digest":
@@ -2533,23 +2912,23 @@ class HolisticEngine:
                 or sec_prior_raw
                 or fresh_claims_by_sec[sec]
                 or sec in clears
-                or sec in replace_secs
                 or sec in retracted_secs_touched
             )
-            if sec_is_structured:
-                final_structured_secs.add(sec)
 
             if sec in clears:
+                final_structured_secs.add(sec)
                 for pc in sec_prior_raw:
                     if pc.get("claim_id"):
                         claim_audit["cleared"].append(pc["claim_id"])
                 continue
 
             valid_prior_sec: list[dict] = []
+            retracted_prior_sec: list[dict] = []
             for pc in sec_prior_raw:
                 pcid = str(pc.get("claim_id") or "").strip()
                 if pcid and pcid in retract_ids:
                     claim_audit["retracted"].append(pcid)
+                    retracted_prior_sec.append(pc)
                     continue
                 verified_pc = _verify_prior_claim(sec, pc)
                 if verified_pc is None:
@@ -2558,172 +2937,19 @@ class HolisticEngine:
                     continue
                 valid_prior_sec.append(verified_pc)
 
-            if fresh_claims_by_sec[sec]:
-                if sec in replace_secs:
-                    merged_sec: list[dict] = []
-                    matched_prior_ids: set[str] = set()
-                    for fc in fresh_claims_by_sec[sec]:
-                        op = fc.get("op", "")
-                        req_cid = str(fc.get("claim_id") or "").strip()
-                        if req_cid and req_cid in retract_ids:
-                            warnings.append(f"整体复盘拒绝了针对同批已撤回条目 {req_cid} 的 {op or '写入'} 操作。")
-                            claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
-                            continue
-                        if op == "add":
-                            if req_cid and (req_cid in all_prior_cids or _find_by_claim_id(merged_sec, req_cid) != -1):
-                                warnings.append(f"整体复盘拒绝了新增撞号操作 claim_id={req_cid}。")
-                                claim_audit["rejected_ops"].append({"op": "add", "claim_id": req_cid, "reason": "duplicate_claim_id"})
-                                continue
-                            if _find_exact_idx(merged_sec, fc) != -1:
-                                continue
-                            new_cid = f"clm_{uid()[:10]}"
-                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
-                            claim_audit["added"].append(new_cid)
-                            any_structured_mutation = True
-                            continue
-                        if op == "update":
-                            p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
-                            if p_idx == -1:
-                                warnings.append(f"整体复盘拒绝了未知或跨栏目标的更新操作 claim_id={req_cid or '(空)'}。")
-                                claim_audit["rejected_ops"].append({"op": "update", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
-                                continue
-                            old_cid = valid_prior_sec[p_idx]["claim_id"]
-                            matched_prior_ids.add(old_cid)
-                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": old_cid}))
-                            claim_audit["updated"].append(old_cid)
-                            any_structured_mutation = True
-                            continue
-                        if op == "keep":
-                            p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
-                            if p_idx == -1:
-                                warnings.append(f"整体复盘拒绝了未知目标的保留操作 claim_id={req_cid or '(空)'}。")
-                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "unknown_target"})
-                                continue
-                            if normalized(fc["text"]) != normalized(valid_prior_sec[p_idx]["text"]):
-                                warnings.append(f"整体复盘拒绝了携带改文的保留操作 claim_id={req_cid}，保留原条目不变。")
-                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "keep_cannot_modify_text"})
-                                matched_prior_ids.add(req_cid)
-                                merged_sec.append(valid_prior_sec[p_idx])
-                                claim_audit["kept"].append(req_cid)
-                                continue
-                            matched_prior_ids.add(req_cid)
-                            merged_sec.append(valid_prior_sec[p_idx])
-                            claim_audit["kept"].append(req_cid)
-                            continue
-                        # Legacy op == "" inside replace_sections
-                        if req_cid:
-                            p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
-                            if p_idx == -1:
-                                warnings.append(f"整体复盘拒绝了未知目标 claim_id={req_cid}。")
-                                claim_audit["rejected_ops"].append({"op": "legacy", "claim_id": req_cid, "reason": "unknown_target"})
-                                continue
-                            old_cid = valid_prior_sec[p_idx]["claim_id"]
-                            matched_prior_ids.add(old_cid)
-                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": old_cid}))
-                            claim_audit["updated"].append(old_cid)
-                            any_structured_mutation = True
-                        else:
-                            p_idx = _find_exact_idx(valid_prior_sec, fc)
-                            if p_idx != -1:
-                                old_cid = valid_prior_sec[p_idx]["claim_id"]
-                                matched_prior_ids.add(old_cid)
-                                merged_sec.append(_clean_stored_claim({**fc, "claim_id": old_cid}))
-                                claim_audit["kept"].append(old_cid)
-                            elif _find_exact_idx(merged_sec, fc) == -1:
-                                new_cid = f"clm_{uid()[:10]}"
-                                merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
-                                claim_audit["added"].append(new_cid)
-                                any_structured_mutation = True
-                    for vp in valid_prior_sec:
-                        if vp["claim_id"] not in matched_prior_ids:
-                            claim_audit["replaced_out"].append(vp["claim_id"])
-                else:
-                    # 默认安全增量模式：严格按 op 与独立 claim_id 处理，禁止按字面相似度覆盖独立事实
-                    merged_sec = list(valid_prior_sec)
-                    touched_ids: set[str] = set()
-                    for fc in fresh_claims_by_sec[sec]:
-                        op = fc.get("op", "")
-                        req_cid = str(fc.get("claim_id") or "").strip()
-                        if req_cid and req_cid in retract_ids:
-                            warnings.append(f"整体复盘拒绝了针对同批已撤回条目 {req_cid} 的 {op or '写入'} 操作，撤回优先。")
-                            claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
-                            continue
-                        if op == "add":
-                            if req_cid and (req_cid in all_prior_cids or _find_by_claim_id(merged_sec, req_cid) != -1):
-                                warnings.append(f"整体复盘拒绝了新增撞号操作 claim_id={req_cid}，保留原条目不变。")
-                                claim_audit["rejected_ops"].append({"op": "add", "claim_id": req_cid, "reason": "duplicate_claim_id"})
-                                continue
-                            dup_idx = _find_exact_idx(merged_sec, fc)
-                            if dup_idx != -1:
-                                # 同一条事实与原话的幂等重试：不生成重复副本
-                                touched_ids.add(merged_sec[dup_idx]["claim_id"])
-                                claim_audit["kept"].append(merged_sec[dup_idx]["claim_id"])
-                                continue
-                            new_cid = f"clm_{uid()[:10]}"
-                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
-                            touched_ids.add(new_cid)
-                            claim_audit["added"].append(new_cid)
-                            any_structured_mutation = True
-                        elif op == "update":
-                            if not req_cid:
-                                warnings.append(f"整体复盘拒绝了缺少 claim_id 的更新操作（{sec}）。")
-                                claim_audit["rejected_ops"].append({"op": "update", "claim_id": "", "reason": "missing_claim_id"})
-                                continue
-                            m_idx = _find_by_claim_id(merged_sec, req_cid)
-                            if m_idx == -1:
-                                warnings.append(f"整体复盘拒绝了未知或跨分栏目标的更新操作 claim_id={req_cid}。")
-                                claim_audit["rejected_ops"].append({"op": "update", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
-                                continue
-                            old_cid = merged_sec[m_idx]["claim_id"]
-                            merged_sec[m_idx] = _clean_stored_claim({**fc, "claim_id": old_cid})
-                            touched_ids.add(old_cid)
-                            claim_audit["updated"].append(old_cid)
-                            any_structured_mutation = True
-                        elif op == "keep":
-                            if not req_cid:
-                                warnings.append(f"整体复盘拒绝了缺少 claim_id 的保留操作（{sec}）。")
-                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": "", "reason": "missing_claim_id"})
-                                continue
-                            m_idx = _find_by_claim_id(merged_sec, req_cid)
-                            if m_idx == -1:
-                                warnings.append(f"整体复盘拒绝了未知或跨分栏目标的保留操作 claim_id={req_cid}。")
-                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
-                                continue
-                            if normalized(fc["text"]) != normalized(merged_sec[m_idx]["text"]):
-                                warnings.append(f"整体复盘拒绝了携带改文的保留操作 claim_id={req_cid}，保留原条目不变。")
-                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "keep_cannot_modify_text"})
-                                continue
-                            touched_ids.add(req_cid)
-                            claim_audit["kept"].append(req_cid)
-                        else:
-                            # 兼容无 op 的旧结构化格式：带 claim_id 必须精准命中；无 claim_id 仅按完全一致去重，禁止模糊覆盖
-                            if req_cid:
-                                m_idx = _find_by_claim_id(merged_sec, req_cid)
-                                if m_idx == -1:
-                                    warnings.append(f"整体复盘拒绝了未知或跨分栏目标 claim_id={req_cid}。")
-                                    claim_audit["rejected_ops"].append({"op": "legacy", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
-                                    continue
-                                old_cid = merged_sec[m_idx]["claim_id"]
-                                merged_sec[m_idx] = _clean_stored_claim({**fc, "claim_id": old_cid})
-                                touched_ids.add(old_cid)
-                                claim_audit["updated"].append(old_cid)
-                                any_structured_mutation = True
-                            else:
-                                dup_idx = _find_exact_idx(merged_sec, fc)
-                                if dup_idx != -1:
-                                    old_cid = merged_sec[dup_idx]["claim_id"]
-                                    touched_ids.add(old_cid)
-                                    claim_audit["kept"].append(old_cid)
-                                else:
-                                    new_cid = f"clm_{uid()[:10]}"
-                                    merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
-                                    touched_ids.add(new_cid)
-                                    claim_audit["added"].append(new_cid)
-                                    any_structured_mutation = True
-                    for vp in valid_prior_sec:
-                        if vp["claim_id"] not in touched_ids:
-                            claim_audit["kept"].append(vp["claim_id"])
-
+            if fresh_claims_by_sec[sec] or sec in replace_secs:
+                merged_sec, sec_mutated = _plan_section_claims(
+                    sec,
+                    valid_prior_sec,
+                    fresh_claims_by_sec[sec],
+                    retracted_prior_sec,
+                    is_replace=(sec in replace_secs),
+                )
+                if sec_mutated:
+                    any_structured_mutation = True
+                    sec_is_structured = True
+                if sec_is_structured:
+                    final_structured_secs.add(sec)
                 if len(merged_sec) > MAX_CLAIMS_PER_SECTION:
                     pruned = merged_sec[:-MAX_CLAIMS_PER_SECTION]
                     merged_sec = merged_sec[-MAX_CLAIMS_PER_SECTION:]
@@ -2747,6 +2973,8 @@ class HolisticEngine:
                 blocks[sec] = updates[sec]
                 evidence = fresh[sec]
             elif valid_prior_sec:
+                if sec_is_structured:
+                    final_structured_secs.add(sec)
                 for vp in valid_prior_sec:
                     claim_audit["kept"].append(vp["claim_id"])
                 final_claims.extend(valid_prior_sec)
@@ -2764,6 +2992,7 @@ class HolisticEngine:
                     for q in kc["quotes"]
                 ]
             elif sec_is_structured:
+                final_structured_secs.add(sec)
                 # 已启用结构化条目的分栏（如最后一条刚被撤回）：空就是空，绝不再从旧纯文本列复活
                 blocks[sec] = ""
                 evidence = []
@@ -2780,13 +3009,69 @@ class HolisticEngine:
                     seen_ev.add(sig)
                     verified_evidence.append(ev)
 
+        # v0.7.1: 严格校验待续尾段（pending_tail_message_ids）
+        # 非法 ID、非连续、非后缀、拆散成对问答、与已完成片段/认识冲突、超出上限或收尾期留尾段 -> 一律拒绝并保留原进度！
+        max_completed_rowid = max(committed_claim_rowids, default=0)
+        for _, eqs, ep_mids in verified_episodes:
+            for q in eqs:
+                max_completed_rowid = max(max_completed_rowid, reviewed_rowid_by_id.get(q["message_id"], 0))
+            for mid in ep_mids:
+                max_completed_rowid = max(max_completed_rowid, reviewed_rowid_by_id.get(mid, 0))
+
+        raw_tail_req = [
+            str(mid).strip()
+            for mid in (getattr(output, "pending_tail_message_ids", None) or [])
+            if str(mid).strip()
+        ]
+        next_tail_msgs: list[dict] = []
+        if raw_tail_req:
+            tail_error = ""
+            tail_warn = ""
+            if reason in FINALIZE_REVIEW_REASONS:
+                tail_error = "finalize_forbids_pending_tail"
+                tail_warn = f"本次复盘（{reason}）要求完整收尾，不允许保留待续尾段，已拒绝提交并保留原进度。"
+            elif any(mid not in reviewed_idx_by_id or mid not in live_valid_ids for mid in raw_tail_req):
+                tail_error = "invalid_pending_tail_id"
+                tail_warn = "待续尾段包含不存在、已排除或跨批消息 ID，已拒绝本次提交并保留原进度。"
+            else:
+                tail_idxs = [reviewed_idx_by_id[mid] for mid in raw_tail_req]
+                if (
+                    len(set(raw_tail_req)) != len(raw_tail_req)
+                    or tail_idxs != sorted(tail_idxs)
+                    or tail_idxs != list(range(tail_idxs[0], len(reviewed_msgs)))
+                ):
+                    tail_error = "noncontiguous_or_non_suffix_pending_tail"
+                    tail_warn = "待续尾段不是本批末尾有序连续后缀，已拒绝本次提交并保留原进度。"
+                elif tail_idxs[0] > 0 and _is_same_qa_pair(reviewed_msgs[tail_idxs[0] - 1], reviewed_msgs[tail_idxs[0]]):
+                    tail_error = "pending_tail_splits_qa_pair"
+                    tail_warn = "待续尾段起点拆散了成对问答，已拒绝本次提交并保留原进度。"
+                elif reviewed_msgs[tail_idxs[0]]["rowid"] <= max_completed_rowid:
+                    tail_error = "pending_tail_conflicts_completed"
+                    tail_warn = "待续尾段与本批已完成片段或认识冲突，已拒绝本次提交并保留原进度。"
+                elif len(raw_tail_req) > MAX_PENDING_TAIL_MESSAGES:
+                    tail_error = "pending_tail_exceeds_limit"
+                    tail_warn = f"待续尾段（{len(raw_tail_req)} 条）超出单批上限（{MAX_PENDING_TAIL_MESSAGES} 条），已拒绝提交并保留全部前部待整理消息。"
+                elif len(raw_tail_req) >= len(reviewed_msgs):
+                    tail_error = "pending_tail_full_batch"
+                    tail_warn = "待续尾段覆盖了整批消息且未产生任何已完成进度，已拒绝本次提交并保留原进度。"
+                else:
+                    next_tail_msgs = [reviewed_msgs[i] for i in tail_idxs]
+            if tail_error:
+                warnings.append(tail_warn)
+                claim_audit["rejected_ops"].append({"op": "pending_tail", "claim_id": "", "reason": tail_error})
+                return _reject_review(
+                    f"待续尾段核验未通过（{tail_error}）",
+                    tail_error,
+                    {"rejected_ops": claim_audit["rejected_ops"][:10]},
+                )
+
         if warnings and not (any_structured_mutation or updates or verified_episodes or clears or retract_ids):
             warnings.append("本次复盘没有通过核验的有效变更，保留当前有效状态和待复盘消息。")
-            with self.store.connect() as db:
-                self.store.log(db, workspace_id, None, "holistic_review_rejected",
-                               "操作或引文核验未通过", None,
-                               {"reason": reason, "rejected_ops": claim_audit["rejected_ops"][:10]}, at)
-            return self.get_state(workspace_id), warnings, "rejected"
+            return _reject_review(
+                "操作或引文核验未通过",
+                "validation_failed",
+                {"rejected_ops": claim_audit["rejected_ops"][:10]},
+            )
 
         final_claims = _assign_claim_ids(final_claims)
         kept_prior = (
@@ -2794,77 +3079,53 @@ class HolisticEngine:
             and all(blocks[k] == prior.get(k, "") for k in blocks)
         )
 
-        # v0.6.0/v0.7.0: 计算已完结游标与持久化待续尾段（pending_tail_message_ids）
-        # 待续尾段必须严格为本批末尾连续后缀且位于已完结经历之后，并受 MAX_PENDING_TAIL_MESSAGES 封顶防止永久卡批
-        live_valid_ids = {m["id"] for m in live_valid_msgs}
-        reviewed_rowid_by_id = {m["id"]: m["rowid"] for m in reviewed_msgs}
-        max_ep_rowid = 0
-        for _, eqs in verified_episodes:
-            for q in eqs:
-                r_id = reviewed_rowid_by_id.get(q["message_id"], 0)
-                if r_id > max_ep_rowid:
-                    max_ep_rowid = r_id
-        raw_tail_req = [
-            str(mid).strip()
-            for mid in (getattr(output, "pending_tail_message_ids", None) or [])
-            if str(mid).strip()
-        ]
-        valid_tail_req = {
-            mid for mid in raw_tail_req
-            if mid in reviewed_rowid_by_id and mid in live_valid_ids and reviewed_rowid_by_id[mid] > max_ep_rowid
-        }
-        next_tail_msgs: list[dict] = []
-        if valid_tail_req:
-            tail_start = next(
-                (i for i, m in enumerate(reviewed_msgs) if m["id"] in valid_tail_req),
-                len(reviewed_msgs),
-            )
-            # 保持成对问答完整：不在待续段起点留下落单助手回复
-            if tail_start < len(reviewed_msgs) and reviewed_msgs[tail_start].get("role") == "assistant":
-                if tail_start > 0 and reviewed_msgs[tail_start - 1].get("role") == "user":
-                    prev_m = reviewed_msgs[tail_start - 1]
-                    cur_m = reviewed_msgs[tail_start]
-                    same_pair = (
-                        prev_m.get("session_id") == cur_m.get("session_id")
-                        and (prev_m.get("request_id") == cur_m.get("request_id") or not prev_m.get("request_id"))
-                    )
-                    if same_pair and prev_m["rowid"] > max_ep_rowid:
-                        tail_start -= 1
-                    else:
-                        tail_start += 1
-            candidate_tail = [m for m in reviewed_msgs[tail_start:] if m["id"] in live_valid_ids]
-            # 超长尾段保护：超过 MAX_PENDING_TAIL_MESSAGES 或仍有后续批次待处理且整批均被推迟时，强制收口前部确保游标前进
-            if len(candidate_tail) > MAX_PENDING_TAIL_MESSAGES or (
-                prepared["has_more_batches"] and len(candidate_tail) >= len(reviewed_msgs)
-            ):
-                candidate_tail = candidate_tail[-MAX_PENDING_TAIL_MESSAGES:]
-                while len(candidate_tail) > 1 and candidate_tail[0].get("role") == "assistant":
-                    candidate_tail = candidate_tail[1:]
-                warnings.append("待续尾段超出上限，已自动收口较早轮次以保持整理进度。")
-            next_tail_msgs = candidate_tail
-
         next_tail_ids = [m["id"] for m in next_tail_msgs]
         next_tail_set = set(next_tail_ids)
         completed_msgs = [m for m in reviewed_msgs if m["id"] not in next_tail_set]
         prev_last_rowid = int(state.get("last_reviewed_msg_rowid") or 0)
-        if completed_msgs:
-            max_rowid = max(prev_last_rowid, max(m["rowid"] for m in completed_msgs))
+        is_rebuild = bool(prepared.get("is_rebuild"))
+        completed_max_rowid = max(m["rowid"] for m in completed_msgs) if completed_msgs else (
+            int(prepared.get("rebuild_base_cursor") or 0) if is_rebuild else prev_last_rowid
+        )
+
+        if is_rebuild:
+            new_rebuild_cursor = max(int(prepared.get("rebuild_base_cursor") or 0), completed_max_rowid)
+            has_more_rebuild = (
+                any(m["rowid"] > new_rebuild_cursor for m in live_valid_msgs)
+                or bool(next_tail_set)
+            )
+            if has_more_rebuild:
+                next_rebuild_active = 1
+                next_rebuild_cursor = new_rebuild_cursor
+                next_last_rowid = prev_last_rowid
+                batch_pending = 1
+            else:
+                next_rebuild_active = 0
+                next_rebuild_cursor = 0
+                next_last_rowid = new_rebuild_cursor
+                batch_pending = 0
+            effective_cursor = next_rebuild_cursor if next_rebuild_active else next_last_rowid
         else:
-            max_rowid = prev_last_rowid
+            next_rebuild_active = 0
+            next_rebuild_cursor = 0
+            next_last_rowid = max(prev_last_rowid, completed_max_rowid)
+            batch_pending = int(any(m["rowid"] > next_last_rowid and m["id"] not in next_tail_set for m in live_valid_msgs))
+            effective_cursor = next_last_rowid
+
         remaining_turns = sum(
             1 for m in live_valid_msgs
-            if m["role"] == "user" and (m["rowid"] > max_rowid or m["id"] in next_tail_set)
+            if m["role"] == "user" and (m["rowid"] > effective_cursor or m["id"] in next_tail_set)
         )
-        batch_pending = int(prepared["has_more_batches"])
 
         # Source changes, episode writes and the review cursor commit together.
         saved_episode_ids = []
+        episode_segments: dict[str, list[str]] = {}
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if self._snapshot_guard_token(workspace_id) != prepared["guard_token"]:
                 return self.get_state(workspace_id), ["复盘来源已变更，丢弃过期结果。"], "discarded_stale"
             if memory_engine is not None:
-                for ep, quotes in verified_episodes:
+                for ep, quotes, seg_mids in verified_episodes:
                     saved = memory_engine.upsert_holistic_episode(
                         workspace_id, key=ep.key, content=ep.content, verified_quotes=quotes,
                         event_id=ep.event_id, kind=ep.kind, scope=ep.scope, importance=ep.importance,
@@ -2872,6 +3133,8 @@ class HolisticEngine:
                     )
                     if saved:
                         saved_episode_ids.append(saved["id"])
+                        if seg_mids:
+                            episode_segments[saved["id"]] = seg_mids
                     else:
                         warnings.append("保留旧卡，跳过来源冲突、已手改或已拒绝的合并提案。")
             new_version = state["version"] + int(not kept_prior or bool(saved_episode_ids))
@@ -2879,12 +3142,14 @@ class HolisticEngine:
                 """UPDATE holistic_state
                    SET user_model=?, relationship_model=?, self_model=?, recent_digest=?,
                        evidence_json=?, claims_json=?, structured_sections_json=?, pending_tail_json=?,
-                       last_reviewed_msg_rowid=?, turns_since_review=?,
-                       dirty=0, batch_pending=?, version=?, updated_at=?
+                       last_reviewed_msg_rowid=?, rebuild_active=?, rebuild_cursor_rowid=?,
+                       review_retry_count=0, review_retry_anchor='',
+                       turns_since_review=?, dirty=0, batch_pending=?, version=?, updated_at=?
                    WHERE workspace_id=?""",
                 (blocks["user_model"], blocks["relationship_model"], blocks["self_model"], blocks["recent_digest"],
                  dumps(verified_evidence), dumps(final_claims), dumps(sorted(final_structured_secs)), dumps(next_tail_ids),
-                 max_rowid, remaining_turns, batch_pending, new_version, at, workspace_id),
+                 next_last_rowid, next_rebuild_active, next_rebuild_cursor,
+                 remaining_turns, batch_pending, new_version, at, workspace_id),
             )
             self.store.log(
                 db, workspace_id, None, "holistic_reviewed",
@@ -2901,9 +3166,11 @@ class HolisticEngine:
                     "kept_prior": kept_prior,
                     "evidence_count": len(verified_evidence),
                     "episodes_saved": len(saved_episode_ids),
+                    "episode_segments": episode_segments,
                     "pending_tail_count": len(next_tail_ids),
                     "remaining_turns": remaining_turns,
-                    "reviewed_max_rowid": max_rowid,
+                    "reviewed_max_rowid": effective_cursor,
+                    "rebuild_active": bool(next_rebuild_active),
                     "chars": sum(map(len, blocks.values())),
                     "claim_audit": {k: v for k, v in claim_audit.items() if v},
                     "warnings": warnings[:6],
@@ -3116,7 +3383,7 @@ class HolisticEngine:
             recent_ids.add(exclude_message_id)
         all_valid = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id, snapshot=snap)
         valid_ids = {m["id"] for m in all_valid}
-        last_rev = int(state.get("last_reviewed_msg_rowid") or 0)
+        last_rev = int(state.get("rebuild_cursor_rowid") or 0) if state.get("rebuild_active") else int(state.get("last_reviewed_msg_rowid") or 0)
         has_review = last_rev > 0
         now_iso = snap["now_iso"]
         cards_by_id = snap["cards_by_id"]
@@ -3517,7 +3784,11 @@ class HolisticEngine:
             if exclude_message_id:
                 recent_ids.add(exclude_message_id)
             all_valid = self._valid_messages(workspace_id, exclude_message_id=exclude_message_id, snapshot=snap)
-            last_rev = int(state.get("last_reviewed_msg_rowid") or 0)
+            last_rev = (
+                int(state.get("rebuild_cursor_rowid") or 0)
+                if state.get("rebuild_active")
+                else int(state.get("last_reviewed_msg_rowid") or 0)
+            )
             pending_tail_set = set(state.get("pending_tail_message_ids") or [])
             has_review = last_rev > 0
             now_iso = snap["now_iso"]

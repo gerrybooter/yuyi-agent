@@ -158,8 +158,13 @@ class Store:
               structured_sections_json TEXT NOT NULL DEFAULT '[]',
               pending_tail_json TEXT NOT NULL DEFAULT '[]',
               last_reviewed_msg_rowid INTEGER NOT NULL DEFAULT 0,
+              rebuild_active INTEGER NOT NULL DEFAULT 0,
+              rebuild_cursor_rowid INTEGER NOT NULL DEFAULT 0,
+              review_retry_count INTEGER NOT NULL DEFAULT 0,
+              review_retry_anchor TEXT NOT NULL DEFAULT '',
               turns_since_review INTEGER NOT NULL DEFAULT 0,
               dirty INTEGER NOT NULL DEFAULT 0,
+              batch_pending INTEGER NOT NULL DEFAULT 0,
               version INTEGER NOT NULL DEFAULT 0,
               updated_at TEXT NOT NULL);
             """)
@@ -182,6 +187,14 @@ class Store:
                 db.execute("ALTER TABLE holistic_state ADD COLUMN structured_sections_json TEXT NOT NULL DEFAULT '[]'")
             if "pending_tail_json" not in holistic_cols:
                 db.execute("ALTER TABLE holistic_state ADD COLUMN pending_tail_json TEXT NOT NULL DEFAULT '[]'")
+            if "rebuild_active" not in holistic_cols:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN rebuild_active INTEGER NOT NULL DEFAULT 0")
+            if "rebuild_cursor_rowid" not in holistic_cols:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN rebuild_cursor_rowid INTEGER NOT NULL DEFAULT 0")
+            if "review_retry_count" not in holistic_cols:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN review_retry_count INTEGER NOT NULL DEFAULT 0")
+            if "review_retry_anchor" not in holistic_cols:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN review_retry_anchor TEXT NOT NULL DEFAULT ''")
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:
                 if col_name not in existing_cols:

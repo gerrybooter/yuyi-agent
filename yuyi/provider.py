@@ -30,10 +30,12 @@ from .cues import listening_feedback
 from .holistic import (
     CANDIDATE_A_REVIEW_APPENDIX,
     CANDIDATE_B_REVIEW_APPENDIX,
+    FINALIZE_REVIEW_REASONS,
     HOLISTIC_LOOKUP_PROMPT,
     HOLISTIC_REVIEW_PROMPT,
     IMMEDIATE_CORRECTION_RE,
     IMMEDIATE_WITHDRAWAL_RE,
+    MAX_PENDING_TAIL_MESSAGES,
     _clean_lookup_terms,
     demo_decide_lookup,
     demo_review_holistic,
@@ -1120,6 +1122,11 @@ class Provider:
             "recent_dialogue_messages": serialized_msgs,
             "persisted_pending_tail_ids": list(persisted_tail_ids or []),
             "write_mode": write_mode,
+            "review_control": {
+                "reason": reason,
+                "must_finalize_all": reason in FINALIZE_REVIEW_REASONS,
+                "max_pending_tail_messages": MAX_PENDING_TAIL_MESSAGES,
+            },
             "card_lifecycle_snapshot": [
                 {
                     "id": c["id"],
@@ -1175,25 +1182,57 @@ class Provider:
             if not isinstance(data, dict) or not (set(data) & recognized_keys):
                 raise ValueError("No recognized review fields")
             # Let Pydantic parse booleans. In Python bool("false") is True.
-            if isinstance(data.get("clear_sections"), list):
-                data["clear_sections"] = [s for s in data["clear_sections"] if s in valid_sections]
+            malformed_fields: list[str] = []
+            payload_change_keys = valid_sections | {
+                "claims", "episodes", "clear_sections", "replace_sections",
+                "retract_claim_ids", "pending_tail_message_ids",
+            }
+            if data.get("unchanged") in (False, "false", "False", 0) and not (set(data) & payload_change_keys):
+                malformed_fields.append("missing_review_payload")
+            if "clear_sections" in data and data["clear_sections"] is not None:
+                if not isinstance(data["clear_sections"], list) or any(
+                    not isinstance(s, str) or s not in valid_sections for s in data["clear_sections"]
+                ):
+                    malformed_fields.append("clear_sections")
+                    data["clear_sections"] = []
+                else:
+                    data["clear_sections"] = list(data["clear_sections"])
             else:
                 data.pop("clear_sections", None)
-            if isinstance(data.get("replace_sections"), list):
-                data["replace_sections"] = [s for s in data["replace_sections"] if s in valid_sections]
+            if "replace_sections" in data and data["replace_sections"] is not None:
+                if not isinstance(data["replace_sections"], list) or any(
+                    not isinstance(s, str) or s not in valid_sections for s in data["replace_sections"]
+                ):
+                    malformed_fields.append("replace_sections")
+                    data["replace_sections"] = []
+                else:
+                    data["replace_sections"] = list(data["replace_sections"])
             else:
                 data.pop("replace_sections", None)
-            if isinstance(data.get("retract_claim_ids"), list):
-                data["retract_claim_ids"] = [str(cid).strip()[:64] for cid in data["retract_claim_ids"][:20] if str(cid).strip()]
+            if "retract_claim_ids" in data and data["retract_claim_ids"] is not None:
+                if not isinstance(data["retract_claim_ids"], list) or any(
+                    not isinstance(cid, str) or not cid.strip() for cid in data["retract_claim_ids"]
+                ):
+                    malformed_fields.append("retract_claim_ids")
+                    data["retract_claim_ids"] = []
+                else:
+                    data["retract_claim_ids"] = [cid.strip()[:64] for cid in data["retract_claim_ids"][:20]]
             else:
                 data.pop("retract_claim_ids", None)
-            if isinstance(data.get("pending_tail_message_ids"), list):
-                data["pending_tail_message_ids"] = [
-                    str(mid).strip()[:100] for mid in data["pending_tail_message_ids"][:16] if str(mid).strip()
-                ]
+            if "pending_tail_message_ids" in data and data["pending_tail_message_ids"] is not None:
+                raw_pt = data["pending_tail_message_ids"]
+                if not isinstance(raw_pt, list) or len(raw_pt) > 64 or any(
+                    not isinstance(mid, str) or not mid.strip() or len(mid.strip()) > 100 for mid in raw_pt
+                ):
+                    malformed_fields.append("pending_tail_message_ids")
+                    data["pending_tail_message_ids"] = []
+                else:
+                    data["pending_tail_message_ids"] = [mid.strip() for mid in raw_pt]
             else:
                 data.pop("pending_tail_message_ids", None)
-            if isinstance(data, dict) and isinstance(data.get("claims"), list):
+            if "claims" in data and data["claims"] is not None:
+                if not isinstance(data["claims"], list):
+                    raise ValueError("claims must be a list")
                 cleaned_claims = []
                 for item in data["claims"][:20]:
                     if not isinstance(item, dict):
@@ -1204,21 +1243,23 @@ class Provider:
                         malformed_op = raw_op[:32]
                         raw_op = ""
                     raw_claim_id = str(item.get("claim_id") or "").strip()[:64]
+                    sec_raw = item.get("section", "user_model")
+                    if not isinstance(sec_raw, str) or sec_raw not in valid_sections:
+                        malformed_fields.append(f"claims.section:{str(sec_raw)[:32]}")
+                        continue
+                    sec = sec_raw
                     if raw_op == "retract":
                         cleaned_claims.append({
                             "claim_id": raw_claim_id,
                             "op": "retract",
                             "malformed_op": "",
-                            "section": item.get("section") if item.get("section") in valid_sections else "user_model",
+                            "section": sec,
                             "text": str(item.get("text") or "retract").strip()[:600] or "retract",
                             "quotes": [],
                         })
                         continue
                     if not str(item.get("text") or "").strip():
                         continue
-                    sec = item.get("section", "user_model")
-                    if sec not in valid_sections:
-                        sec = "user_model"
                     raw_quotes = item.get("quotes")
                     cleaned_quotes = []
                     malformed_q = 0
@@ -1253,10 +1294,12 @@ class Provider:
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,
                     })
-                if data["claims"] and not cleaned_claims:
+                if data["claims"] and not cleaned_claims and not malformed_fields:
                     raise ValueError("No readable observations in nonempty review")
                 data["claims"] = cleaned_claims
-            if isinstance(data, dict) and isinstance(data.get("episodes"), list):
+            if "episodes" in data and data["episodes"] is not None:
+                if not isinstance(data["episodes"], list):
+                    raise ValueError("episodes must be a list")
                 cleaned_eps = []
                 for item in data["episodes"][:6]:
                     if not isinstance(item, dict):
@@ -1287,7 +1330,20 @@ class Provider:
                                 continue
                             cleaned_quotes.append({"message_id": mid, "quote": qt})
                     raw_topics = item.get("topics") if isinstance(item.get("topics"), list) else []
-                    raw_mids = item.get("message_ids") if isinstance(item.get("message_ids"), list) else []
+                    malformed_mids = 0
+                    cleaned_mids: list[str] = []
+                    if "message_ids" in item and item["message_ids"] is not None:
+                        raw_mids = item["message_ids"]
+                        if not isinstance(raw_mids, list):
+                            malformed_mids = 1
+                        else:
+                            if len(raw_mids) > 40:
+                                malformed_mids += len(raw_mids) - 40
+                            for m_entry in raw_mids[:40]:
+                                if not isinstance(m_entry, str) or not m_entry.strip() or len(m_entry.strip()) > 100:
+                                    malformed_mids += 1
+                                else:
+                                    cleaned_mids.append(m_entry.strip())
                     try:
                         imp = max(0.0, min(1.0, float(item.get("importance", 0.55))))
                     except (TypeError, ValueError):
@@ -1300,13 +1356,16 @@ class Provider:
                         "scope": str(item.get("scope") or "").strip()[:120],
                         "importance": imp,
                         "topics": [str(t).strip()[:32] for t in raw_topics[:8] if str(t).strip()],
-                        "message_ids": [str(m).strip()[:100] for m in raw_mids[:12] if str(m).strip()],
+                        "message_ids": cleaned_mids,
+                        "malformed_message_ids": malformed_mids,
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,
                     })
                 if data["episodes"] and not cleaned_eps:
                     raise ValueError("No readable episode proposals in nonempty episodes list")
                 data["episodes"] = cleaned_eps
+            if malformed_fields:
+                data["malformed_fields"] = malformed_fields
             if isinstance(data, dict) and isinstance(data.get("evidence"), list):
                 cleaned_ev = []
                 malformed_ev = []

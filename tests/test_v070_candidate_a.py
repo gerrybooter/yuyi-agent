@@ -336,9 +336,10 @@ def test_pending_tail_restart_oversized_40_41_split_failure_and_retry_idempotenc
     assert dinner_after["strength"] == strength_before
     assert dinner_after["half_life_days"] == half_life_before
 
-    # 3) 超长尾段封顶（> MAX_PENDING_TAIL_MESSAGES 强制收口并推进游标）
+    # 3) 超长尾段保护（> MAX_PENDING_TAIL_MESSAGES 绝不静默丢弃前部，拒绝提交后补查每一对问答的后续归宿）
     wid_big = store_restarted.create_workspace("oversized_tail", "holistic")["id"]
     sid_big = store_restarted.create_session(wid_big, "超长尾")["id"]
+    big_pairs = []
     big_msgs = []
     for i in range(8):  # 16 条消息
         req = uid()
@@ -347,16 +348,48 @@ def test_pending_tail_restart_oversized_40_41_split_failure_and_retry_idempotenc
         with store_restarted.connect() as db:
             db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (um, wid_big, sid_big, "user", f"连续讨论第 {i} 轮细节。", at, req))
             db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (am, wid_big, sid_big, "assistant", f"收到第 {i} 轮。", at, req))
+        big_pairs.append((um, am))
         big_msgs.extend([um, am])
     prep_big = holistic_restarted.prepare_review_inputs(wid_big, mem_restarted)
     all_tail_out = HolisticReviewOutput(pending_tail_message_ids=big_msgs)
     st_big, big_w, big_outcome = holistic_restarted.apply_review_output(
         wid_big, prep_big, all_tail_out, reason="turn_interval", memory_engine=mem_restarted, write_mode="candidate_a",
     )
-    assert big_outcome == "applied"
-    assert len(st_big["pending_tail_message_ids"]) <= MAX_PENDING_TAIL_MESSAGES
-    assert st_big["last_reviewed_msg_rowid"] > 0
-    assert any("超出上限" in w for w in big_w)
+    assert big_outcome == "rejected"
+    assert st_big["last_reviewed_msg_rowid"] == 0
+    assert st_big["pending_messages"] == 16
+    assert any("超出单批上限" in w for w in big_w)
+    # 前 3 对明确整理出经历卡，后 5 对（10 条 == MAX_PENDING_TAIL_MESSAGES）留作待续尾段，最后收尾全部 8 对都有归宿
+    prep_big2 = holistic_restarted.prepare_review_inputs(wid_big, mem_restarted)
+    assert [m["id"] for m in prep_big2["target_msgs"]] == big_msgs
+    front_ids = [mid for p in big_pairs[:3] for mid in p]
+    tail_ids = [mid for p in big_pairs[3:] for mid in p]
+    st_big2, _, out_big2 = holistic_restarted.apply_review_output(
+        wid_big, prep_big2,
+        HolisticReviewOutput(
+            episodes=[
+                HolisticEpisodeProposal(
+                    key="ep:big_front", event_id="ev:big_front", content="前 3 轮细节讨论。",
+                    message_ids=front_ids,
+                    quotes=[HolisticQuoteRef(message_id=p[0], quote=f"连续讨论第 {idx} 轮细节。") for idx, p in enumerate(big_pairs[:3])],
+                )
+            ],
+            pending_tail_message_ids=tail_ids,
+        ),
+        reason="turn_interval", memory_engine=mem_restarted, write_mode="candidate_a",
+    )
+    assert out_big2 == "applied"
+    assert len(st_big2["pending_tail_message_ids"]) == MAX_PENDING_TAIL_MESSAGES
+    assert st_big2["last_reviewed_msg_rowid"] > 0
+    prep_big3 = holistic_restarted.prepare_review_inputs(wid_big, mem_restarted)
+    assert [m["id"] for m in prep_big3["target_msgs"]] == tail_ids
+    st_big3, _, out_big3 = holistic_restarted.apply_review_output(
+        wid_big, prep_big3, HolisticReviewOutput(unchanged=True),
+        reason="manual", memory_engine=mem_restarted, write_mode="candidate_a",
+    )
+    assert out_big3 == "applied"
+    assert st_big3["pending_tail_message_ids"] == []
+    assert st_big3["pending_messages"] == 0
 
     # 4) 第 40/41 条跨批成对问答不得拆散
     wid_40 = store_restarted.create_workspace("split_40_41", "holistic")["id"]

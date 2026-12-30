@@ -152,6 +152,18 @@ class ChatService:
                         "last_succeeded_at": prev_ok,
                         "last_warnings": [],
                     }
+                try:
+                    with self.locks[workspace_id]:
+                        if self.store.one("SELECT id FROM workspaces WHERE id=?", (workspace_id,)):
+                            self.holistic.record_review_failure(
+                                workspace_id,
+                                reason=reason,
+                                error=err_tag,
+                                action="holistic_review_failed",
+                                log_msg="同步整体复盘失败，已保留上一版有效认识",
+                            )
+                except Exception:
+                    pass
                 raise
 
         with self._holistic_meta_lock:
@@ -241,12 +253,13 @@ class ChatService:
                 try:
                     with self.locks[workspace_id]:
                         if self.store.one("SELECT id FROM workspaces WHERE id=?", (workspace_id,)):
-                            with self.store.connect() as db:
-                                self.store.log(
-                                    db, workspace_id, None, "holistic_review_failed",
-                                    "后台整体复盘失败，已保留上一版有效认识",
-                                    None, {"reason": reason, "error": err_tag}, self.store.now(workspace_id),
-                                )
+                            self.holistic.record_review_failure(
+                                workspace_id,
+                                reason=reason,
+                                error=err_tag,
+                                action="holistic_review_failed",
+                                log_msg="后台整体复盘失败，已保留上一版有效认识",
+                            )
                 except Exception:
                     pass
             finally:
