@@ -340,7 +340,12 @@ class ChatService:
                 }
             return {"status": "not_found", "target_id": None, "candidate_ids": [], "reason": "no_prior_session_message"}
 
-        return {"status": "ambiguous", "target_id": None, "candidate_ids": [], "reason": "target_unspecified"}
+        return {
+            "status": "ambiguous",
+            "target_id": None,
+            "candidate_ids": [m["id"] for m in prior_session_users[-4:]],
+            "reason": "unresolved_target_or_modifier",
+        }
 
     def _run_turn_controls_and_extract(
         self,
@@ -549,6 +554,10 @@ class ChatService:
             "written_count": 0,
         }
 
+        allow_extract_retract = bool(
+            control_intent.get("kind") == "source_withdrawal"
+            and withdrawal_resolution == "resolved"
+        )
         if run_foreground_extract:
             pending_loops = [
                 {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
@@ -580,6 +589,7 @@ class ChatService:
                 ext_changed, rejected = self.memory.ingest(
                     workspace_id, message_id, extraction.memories,
                     auto_confirm=True, embeddings=cand_embeddings, habit_report=habit_report,
+                    allow_retract=allow_extract_retract,
                 )
                 changed.extend(ext_changed)
                 warnings += rejected
@@ -674,6 +684,7 @@ class ChatService:
             "control_receipt_state": control_receipt_state,
             "clarification_notice": clarification_notice,
             "excluded_target_id": excluded_target_id,
+            "temp_hide_ids": temp_hide_ids,
             "local_withdrawal_executed": local_withdrawal_executed,
             "context_cutoff": context_cutoff,
             "recent": recent,
@@ -913,6 +924,7 @@ class ChatService:
                 control_receipt_state = pre["control_receipt_state"]
                 clarification_notice = pre["clarification_notice"]
                 excluded_target_id = pre["excluded_target_id"]
+                temp_hide_ids = pre["temp_hide_ids"]
                 local_withdrawal_executed = pre["local_withdrawal_executed"]
                 context_cutoff = pre["context_cutoff"]
                 recent = pre["recent"]
@@ -934,7 +946,60 @@ class ChatService:
                 profile = None
                 holistic_debug = None
                 can_tool_lookup = False
-                if workspace["strategy"] == "lifecycle" and turn_policy == "normal":
+                is_clarification_turn = control_receipt_state == "clarification_needed"
+                if is_clarification_turn:
+                    # 澄清回合只给回复模型当前指令与限制，跳过全部历史窗口、卡片、查档、工具与向量路径
+                    recent = []
+                    context = clarification_notice
+                    selected = []
+                    can_tool_lookup = False
+                    if workspace["strategy"] == "holistic":
+                        h_state = self.holistic.get_state(
+                            workspace_id,
+                            snapshot=holistic_turn_snap,
+                            memory_engine=self.memory,
+                            write_mode=write_mode,
+                            query=payload.content,
+                        )
+                        lookup_info = {
+                            "need_lookup": False,
+                            "queries": [],
+                            "note_ids": [],
+                            "include_assistant": False,
+                            "reason": "撤回目标待澄清，跳过全部历史查档、工具与向量检索。",
+                            "hits": [],
+                            "mode": "skipped",
+                        }
+                        config = {**config, "mention_policy": "no_past_mention"}
+                        holistic_debug = {
+                            "version": h_state.get("version", 0),
+                            "reviewed_this_turn": False,
+                            "review_queued": False,
+                            "review_mode": "skipped",
+                            "review_reason": "clarification_needed",
+                            "scene_tier": "clarification",
+                            "scene_reason": "撤回目标待澄清，跳过全部历史查档与背景注入。",
+                            "mention_policy": "no_past_mention",
+                            "past_policy": "implicit_only",
+                            "policy_source": "withdrawal_clarification",
+                            "used_sections": [],
+                            "recent_digest_mode": "skipped",
+                            "rendered_note_ids": [],
+                            "note_alias_bindings": {},
+                            "stale_window_dropped": stale_window_dropped,
+                            "stale_unreviewed_skipped": 0,
+                            "faded_claims_count": 0,
+                            "legacy_unstructured": bool(h_state.get("legacy_unstructured")),
+                            "filtered_excluded_count": len(temp_hide_ids),
+                            "total_chars": len(context),
+                            "budget_limit": HOLISTIC_TOTAL_CHARS,
+                            "budget_used": {},
+                            "temp_override": False,
+                            "lookup": lookup_info,
+                            "referenced_past_quotes": [],
+                            "referenced_past_quotes_is_heuristic": True,
+                        }
+                elif workspace["strategy"] == "lifecycle" and turn_policy == "normal":
                     card_budget = CONTEXT_BYTES
                     if use_profile:
                         # 本轮只能用先前成功的对话。当前用户消息在回复成功后才参与下次计算。
@@ -1117,7 +1182,7 @@ class ChatService:
                 cross_session_tail = []
                 timeline_footprints = []
                 question_key = companion_question_key(payload.content) if persona_mode != "v1_calm" else ""
-                if workspace["strategy"] not in {"none", "holistic"} and turn_policy == "normal":
+                if workspace["strategy"] not in {"none", "holistic"} and turn_policy == "normal" and not is_clarification_turn:
                     if persona_mode == "v1_calm":
                         if len(recent) < 6:
                             cross_session_tail = self.store.recent_cross_session_messages(
@@ -1140,7 +1205,7 @@ class ChatService:
                 familiarity = None
                 familiarity_text = ""
                 digital_life_notes = []
-                if workspace["strategy"] != "none" and persona_mode != "v1_calm" and not current_only:
+                if workspace["strategy"] != "none" and persona_mode != "v1_calm" and not current_only and not is_clarification_turn:
                     familiarity = self.memory.interaction_profile(workspace_id)
                     familiarity_text = format_familiarity_context(familiarity)
                     if use_profile:
@@ -1302,8 +1367,8 @@ class ChatService:
                 post = self._run_post_reply_memory_updates(
                     workspace, session_id, message_id, response_id, payload.request_id,
                     payload.content, text, config,
-                    turn_policy=turn_policy, skip_extract=skip_extract,
-                    disable_stance=disable_stance, persona_mode=persona_mode,
+                    turn_policy=turn_policy, skip_extract=(skip_extract or is_clarification_turn),
+                    disable_stance=(disable_stance or is_clarification_turn), persona_mode=persona_mode,
                     corrected_this_turn=corrected_this_turn,
                     holistic_turn_snap=holistic_turn_snap,
                     reply_meta=reply_meta,

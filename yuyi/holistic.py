@@ -79,9 +79,10 @@ _EXPLICIT_WITHDRAWAL_RE = re.compile(
     re.I,
 )
 _NEGATED_DESTRUCTIVE_RE = re.compile(
-    r"(?:不要|别|千万别|可别|不用|不必|无需|不需要|不想|别去|不要去|保留.{0,12}别).{0,6}"
+    r"(?:不要|别|千万别|可别|不用|不必|无需|不需要|不想|别去|不要去|保留.{0,12}别|"
+    r"(?:没|没有|并未|不是|并非)(?:让|叫|要|请|说要|说把|打算|想)(?:你)?).{0,6}"
     r"(?:把.{0,18})?(?:删掉|删除|抹掉|清除|撤回|排除|移除|忘掉|忘记)|"
-    r"\b(?:don['’]t|do\s+not|never|please\s+don['’]t|no\s+need\s+to)\s+(?:delete|remove|retract|exclude|forget)\b",
+    r"\b(?:don['’]t|do\s+not|never|please\s+don['’]t|no\s+need\s+to|didn['’]t\s+ask\s+you\s+to)\s+(?:delete|remove|retract|exclude|forget)\b",
     re.I,
 )
 _QUOTED_OR_REPORTED_RE = re.compile(
@@ -106,9 +107,46 @@ _WITHDRAWAL_BACKREF_RE = re.compile(
     re.I,
 )
 _WITHDRAWAL_NAMED_RE = re.compile(
-    r"(?:把|别再用|不要再用|排除|移除|撤回|删掉|删除|忘掉)([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:刚才|刚刚|前面|上面|上次|那段|那条|那件|的?经历|的?记录|的?记忆|的?事)",
+    r"(?:把|别再用|不要再用|不再用|别再?记着?|不要再?记着?|不再记着?|排除|移除|撤回|删掉|删除|忘掉)\s*"
+    r"[“\"「『《【']?\s*([\u4e00-\u9fffA-Za-z0-9]{2,20}?)\s*[”\"」』》】']?\s*"
+    r"(?:刚才|刚刚|前面|上面|上次|那段|那条|那件|这段|这条|这件|的?经历|的?记录|的?记忆|的?事)",
     re.I,
 )
+_BARE_BACKREF_CLAUSE_RE = re.compile(
+    r"^(?:请|帮我|给我|麻烦你|希望你|你)?(?:"
+    r"(?:别|不要|不再|不许)(?:再)?(?:用|记着?|保留|留着?|参考|存着?)(?:刚才|刚刚|前面|上面|上次|之前|以前)?(?:这|那|刚才|刚刚|前面|上面|上次|上一)?(?:段|条|件)?(?:经历|事|记忆|记录|消息|内容|话|来源)(?:了|吧|着了)?|"
+    r"把(?:刚才|刚刚|前面|上面|上次|之前|以前)?(?:这|那|刚才|刚刚|前面|上面|上次|上一)(?:段|条|件)?(?:经历|事|记忆|记录|消息|内容|话|来源|说的)(?:撤回|排除|移除|删掉|删除|抹掉|清除|忘掉)(?:吧|了)?|"
+    r"(?:撤回|排除|移除|删掉|删除|抹掉|清除|忘掉)(?:刚才|刚刚|前面|上面|上次|之前|以前)?(?:这|那|刚才|刚刚|前面|上面|上次|上一)(?:段|条|件)?(?:经历|事|记忆|记录|消息|内容|话|来源|说的)(?:吧|了)?|"
+    r"(?:please\s+)?(?:retract|exclude|stop\s+using|forget|delete|remove)\s+"
+    r"(?:that|this|the\s+(?:previous|last)|my\s+(?:previous|last)|what\s+i\s+(?:just\s+)?said)"
+    r"(?:\s+(?:memory|experience|record|message|source|story|incident))?"
+    r")$",
+    re.I,
+)
+_BARE_BACKREF_TAIL_RE = re.compile(
+    r"^(?:以后|之后|以后都|以后也)?(?:别|不要|不再)(?:再)?(?:用|记着?|保留|留着?|参考|存着?|提)(?:了|着了|吧)?$",
+    re.I,
+)
+_QUOTE_CHARS_RE = re.compile(r"[“”「」『』《》【】\"']")
+
+
+def _is_pure_backref_withdrawal_command(text: str) -> bool:
+    """收窄自动回指权限：仅当整句为不含未解析修饰语、引号或否定转述的纯回指撤回命令时才允许自动指向最近一轮。"""
+    q = (text or "").strip()
+    if not q or _QUOTE_CHARS_RE.search(q):
+        return False
+    clauses = [c.strip() for c in re.split(r"[，,；;。！？!?\n]+", q) if c.strip()]
+    if not clauses or len(clauses) > 2:
+        return False
+    has_core = False
+    for cl in clauses:
+        if _BARE_BACKREF_CLAUSE_RE.match(cl):
+            has_core = True
+        elif _BARE_BACKREF_TAIL_RE.match(cl):
+            continue
+        else:
+            return False
+    return has_core
 _TOPIC_SUPPRESS_RE = re.compile(
     r"(?:先)?不想提|不想聊(?:这个|这事|那个)?|别问了|不用问|别再提|不要再提|不想再提|别烦我|打住|"
     r"\b(?:don['’]t ask about|stop asking about|don['’]t bring up)\b",
@@ -135,6 +173,7 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
     base = {
         "kind": "none",
         "is_control_command": False,
+        "withdrawal_blocked": False,
         "explicit_backref": False,
         "recency_backref": False,
         "named_target": "",
@@ -153,6 +192,8 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
         or _QUOTED_OR_REPORTED_RE.search(q)
         or _HYPOTHETICAL_OR_QUESTION_RE.search(q)
     )
+    if is_non_command:
+        base["withdrawal_blocked"] = True
 
     # 3) 肯定的明确撤回/排除来源命令（不含“我忘了/别忘了”以及否定/引用/假设/提问）
     has_withdrawal = (not is_non_command) and bool(_EXPLICIT_WITHDRAWAL_RE.search(q))
@@ -164,7 +205,8 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
             if cand and cand not in _GENERIC_TARGET_WORDS and len(cand) >= 2:
                 named = cand
         recency_backref = bool(_RECENCY_BACKREF_RE.search(q))
-        explicit_backref = recency_backref or bool(_WITHDRAWAL_BACKREF_RE.search(q))
+        # 收窄自动回指：未识别出名称时，只有整句确认为纯回指命令才允许自动回指，绝不把未解析修饰语当成撤上一条
+        explicit_backref = (not named) and _is_pure_backref_withdrawal_command(q)
         # 若整句仅为撤回/别再记控制指令（不夹带独立事实更正），标为纯控制指令，不写成普通经历卡
         is_pure_ctrl = not bool(IMMEDIATE_CORRECTION_RE.search(q))
         return {
@@ -3521,13 +3563,16 @@ class HolisticEngine:
         query_embeddings: list[list[float] | None] | None = None,
         char_budget: int = LOOKUP_BUDGET_CHARS,
         include_assistant: bool = False,
+        snapshot: dict | None = None,
     ) -> list[dict]:
         """受控历史检索工具：使用独立内容相关性门槛（不含日常习惯保底分），严守排除/配对/撤回/替代边界。"""
         if not queries:
             return []
         exclude_ids = set(exclude_message_ids or [])
-        all_valid = self._valid_messages(workspace_id)
-        valid_ids = {m["id"] for m in all_valid}
+        if snapshot is not None:
+            exclude_ids.update(snapshot.get("excluded_all") or ())
+        all_valid = self._valid_messages(workspace_id, snapshot=snapshot)
+        valid_ids = {m["id"] for m in all_valid if m["id"] not in exclude_ids}
         valid_msgs = [m for m in all_valid if m["id"] not in exclude_ids]
         rejected_rows = self.store.rows(
             "SELECT content_norm FROM memory_rejections WHERE workspace_id=?",
@@ -3914,6 +3959,7 @@ class HolisticEngine:
             query_embeddings=q_embs,
             char_budget=LOOKUP_BUDGET_CHARS,
             include_assistant=include_asst,
+            snapshot=snapshot,
         )
         return {
             "need_lookup": True,

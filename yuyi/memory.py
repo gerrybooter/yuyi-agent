@@ -454,7 +454,7 @@ class MemoryEngine:
         # 更正、撤回或删卡后，时间轴只从新窗口边界开始，旧快照也不再复用。
         db.execute("DELETE FROM timeline_footprints WHERE workspace_id=?", (workspace_id,))
 
-    def ingest(self, workspace_id, message_id, candidates, auto_confirm=False, embeddings=None, *, habit_report=None):
+    def ingest(self, workspace_id, message_id, candidates, auto_confirm=False, embeddings=None, *, habit_report=None, allow_retract: bool = True):
         message = self.store.one("SELECT * FROM messages WHERE id=? AND workspace_id=? AND role='user'", (message_id, workspace_id))
         if not message:
             raise ValueError("记忆只能关联当前空间的用户原文。")
@@ -501,6 +501,9 @@ class MemoryEngine:
                             {"rejection_id": blocked["id"]}, at,
                         )
                     continue
+            if candidate.operation == "retract" and not allow_retract:
+                rejected.append("本轮未获得本地确认的撤回授权，已拦截模型自动撤卡操作。")
+                continue
             added = False
             retelling = candidate.is_retelling or any(cue in message["content"] for cue in RETELLING_CUES)
             with self.store.connect() as db:
