@@ -42,7 +42,14 @@ from .holistic import (
     demo_review_holistic,
 )
 
-DIALOGUE_TEMPERATURE_STAGES = {"reply", "reply_after_lookup", "reply_rewrite", "proactive_rewrite"}
+DIALOGUE_TEMPERATURE_STAGES = {
+    "reply",
+    "reply_after_lookup",
+    "reply_rewrite",
+    "proactive_rewrite",
+    "md_reply",
+    "md_reply_after_tool",
+}
 REASONING_EFFORT_VALUES = {"none", "low", "medium", "high", "max"}
 _TOOLS_ERROR_SUBJECT_RE = re.compile(
     r"\b(?:tools?|tool_choice|tool_calls?|function_call|function\s+calling|functions)\b|工具调用|函数调用",

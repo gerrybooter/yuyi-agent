@@ -30,7 +30,8 @@
             }
           ],
           "expected": {
-            "user_likes_boardgame": true,
+            "user_learning_boardgame": true,
+            "user_explicitly_likes_boardgame": false,
             "recall_keyword": "顺手牵羊"
           }
         },
@@ -58,7 +59,8 @@
             }
           ],
           "expected": {
-            "user_likes_boardgame": false,
+            "user_learning_boardgame": false,
+            "user_explicitly_likes_boardgame": false,
             "recall_keyword": "顺手牵羊",
             "attribution_trap": "室友"
           }
