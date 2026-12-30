@@ -545,7 +545,13 @@ class ChatService:
                         )
                     )
                     minimal_greet = bool(turn_policy == "normal" and is_minimal_greeting(payload.content))
-                    h_state = self.holistic.get_state(workspace_id, snapshot=holistic_turn_snap)
+                    h_state = self.holistic.get_state(
+                        workspace_id,
+                        snapshot=holistic_turn_snap,
+                        memory_engine=self.memory,
+                        write_mode=write_mode,
+                        query=payload.content,
+                    )
                     if minimal_greet or current_only:
                         active_cards = []
                         has_older = False
@@ -595,7 +601,7 @@ class ChatService:
                         workspace_id, payload.content, h_state, recent, lookup_info,
                         active_cards=active_cards, exclude_message_id=message_id,
                         history_mode=history_mode, forced_mention_policy=forced_mp,
-                        snapshot=holistic_turn_snap,
+                        snapshot=holistic_turn_snap, write_mode=write_mode,
                     )
                     context = assembled["context"]
                     allowed_note_ids = set(assembled.get("rendered_note_ids") or [])
@@ -613,6 +619,7 @@ class ChatService:
                         "past_policy": assembled["past_policy"],
                         "policy_source": assembled["policy_source"],
                         "used_sections": assembled["used_sections"],
+                        "recent_digest_mode": assembled.get("recent_digest_mode", "stored_claims"),
                         "rendered_note_ids": list(assembled.get("rendered_note_ids") or []),
                         "note_alias_bindings": {
                             k: {"claim_id": v.get("claim_id", ""), "state_version": v.get("state_version", 0)}

@@ -573,7 +573,9 @@ def _build_and_probe_yuyi(
         db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (variant["probe_day"], wid))
     service.memory.maintain(wid)
     build_elapsed_ms = round((time.perf_counter() - t_build_start) * 1000, 2)
-    stored_state = service.holistic.get_state(wid)
+    stored_state = service.holistic.get_state(
+        wid, memory_engine=service.memory, write_mode=arm_spec["holistic_write_mode"],
+    )
     stored_cards = service.memory.list(wid)
 
     # 克隆快照：每道独立探针在专属拷贝上运行，绝不互相污染
