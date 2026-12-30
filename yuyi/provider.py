@@ -28,8 +28,13 @@ from .store import uid, utcnow
 from .profile import OBSERVATION_PROMPT
 from .cues import listening_feedback
 from .holistic import (
+    CANDIDATE_A_REVIEW_APPENDIX,
+    CANDIDATE_B_REVIEW_APPENDIX,
     HOLISTIC_LOOKUP_PROMPT,
     HOLISTIC_REVIEW_PROMPT,
+    IMMEDIATE_CORRECTION_RE,
+    IMMEDIATE_WITHDRAWAL_RE,
+    _clean_lookup_terms,
     demo_decide_lookup,
     demo_review_holistic,
 )
@@ -1061,9 +1066,14 @@ class Provider:
         *,
         lifecycle_notices: list[dict] | None = None,
         has_more_batches: bool = False,
+        persisted_tail_ids: list[str] | None = None,
+        write_mode: str = "standard",
+        reason: str = "auto",
     ) -> HolisticReviewOutput:
         if config["provider"] == "demo":
-            return demo_review_holistic(prior_state, messages, cards)
+            return demo_review_holistic(
+                prior_state, messages, cards, write_mode=write_mode, reason=reason,
+            )
         batch_msg_ids = {m["id"] for m in messages}
         balanced_ev, ev_omitted = _balance_review_evidence(prior_state.get("evidence") or [], limit=24)
         prioritized_cards, cards_omitted = _prioritize_review_cards(cards, batch_msg_ids, limit=24)
@@ -1108,6 +1118,8 @@ class Provider:
                 for ev in balanced_ev
             ],
             "recent_dialogue_messages": serialized_msgs,
+            "persisted_pending_tail_ids": list(persisted_tail_ids or []),
+            "write_mode": write_mode,
             "card_lifecycle_snapshot": [
                 {
                     "id": c["id"],
@@ -1136,12 +1148,17 @@ class Provider:
                 "full_history_shown": not (has_more_batches or clipped_msg_ids or cards_omitted or ev_omitted),
             },
         }
+        sys_prompt = HOLISTIC_REVIEW_PROMPT
+        if write_mode in {"candidate_a", "candidate_b"}:
+            sys_prompt += CANDIDATE_A_REVIEW_APPENDIX
+        if write_mode == "candidate_b":
+            sys_prompt += CANDIDATE_B_REVIEW_APPENDIX
         raw = self.complete(
             workspace_id,
             request_id,
             "holistic_review",
             [
-                {"role": "system", "content": HOLISTIC_REVIEW_PROMPT},
+                {"role": "system", "content": sys_prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
             config,
@@ -1152,7 +1169,8 @@ class Provider:
             data = json.loads(raw)
             valid_sections = {"user_model", "relationship_model", "self_model", "recent_digest"}
             recognized_keys = valid_sections | {
-                "claims", "episodes", "unchanged", "clear_sections", "replace_sections", "retract_claim_ids",
+                "claims", "episodes", "unchanged", "clear_sections",
+                "replace_sections", "retract_claim_ids", "pending_tail_message_ids",
             }
             if not isinstance(data, dict) or not (set(data) & recognized_keys):
                 raise ValueError("No recognized review fields")
@@ -1169,6 +1187,12 @@ class Provider:
                 data["retract_claim_ids"] = [str(cid).strip()[:64] for cid in data["retract_claim_ids"][:20] if str(cid).strip()]
             else:
                 data.pop("retract_claim_ids", None)
+            if isinstance(data.get("pending_tail_message_ids"), list):
+                data["pending_tail_message_ids"] = [
+                    str(mid).strip()[:100] for mid in data["pending_tail_message_ids"][:16] if str(mid).strip()
+                ]
+            else:
+                data.pop("pending_tail_message_ids", None)
             if isinstance(data, dict) and isinstance(data.get("claims"), list):
                 cleaned_claims = []
                 for item in data["claims"][:20]:
@@ -1263,6 +1287,7 @@ class Provider:
                                 continue
                             cleaned_quotes.append({"message_id": mid, "quote": qt})
                     raw_topics = item.get("topics") if isinstance(item.get("topics"), list) else []
+                    raw_mids = item.get("message_ids") if isinstance(item.get("message_ids"), list) else []
                     try:
                         imp = max(0.0, min(1.0, float(item.get("importance", 0.55))))
                     except (TypeError, ValueError):
@@ -1275,6 +1300,7 @@ class Provider:
                         "scope": str(item.get("scope") or "").strip()[:120],
                         "importance": imp,
                         "topics": [str(t).strip()[:32] for t in raw_topics[:8] if str(t).strip()],
+                        "message_ids": [str(m).strip()[:100] for m in raw_mids[:12] if str(m).strip()],
                         "quotes": cleaned_quotes,
                         "malformed_quotes": malformed_q,
                     })
@@ -1438,8 +1464,65 @@ def demo_extract(text, known, existing_open_loops=None):
     tags = topic_tags(text)
     is_temp = is_temporary_habit_request(text)
     is_retell = any(word in text for word in RETELLING_CUES)
+    active_known = [k for k in (known or []) if isinstance(k, dict) and k.get("status") in {"active", "archived"} and k.get("kind") in {"episode", "fact", "habit"}]
+
+    # 保守的离线改口 / 撤回规则：使离线回归测试可真实覆盖 superseded / retracted 路径
+    handled_revision = False
+    if active_known and IMMEDIATE_WITHDRAWAL_RE.search(text or ""):
+        q_terms = _clean_lookup_terms(text)
+        best = None
+        best_sc = 0.0
+        for item in active_known:
+            c_txt = str(item.get("content") or "")
+            sc = _bigram_overlap(text, c_txt) + (0.3 if any(t in c_txt.lower() for t in q_terms) else 0.0)
+            if sc > best_sc:
+                best_sc = sc
+                best = item
+        if best is None or best_sc < 0.14:
+            if any(cue in text for cue in ("那段经历", "那件事", "刚才那段", "前面那段")):
+                best = active_known[-1]
+        if best is not None and (best_sc >= 0.14 or any(cue in text for cue in ("那段经历", "那件事", "刚才那段", "前面那段"))):
+            result.append(Candidate(
+                kind=best["kind"],
+                key=best.get("memory_key") or "retract:item",
+                content=best["content"][:600],
+                evidence_quote=text,
+                topics=tags,
+                importance=0.6,
+                confidence=1.0,
+                operation="retract",
+                target_id=best["id"],
+            ))
+            handled_revision = True
+    elif active_known and IMMEDIATE_CORRECTION_RE.search(text or ""):
+        q_terms = [t for t in _clean_lookup_terms(text) if t not in {"现在", "最近", "已经", "彻底", "一下", "以后", "不再", "不喝", "不吃"}]
+        neg_obj = re.findall(r"(?:不喝|不吃|不再喝|不再吃|改掉|戒了)([\u4e00-\u9fff]{1,6}?)(?:了|$|[，。！？、\s])", text or "")
+        match_terms = [t for t in (neg_obj + q_terms) if len(t) >= 2]
+        best = None
+        best_sc = 0.0
+        for item in active_known:
+            c_txt = str(item.get("content") or "")
+            hit = any(t in c_txt for t in match_terms)
+            sc = _bigram_overlap(text, c_txt) + (0.35 if hit else 0.0)
+            if hit and sc > best_sc:
+                best_sc = sc
+                best = item
+        if best is not None:
+            result.append(Candidate(
+                kind=best["kind"],
+                key=best.get("memory_key") or ("fact:" + hashlib.sha256(text.strip().encode()).hexdigest()[:12]),
+                content=text[:600],
+                evidence_quote=text,
+                topics=tags,
+                importance=0.82,
+                confidence=1.0,
+                operation="correct",
+                target_id=best["id"],
+            ))
+            handled_revision = True
+
     concise_cues = ("回复简短", "简短回复", "简短一点", "短一点", "太啰嗦")
-    if not is_temp:
+    if not is_temp and not handled_revision:
         if listening_feedback(text):
             result.append(Candidate(
                 kind="habit", key="communication:listen_first",
@@ -1457,7 +1540,7 @@ def demo_extract(text, known, existing_open_loops=None):
                 evidence_quote=text, topics=["交流"], scope="general",
                 is_retelling=is_retell, importance=0.65, confidence=0.9,
             ))
-    if len(text.strip()) >= 6 and not (text.rstrip().endswith(("?", "？")) and not any(word in text for word in ["我今天", "我昨天", "我最近"])):
+    if not handled_revision and len(text.strip()) >= 6 and not (text.rstrip().endswith(("?", "？")) and not any(word in text for word in ["我今天", "我昨天", "我最近"])):
         important = any(word in text.lower() for word in ["录取", "offer", "通过面试", "去世", "毕业", "辞职", "分手", "很重要", "终于"])
         emotion = next((word for word in ["焦虑", "紧张", "难过", "开心", "害怕", "心烦", "烦躁", "疲惫"] if word in text), "")
         note = ""

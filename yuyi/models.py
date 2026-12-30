@@ -105,6 +105,7 @@ class HolisticEpisodeProposal(BaseModel):
     scope: str = Field(default="", max_length=120)
     importance: float = Field(default=0.55, ge=0, le=1)
     topics: list[str] = Field(default_factory=list, max_length=8)
+    message_ids: list[str] = Field(default_factory=list, max_length=12)
     quotes: list[HolisticQuoteRef] = Field(default_factory=list, max_length=4)
     malformed_quotes: int = Field(default=0, ge=0)
 
@@ -116,6 +117,7 @@ class HolisticReviewOutput(BaseModel):
     clear_sections: list[Literal["user_model", "relationship_model", "self_model", "recent_digest"]] = Field(default_factory=list)
     replace_sections: list[Literal["user_model", "relationship_model", "self_model", "recent_digest"]] = Field(default_factory=list)
     retract_claim_ids: list[str] = Field(default_factory=list, max_length=20)
+    pending_tail_message_ids: list[str] = Field(default_factory=list, max_length=16)
     claims: list[HolisticClaim] = Field(default_factory=list, max_length=20)
     episodes: list[HolisticEpisodeProposal] = Field(default_factory=list, max_length=6)
     user_model: str = Field(default="", max_length=2000)

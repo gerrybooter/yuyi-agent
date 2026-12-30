@@ -156,6 +156,7 @@ class Store:
               evidence_json TEXT NOT NULL DEFAULT '[]',
               claims_json TEXT NOT NULL DEFAULT '[]',
               structured_sections_json TEXT NOT NULL DEFAULT '[]',
+              pending_tail_json TEXT NOT NULL DEFAULT '[]',
               last_reviewed_msg_rowid INTEGER NOT NULL DEFAULT 0,
               turns_since_review INTEGER NOT NULL DEFAULT 0,
               dirty INTEGER NOT NULL DEFAULT 0,
@@ -179,6 +180,8 @@ class Store:
                 db.execute("ALTER TABLE holistic_state ADD COLUMN claims_json TEXT NOT NULL DEFAULT '[]'")
             if "structured_sections_json" not in holistic_cols:
                 db.execute("ALTER TABLE holistic_state ADD COLUMN structured_sections_json TEXT NOT NULL DEFAULT '[]'")
+            if "pending_tail_json" not in holistic_cols:
+                db.execute("ALTER TABLE holistic_state ADD COLUMN pending_tail_json TEXT NOT NULL DEFAULT '[]'")
             existing_cols = {row["name"] for row in db.execute("PRAGMA table_info(memories)")}
             for col_name, col_def in MEMORY_MIGRATIONS:
                 if col_name not in existing_cols:

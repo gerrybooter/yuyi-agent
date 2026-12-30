@@ -2,7 +2,7 @@ import json
 import threading
 from collections import defaultdict
 from .store import uid, dumps
-from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags
+from .memory import MemoryEngine, CONTEXT_BYTES, pack, normalized, topic_tags, _bigram_overlap
 from .provider import ProviderError, ToolsUnsupportedError, should_extract_stance
 from .persona import PERSONA_VERSIONS, format_familiarity_context
 from .profile import SELF_VOICE, compose, observe, overview, save_signals
@@ -182,6 +182,7 @@ class ChatService:
                     with self._holistic_meta_lock:
                         self._holistic_status[workspace_id]["state"] = "idle"
                     return
+                write_mode = str(cfg_copy.get("holistic_write_mode") or "standard")
                 output = self.provider.review_holistic(
                     workspace_id,
                     req_id,
@@ -191,10 +192,14 @@ class ChatService:
                     cfg_copy,
                     lifecycle_notices=prepared["lifecycle_notices"],
                     has_more_batches=prepared["has_more_batches"],
+                    persisted_tail_ids=prepared.get("persisted_tail_ids") or [],
+                    write_mode=write_mode,
+                    reason=reason,
                 )
                 with self.locks[workspace_id]:
                     state, rw, outcome = self.holistic.apply_review_output(
-                        workspace_id, prepared, output, reason=reason, check_guard=True, memory_engine=self.memory,
+                        workspace_id, prepared, output, reason=reason, check_guard=True,
+                        memory_engine=self.memory, write_mode=write_mode,
                     )
                 with self._holistic_meta_lock:
                     if outcome == "applied":
@@ -320,6 +325,25 @@ class ChatService:
                     workspace_id, recent, snapshot=holistic_turn_snap,
                 )
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
+            write_mode = str(config.get("holistic_write_mode") or "standard")
+            disable_stance = bool(
+                config.get("disable_stance_extract")
+                or (workspace["strategy"] == "holistic" and write_mode in {"no_stance", "candidate_a", "candidate_b"})
+            )
+            run_foreground_extract = (
+                workspace["strategy"] != "none"
+                and not skip_extract
+                and not current_only
+                and self._should_run_foreground_extract(workspace["strategy"], payload.content, config)
+            )
+            immediate_correction_triggered = bool(
+                workspace["strategy"] == "holistic"
+                and write_mode in {"candidate_a", "candidate_b"}
+                and run_foreground_extract
+            )
+            immediate_withdrawal_triggered = bool(
+                immediate_correction_triggered and self.holistic.is_immediate_withdrawal_cue(payload.content)
+            )
             use_profile = bool(not current_only and workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
                                and persona_mode == "v2_banter")
             config = {**config, "profile_enabled": use_profile}
@@ -330,7 +354,7 @@ class ChatService:
             habit_report = {}
             opened_loops, ext_resolved, auto_resolved = [], [], []
             try:
-                if workspace["strategy"] != "none" and not skip_extract and not current_only:
+                if run_foreground_extract:
                     auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, payload.content, at)
                     pending_loops = [
                         {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
@@ -470,18 +494,54 @@ class ChatService:
                         context = workspace["summary"]
                     selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
                 elif workspace["strategy"] == "holistic":
-                    if holistic_turn_snap is None:
+                    if immediate_withdrawal_triggered:
+                        # 用户在自然语言中明确要求撤回/别再用：
+                        # 1) 若尚未形成底层卡（候选 A 普通轮未逐轮抽卡），识别同窗直接指代的上一条经历原话并立即排除；
+                        # 2) 推进失效序号，确保并发迟到的旧后台复盘必然被判为 discarded_stale。
+                        retracted_any = bool(
+                            changed and self.store.one(
+                                "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action='retracted' AND created_at>=? LIMIT 1",
+                                (workspace_id, at),
+                            )
+                        )
+                        excluded_target_id = None
+                        if not retracted_any:
+                            prior_users = [m for m in recent if m.get("role") == "user" and m.get("id") != message_id]
+                            if prior_users:
+                                if any(cue in payload.content for cue in ("那段经历", "那件事", "刚才那段", "前面那段", "刚才说的", "上面那段")):
+                                    excluded_target_id = prior_users[-1]["id"]
+                                else:
+                                    best_u = max(
+                                        prior_users,
+                                        key=lambda m: _bigram_overlap(payload.content, m.get("content") or ""),
+                                    )
+                                    if _bigram_overlap(payload.content, best_u.get("content") or "") >= 0.14:
+                                        excluded_target_id = best_u["id"]
+                        if excluded_target_id:
+                            self.holistic.exclude_evidence(workspace_id, excluded_target_id)
+                        with self.store.connect() as db:
+                            self.store.log(
+                                db, workspace_id, None, "holistic_source_invalidated",
+                                "用户自然语言要求撤回或不再使用旧经历，作废在途旧复盘快照",
+                                None, {"message_id": message_id, "excluded_target_id": excluded_target_id}, at,
+                            )
+                            self.holistic.mark_dirty(db, workspace_id, at=at)
+                        holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+                    elif holistic_turn_snap is None:
                         self.memory.maintain(workspace_id)
                         holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
                     elif changed:
                         # 仅当本轮抽取确实写入/修改了卡片时刷新快照中的卡片与阻断状态
                         holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
                     corrected_this_turn = bool(
-                        workspace["strategy"] != "none" and not skip_extract
-                        and any(c for c in changed)
-                        and self.store.one(
-                            "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
-                            (workspace_id, at),
+                        immediate_correction_triggered
+                        or (
+                            workspace["strategy"] != "none" and not skip_extract
+                            and any(c for c in changed)
+                            and self.store.one(
+                                "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
+                                (workspace_id, at),
+                            )
                         )
                     )
                     minimal_greet = bool(turn_policy == "normal" and is_minimal_greeting(payload.content))
@@ -763,6 +823,7 @@ class ChatService:
                 stance_ids: list[str] = []
                 if (
                     workspace["strategy"] in {"lifecycle", "holistic"}
+                    and not disable_stance
                     and not current_only
                     and reply_meta.get("scene") != "identity"
                     and should_extract_stance(text)
@@ -918,6 +979,10 @@ class ChatService:
                             (workspace_id, payload.request_id),
                         )
                     if holistic_debug is not None:
+                        holistic_debug["write_mode"] = write_mode
+                        holistic_debug["foreground_extract_ran"] = bool(run_foreground_extract)
+                        holistic_debug["stance_extract_enabled"] = not disable_stance
+                        holistic_debug["immediate_correction_triggered"] = immediate_correction_triggered
                         holistic_debug["reviewed_this_turn"] = review_mode == "sync"
                         holistic_debug["review_queued"] = review_mode == "background"
                         holistic_debug["review_mode"] = review_mode
@@ -1011,12 +1076,27 @@ class ChatService:
                     warnings.append(str(exc))
 
             self.memory.maintain(workspace_id)
+            immediate_correction_triggered = bool(
+                workspace["strategy"] == "holistic"
+                and write_mode in {"candidate_a", "candidate_b"}
+                and run_foreground_extract
+            )
+            if immediate_correction_triggered and self.holistic.is_immediate_withdrawal_cue(user_text):
+                with self.store.connect() as db:
+                    self.store.log(
+                        db, workspace_id, None, "holistic_source_invalidated",
+                        "回放自然语言撤回要求，作废旧复盘快照", None, {"message_id": message_id}, at,
+                    )
+                    self.holistic.mark_dirty(db, workspace_id, at=at)
             if workspace["strategy"] == "holistic":
                 corrected_this_turn = bool(
-                    any(c for c in changed)
-                    and self.store.one(
-                        "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
-                        (workspace_id, at),
+                    immediate_correction_triggered
+                    or (
+                        any(c for c in changed)
+                        and self.store.one(
+                            "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
+                            (workspace_id, at),
+                        )
                     )
                 )
 
