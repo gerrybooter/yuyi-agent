@@ -1371,6 +1371,7 @@ def _build_and_probe_yuyi(
         "theme": theme["id"],
         "variant": variant_key,
         "build_status": "in_progress",
+        "build_eligible_for_comparison": False,
         "failure_stage": "",
         "build_error": "",
         "build_latency_ms": 0.0,
@@ -1435,6 +1436,13 @@ def _build_and_probe_yuyi(
                     "calls": len(rev_calls),
                     "warnings": rev_w,
                 })
+                if rev_o != "applied":
+                    build_failed = True
+                    row["build_status"] = "failed"
+                    row["build_eligible_for_comparison"] = False
+                    row["failure_stage"] = "holistic_review"
+                    row["build_error"] = f"history_end_{rev_o}"
+                    _append_sanitized_log(attempts_log, f"[ERROR] arm={arm_name} theme={theme['id']} variant={variant_key} stage=holistic_review outcome={rev_o}", secrets)
             except ProviderError as rev_exc:
                 rev_calls = _query_new_calls(store, pre_rid, "build")
                 err_tag = _safe_error_tag(rev_exc, secrets)
@@ -1442,7 +1450,11 @@ def _build_and_probe_yuyi(
                     wid, reason="history_end", error=type(rev_exc).__name__,
                     action="holistic_review_failed", log_msg="建库末整体复盘失败，已保留上一版有效认识",
                 )
+                build_failed = True
+                row["build_status"] = "failed"
+                row["build_eligible_for_comparison"] = False
                 row["failure_stage"] = "holistic_review"
+                row["build_error"] = err_tag
                 build_log.append({
                     "day": variant["sessions"][-1]["day"],
                     "review_mode": "failed",
@@ -1454,29 +1466,54 @@ def _build_and_probe_yuyi(
                 })
                 _append_sanitized_log(attempts_log, f"[ERROR] arm={arm_name} theme={theme['id']} variant={variant_key} stage=holistic_review err={err_tag}", secrets)
 
-        for tag in variant.get("exclude_tags") or []:
-            mid = tagged_msgs.get(tag)
-            if mid:
-                service.holistic.exclude_evidence(wid, mid)
-                pre_rid = _max_call_rowid(store)
-                _, ex_w, ex_o = service.holistic.review_with_outcome(
-                    wid, uid(), provider, service.memory, run_cfg, reason="exclude_rebuild",
-                )
-                ex_calls = _query_new_calls(store, pre_rid, "build")
-                build_log.append({
-                    "day": variant["probe_day"],
-                    "review_mode": "sync" if ex_o == "applied" else ex_o,
-                    "review_reason": "exclude_rebuild",
-                    "written_cards": 0,
-                    "stances": 0,
-                    "calls": len(ex_calls),
-                    "warnings": ex_w,
-                })
+        if not build_failed:
+            for tag in variant.get("exclude_tags") or []:
+                mid = tagged_msgs.get(tag)
+                if mid:
+                    service.holistic.exclude_evidence(wid, mid)
+                    pre_rid = _max_call_rowid(store)
+                    _, ex_w, ex_o = service.holistic.review_with_outcome(
+                        wid, uid(), provider, service.memory, run_cfg, reason="exclude_rebuild",
+                    )
+                    ex_calls = _query_new_calls(store, pre_rid, "build")
+                    build_log.append({
+                        "day": variant["probe_day"],
+                        "review_mode": "sync" if ex_o == "applied" else ex_o,
+                        "review_reason": "exclude_rebuild",
+                        "written_cards": 0,
+                        "stances": 0,
+                        "calls": len(ex_calls),
+                        "warnings": ex_w,
+                    })
+                    if ex_o != "applied":
+                        build_failed = True
+                        row["build_status"] = "failed"
+                        row["build_eligible_for_comparison"] = False
+                        row["failure_stage"] = "exclude_rebuild"
+                        row["build_error"] = f"exclude_rebuild_{ex_o}"
+                        break
 
         with store.connect() as db:
             db.execute("UPDATE workspaces SET clock_days=? WHERE id=?", (variant["probe_day"], wid))
         service.memory.maintain(wid)
-        row["build_status"] = "completed"
+        service.wait_holistic_review(wid)
+        st_post = service.holistic.get_state(wid)
+        if not build_failed:
+            if service.is_holistic_reviewing(wid):
+                build_failed = True
+                row["build_status"] = "failed"
+                row["build_eligible_for_comparison"] = False
+                row["failure_stage"] = "review_timeout"
+                row["build_error"] = "background_review_timeout"
+            elif st_post.get("pending_messages", 0) > 0 or st_post.get("batch_pending") or st_post.get("rebuild_active"):
+                build_failed = True
+                row["build_status"] = "failed"
+                row["build_eligible_for_comparison"] = False
+                row["failure_stage"] = "holistic_review"
+                row["build_error"] = f"pending_messages_remaining:{st_post.get('pending_messages', 0)}"
+            else:
+                row["build_status"] = "completed"
+                row["build_eligible_for_comparison"] = True
     except Exception as exc:
         service.wait_holistic_review(wid)
         build_failed = True
@@ -1520,8 +1557,9 @@ def _build_and_probe_yuyi(
 
     if build_failed:
         unrun_reason = stop_reason or "build_failed"
+        fail_stage = row.get("failure_stage") or "yuyi_build"
         row["probes"] = [
-            existing_completed[p["kind"]] if p["kind"] in existing_completed else _unrun_probe_record(p, unrun_reason, failure_stage="yuyi_build")
+            existing_completed[p["kind"]] if p["kind"] in existing_completed else _unrun_probe_record(p, unrun_reason, failure_stage=fail_stage)
             for p in theme["probes"]
         ]
         if on_progress:
@@ -1679,6 +1717,7 @@ def _build_and_probe_markdown(
         "theme": theme["id"],
         "variant": variant_key,
         "build_status": "in_progress",
+        "build_eligible_for_comparison": False,
         "failure_stage": "",
         "build_error": "",
         "build_latency_ms": 0.0,
@@ -1716,8 +1755,10 @@ def _build_and_probe_markdown(
                 cur_stage = "md_exclude_rebuild"
                 arm.exclude_message(mid, (origin + timedelta(days=variant["probe_day"])).isoformat())
         row["build_status"] = "completed"
+        row["build_eligible_for_comparison"] = True
     except Exception as exc:
         build_failed = True
+        row["build_eligible_for_comparison"] = False
         if _is_budget_error(exc, arm_budget):
             scope = arm_budget.exhausted_scope or "global"
             stop_reason = "arm_budget_exhausted" if scope == "arm" else "budget_exhausted"
@@ -2312,19 +2353,55 @@ def _export_blind_review(
     rng = random.Random(derived_seed)
 
     indexed: dict[tuple[str, str, str, str], dict] = {}
+    row_status_by_key: dict[tuple[str, str, str], dict] = {}
     for row in results:
+        row_key = (row["arm"], row["theme"], row["variant"])
+        build_ok = (
+            row.get("build_status", "completed") == "completed"
+            and row.get("build_eligible_for_comparison", True) is not False
+        )
+        row_status_by_key[row_key] = {
+            "build_ok": build_ok,
+            "build_status": row.get("build_status", "completed"),
+            "probes": {p["kind"]: p for p in (row.get("probes") or [])},
+        }
+        if not build_ok:
+            continue
         for p in row.get("probes") or []:
             if p.get("status", "completed") == "completed":
                 indexed[(row["arm"], row["theme"], row["variant"], p["kind"])] = p
     themes_by_id = {t["id"]: t for t in fixture["themes"]}
+    run_themes = {row["theme"] for row in results}
 
     blind_items = []
     key_map = []
+    skipped_ineligible: list[dict] = []
     detected_offline_reply = bool(is_offline_drill)
     for idx, spec in enumerate(fixture.get("blind_sample_12") or [], start=1):
+        if spec["theme"] not in run_themes:
+            continue
         rec_a = indexed.get((arm_a, spec["theme"], spec["variant"], spec["probe_kind"]))
         rec_b = indexed.get((arm_b, spec["theme"], spec["variant"], spec["probe_kind"]))
         if not rec_a or not rec_b:
+            reasons = []
+            for arm_x in (arm_a, arm_b):
+                info = row_status_by_key.get((arm_x, spec["theme"], spec["variant"]))
+                if not info:
+                    reasons.append(f"missing_arm_row:{arm_x}")
+                elif not info["build_ok"]:
+                    reasons.append(f"arm_build_failed:{arm_x}:{info['build_status']}")
+                else:
+                    pr = info["probes"].get(spec["probe_kind"])
+                    if not pr:
+                        reasons.append(f"probe_missing:{arm_x}")
+                    elif pr.get("status") != "completed":
+                        reasons.append(f"probe_{pr.get('status')}:{arm_x}:{pr.get('unrun_reason') or pr.get('failure_stage') or ''}")
+            skipped_ineligible.append({
+                "theme": spec["theme"],
+                "variant": spec["variant"],
+                "probe_kind": spec["probe_kind"],
+                "reason": "; ".join(reasons) or "ineligible_sample",
+            })
             continue
         if _OFFLINE_DRILL_REPLY_RE.search(str(rec_a.get("reply") or "").strip()) or _OFFLINE_DRILL_REPLY_RE.search(str(rec_b.get("reply") or "").strip()):
             detected_offline_reply = True
@@ -2370,6 +2447,8 @@ def _export_blind_review(
             "pair_arms": [arm_a, arm_b],
             "is_offline_drill": detected_offline_reply,
             "pair_count": len(key_map),
+            "skipped_ineligible_count": len(skipped_ineligible),
+            "skipped_ineligible_pairs": skipped_ineligible,
             "mapping": key_map,
         },
         secrets,
@@ -2466,6 +2545,12 @@ def export_blind_review_from_report(
     rep_path = Path(report_path)
     report = json.loads(rep_path.read_text(encoding="utf-8"))
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
+    current_fixture_sha = _fixture_sha256()
+    report_fixture_sha = str(report.get("fixture_sha256") or "")
+    if report_fixture_sha and report_fixture_sha != current_fixture_sha:
+        raise ValueError(
+            f"样本文件摘要不匹配，拒绝导出盲评（报告={report_fixture_sha[:12]}，当前样本={current_fixture_sha[:12]}），防止历史预览与实际报告不符。"
+        )
     target_dir = Path(out_dir) if out_dir else (rep_path.parent / "blind_exports")
     target_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2676,6 +2761,13 @@ def run_comparison(
             return reasons[0]
         if live and max_calls <= initial_used:
             return "budget_already_exhausted"
+        cur_res = _ordered_results()
+        if any(
+            r.get("build_status") not in {"completed", "in_progress"}
+            or any(p.get("status") in {"failed", "unrun"} for p in (r.get("probes") or []))
+            for r in cur_res
+        ):
+            return "completed_with_failures"
         return "completed"
 
     def _persist_report(blind_html_path: Path | None = None, blind_key_path: Path | None = None) -> dict:

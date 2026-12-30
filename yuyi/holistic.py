@@ -2629,12 +2629,15 @@ class HolisticEngine:
             "rejected_ops": [],
         }
 
-        # v0.6.0/v0.7.1: 区分片段成员（message_ids）与事实证据（quotes）两种关联并严格核验
+        # v0.6.0/v0.7.2: 区分片段成员（message_ids）与事实证据（quotes）两种关联并严格核验；
+        # 任一经历片段核验失败时整批拒收并保留全部待整理消息，杜绝部分提交跳过失败片段。
         verified_episodes: list[tuple[HolisticEpisodeProposal, list[dict], list[str]]] = []
+        rejected_episode_count = 0
         for ep in (output.episodes or []):
             if getattr(ep, "malformed_message_ids", 0) > 0:
                 warnings.append(f"复盘经历提案「{ep.key}」包含格式残缺的 message_ids，已拦截。")
                 claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "malformed_message_ids"})
+                rejected_episode_count += 1
                 continue
             ep_mids = [str(x).strip() for x in (getattr(ep, "message_ids", None) or []) if str(x).strip()]
             ep_mid_set: set[str] | None = None
@@ -2642,16 +2645,19 @@ class HolisticEngine:
                 if any(mid not in reviewed_idx_by_id or mid not in live_valid_ids for mid in ep_mids):
                     warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 包含不存在或越批消息，已拦截。")
                     claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_invalid_message_id"})
+                    rejected_episode_count += 1
                     continue
                 ep_idxs = [reviewed_idx_by_id[mid] for mid in ep_mids]
                 if len(set(ep_mids)) != len(ep_mids) or ep_idxs != sorted(ep_idxs):
                     warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 存在重复或非时间有序，已拦截。")
                     claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_unordered_message_ids"})
+                    rejected_episode_count += 1
                     continue
                 ep_sessions = {reviewed_by_id[mid]["session_id"] for mid in ep_mids}
                 if len(ep_sessions) != 1:
                     warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 跨越多个会话，已拦截。")
                     claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_cross_session"})
+                    rejected_episode_count += 1
                     continue
                 ep_sess = next(iter(ep_sessions))
                 expected_slice = [
@@ -2661,15 +2667,18 @@ class HolisticEngine:
                 if ep_mids != expected_slice:
                     warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 在会话内不连续，已拦截。")
                     claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_noncontiguous_segment"})
+                    rejected_episode_count += 1
                     continue
                 ep_mid_set = set(ep_mids)
                 if any(not pair_ids_by_msg_id.get(mid, {mid}).issubset(ep_mid_set) for mid in ep_mids):
                     warnings.append(f"复盘经历提案「{ep.key}」的 message_ids 拆散了成对问答，已拦截。")
                     claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "episode_incomplete_qa_pair"})
+                    rejected_episode_count += 1
                     continue
             if getattr(ep, "malformed_quotes", 0) > 0 or not ep.quotes:
                 warnings.append(f"复盘经历提案「{ep.key}」缺少有效原话引文或引文格式残缺，已拦截。")
                 claim_audit["rejected_ops"].append({"op": "episode", "claim_id": ep.key, "reason": "missing_or_malformed_quotes"})
+                rejected_episode_count += 1
                 continue
             ok_ep_quotes: list[dict] = []
             ep_failed = False
@@ -2686,8 +2695,17 @@ class HolisticEngine:
                     ep_failed = True
             if ep_failed or not ok_ep_quotes:
                 warnings.append(f"复盘经历提案「{ep.key}」含未通过实时核验的引文或片段范围冲突，整条已拦截。")
+                rejected_episode_count += 1
                 continue
             verified_episodes.append((ep, ok_ep_quotes, ep_mids))
+
+        if rejected_episode_count > 0:
+            warnings.append("本批存在未通过核验的经历片段，已整批拒收并保留全部待整理消息以便重试。")
+            return _reject_review(
+                "部分经历片段核验未通过",
+                "partial_episode_validation_failed",
+                {"rejected_ops": claim_audit["rejected_ops"][:10], "rejected_episodes": rejected_episode_count},
+            )
 
         # Only verified updates, explicit retracts, and explicit clears/replaces can change a section.
         # Strict operation semantics (v0.6.4 + v0.7.1 unified plan validation):
@@ -3305,6 +3323,22 @@ class HolisticEngine:
             return _reject_review(
                 "操作或引文核验未通过",
                 "validation_failed",
+                {"rejected_ops": claim_audit["rejected_ops"][:10]},
+            )
+
+        if not output.unchanged and not (
+            any_structured_mutation
+            or updates
+            or verified_episodes
+            or clears
+            or retract_ids
+            or next_tail_msgs
+            or claim_audit["kept"]
+        ):
+            warnings.append("本次复盘声明 unchanged=false 但未包含任何有效变更，已拒绝提交并保留待整理消息。")
+            return _reject_review(
+                "复盘声明有变化但未输出任何有效操作",
+                "empty_non_unchanged_output",
                 {"rejected_ops": claim_audit["rejected_ops"][:10]},
             )
 

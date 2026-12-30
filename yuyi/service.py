@@ -1133,8 +1133,8 @@ class ChatService:
                             history_mode=history_mode, forced_mention_policy=forced_mp,
                         )
                         context = assembled["context"]
-                    if clarification_notice:
-                        context = "\n\n".join(filter(None, (clarification_notice, context)))
+                        if clarification_notice:
+                            context = "\n\n".join(filter(None, (clarification_notice, context)))
                         if holistic_debug is not None:
                             holistic_debug["lookup"] = assembled["lookup"]
                             holistic_debug["budget_used"] = assembled["budget_used"]

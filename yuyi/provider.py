@@ -1191,12 +1191,21 @@ class Provider:
                 raise ValueError("No recognized review fields")
             # Let Pydantic parse booleans. In Python bool("false") is True.
             malformed_fields: list[str] = []
-            payload_change_keys = valid_sections | {
+            payload_list_keys = (
                 "claims", "episodes", "clear_sections", "replace_sections",
                 "retract_claim_ids", "pending_tail_message_ids",
-            }
-            if data.get("unchanged") in (False, "false", "False", 0) and not (set(data) & payload_change_keys):
-                malformed_fields.append("missing_review_payload")
+            )
+            if data.get("unchanged") in (False, "false", "False", 0):
+                has_nonempty_list = any(
+                    isinstance(data.get(k), list) and len(data.get(k)) > 0
+                    for k in payload_list_keys
+                )
+                has_nonempty_legacy = any(
+                    isinstance(data.get(s), str) and bool(data.get(s).strip())
+                    for s in valid_sections
+                )
+                if not (has_nonempty_list or has_nonempty_legacy):
+                    malformed_fields.append("missing_review_payload")
             if "clear_sections" in data and data["clear_sections"] is not None:
                 if not isinstance(data["clear_sections"], list) or any(
                     not isinstance(s, str) or s not in valid_sections for s in data["clear_sections"]

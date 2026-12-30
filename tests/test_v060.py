@@ -118,8 +118,16 @@ def test_multi_turn_episode_grouping_no_double_reinforcement_and_respects_edits_
         ],
     )
     state, warnings, outcome = h.apply_review_output(wid, prepared, out, memory_engine=m)
-    assert outcome == "applied"
+    # v0.7.2: 含非法经历提案的混合批次整批拒收，不部分推进游标，也不写入半成品卡片
+    assert outcome == "rejected"
     assert any("fake_ep" in w or "原话核验" in w for w in warnings)
+    assert len(m.list(wid)) == 0
+
+    # 重试仅提交合法片段后整批通过，且继续验证归并、无重复强化、手改保护与排除语义
+    prepared_retry = h.prepare_review_inputs(wid, m)
+    clean_out = HolisticReviewOutput(claims=out.claims, episodes=[out.episodes[0]])
+    state, warnings, outcome = h.apply_review_output(wid, prepared_retry, clean_out, memory_engine=m)
+    assert outcome == "applied"
 
     cards = m.list(wid)
     assert len(cards) == 1
