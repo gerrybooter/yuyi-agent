@@ -290,21 +290,24 @@ class ChatService:
         session_id: str,
         current_message_id: str,
         control_intent: dict,
-    ) -> str | None:
-        """仅在意图与目标均明确无歧义时解析本地撤回对象；绝不按最后一张全局卡或模糊相似度猜删。"""
+    ) -> dict:
+        """把意图识别、目标解析与执行彻底分离：
+        - 出现明确名称时优先按名称精确匹配，绝不被“那段经历”覆盖；
+        - 名称匹配不到、命中多条、或与近指回指（刚才/上一条）冲突时一律不猜删，返回待澄清状态及可疑候选；
+        - 仅在无名称且有明确同窗回指时取同窗最近一条有效用户消息。
+        """
         if control_intent.get("kind") != "source_withdrawal":
-            return None
+            return {"status": "none", "target_id": None, "candidate_ids": [], "reason": ""}
         excluded_all = self.holistic.excluded_message_ids_with_paired(workspace_id)
         control_ids = self.holistic._control_message_ids(workspace_id)
         skip_ids = excluded_all | control_ids | {current_message_id}
 
-        if control_intent.get("explicit_backref"):
-            session_msgs = self.store.messages(workspace_id, session_id, limit=30)
-            prior_users = [
-                m for m in session_msgs
-                if m.get("role") == "user" and m.get("id") not in skip_ids
-            ]
-            return prior_users[-1]["id"] if prior_users else None
+        session_msgs = self.store.messages(workspace_id, session_id, limit=30)
+        prior_session_users = [
+            m for m in session_msgs
+            if m.get("role") == "user" and m.get("id") not in skip_ids
+        ]
+        last_session_user_id = prior_session_users[-1]["id"] if prior_session_users else None
 
         named = (control_intent.get("named_target") or "").strip()
         if named:
@@ -313,14 +316,37 @@ class ChatService:
                 (workspace_id,),
             )
             matches = [m["id"] for m in all_users if m["id"] not in skip_ids and named in (m.get("content") or "")]
-            if len(matches) == 1:
-                return matches[0]
-        return None
+            if len(matches) == 0:
+                return {"status": "not_found", "target_id": None, "candidate_ids": [], "reason": "named_target_not_found"}
+            if len(matches) > 1:
+                return {"status": "ambiguous", "target_id": None, "candidate_ids": matches, "reason": "named_target_multiple_matches"}
+            matched_id = matches[0]
+            if control_intent.get("recency_backref") and last_session_user_id and matched_id != last_session_user_id:
+                return {
+                    "status": "conflict",
+                    "target_id": None,
+                    "candidate_ids": [matched_id, last_session_user_id],
+                    "reason": "named_and_recency_conflict",
+                }
+            return {"status": "resolved", "target_id": matched_id, "candidate_ids": [matched_id], "reason": "named_target_unique"}
+
+        if control_intent.get("explicit_backref"):
+            if last_session_user_id:
+                return {
+                    "status": "resolved",
+                    "target_id": last_session_user_id,
+                    "candidate_ids": [last_session_user_id],
+                    "reason": "same_session_backref",
+                }
+            return {"status": "not_found", "target_id": None, "candidate_ids": [], "reason": "no_prior_session_message"}
+
+        return {"status": "ambiguous", "target_id": None, "candidate_ids": [], "reason": "target_unspecified"}
 
     def _run_turn_controls_and_extract(
         self,
         workspace: dict,
         session_id: str,
+        turn_id: str,
         message_id: str,
         request_id: str,
         user_text: str,
@@ -332,10 +358,11 @@ class ChatService:
         skip_extract: bool,
         use_profile: bool,
     ) -> dict:
-        """chat() 与 replay_fixed_turn() 共用的前段控制、过滤与抽取管线：
-        1) 先执行不依赖模型的本地提醒抑制/闭环（P0-4，与前台抽卡解耦，尊重 current_only）；
-        2) 先执行显式且目标明确的本地来源撤回（P0-3，早于 recent/known/snapshot 与任何模型请求）；
-        3) 刷新快照、重建 recent 与 known 后再按需执行前台抽取。
+        """chat() 与 replay_fixed_turn() 共用的前段控制、过滤与抽取管线（按 turn_id 绑定幂等回执）：
+        1) 若 turns.control_receipt_json 已落盘，只读回执，绝不在失败重试/同请求重发/重生成/重启后重复执行控制；
+        2) 首次执行时在同一原子 SQLite 事务内完成提醒控制、目标明确的来源撤回/单源撤卡与回执持久化；
+        3) 目标不明/多命中/冲突时不永久排除，仅在当轮临时隐藏可疑候选并提示澄清；
+        4) 刷新快照、重建 recent 与 known 后再按需执行前台抽取。
         """
         workspace_id = workspace["id"]
         current_only = turn_policy == "current_only"
@@ -349,47 +376,111 @@ class ChatService:
         control_intent = self.holistic.classify_user_control_intent(user_text, history_mode)
         excluded_target_id: str | None = None
         local_withdrawal_executed = False
+        withdrawal_resolution = "none"
+        suspect_candidate_ids: list[str] = []
+        control_receipt_state = "noop"
 
-        # 1) 本地提醒控制（抑制 / 闭环）从前台抽卡解耦：standard 与候选 A/B 均一致执行，仍严格尊重 current_only
-        if workspace["strategy"] != "none" and not current_only and not skip_extract:
-            auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, user_text, at)
+        # 1) 按稳定 turn_id 检查是否已有持久化控制回执（重试会更换 request_id，绝不依赖 request_id 去重）
+        turn_row = self.store.one("SELECT control_receipt_json FROM turns WHERE id=?", (turn_id,))
+        saved_receipt = None
+        if turn_row and (turn_row.get("control_receipt_json") or "").strip():
+            try:
+                parsed_receipt = json.loads(turn_row["control_receipt_json"])
+                if isinstance(parsed_receipt, dict) and parsed_receipt.get("state") in {"applied", "clarification_needed", "noop"}:
+                    saved_receipt = parsed_receipt
+            except ValueError:
+                saved_receipt = None
 
-        # 2) 显式且目标明确的来源撤回：先在本地完成排除与单源撤卡，再构建当轮可见历史与快照
-        if workspace["strategy"] != "none" and not current_only and not skip_extract and control_intent["kind"] == "source_withdrawal":
-            excluded_target_id = self._resolve_explicit_withdrawal_target(
-                workspace_id, session_id, message_id, control_intent,
+        if saved_receipt is not None:
+            control_receipt_state = str(saved_receipt.get("state") or "noop")
+            withdrawal_resolution = str(saved_receipt.get("resolution_status") or "none")
+            excluded_target_id = saved_receipt.get("excluded_target_id") or None
+            local_withdrawal_executed = bool(saved_receipt.get("local_withdrawal_executed"))
+            suspect_candidate_ids = [str(x) for x in (saved_receipt.get("candidate_ids") or []) if str(x)]
+            changed.extend(str(x) for x in (saved_receipt.get("retracted_card_ids") or []) if str(x))
+            auto_resolved = [str(x) for x in (saved_receipt.get("auto_resolved_loop_ids") or []) if str(x)]
+        elif workspace["strategy"] != "none" and not current_only and not skip_extract:
+            resolution = (
+                self._resolve_explicit_withdrawal_target(workspace_id, session_id, message_id, control_intent)
+                if control_intent["kind"] == "source_withdrawal"
+                else {"status": "none", "target_id": None, "candidate_ids": [], "reason": ""}
             )
-            if excluded_target_id:
-                all_rows = self.store.rows(
-                    "SELECT rowid, id, session_id, role, content, created_at, request_id FROM messages WHERE workspace_id=? ORDER BY rowid ASC",
-                    (workspace_id,),
+            withdrawal_resolution = resolution["status"]
+            target_id = resolution.get("target_id")
+            suspect_candidate_ids = list(resolution.get("candidate_ids") or [])
+
+            with self.store.connect() as db:
+                db.execute("BEGIN IMMEDIATE")
+                # 1a) 本地提醒抑制/闭环（0 LLM 调用，从前台抽卡解耦）
+                auto_resolved = self.proactive.handle_user_message_side_effects(
+                    workspace_id, user_text, at, connection=db,
                 )
-                paired_asst = self.holistic._paired_assistant_ids(all_rows, {excluded_target_id})
-                retracted_cards = self.memory.retract_single_source_cards_for_messages(
-                    workspace_id,
-                    {excluded_target_id, *paired_asst},
-                    reason="用户自然语言明确撤回该段经历来源",
-                    at=at,
-                )
-                changed.extend(retracted_cards)
-                if workspace["strategy"] == "holistic":
-                    self.holistic.exclude_evidence(workspace_id, excluded_target_id)
-                    with self.store.connect() as db:
+                retracted_cards: list[str] = []
+                # 1b) 仅在肯定命令且目标唯一明确时执行永久排除与单源撤卡
+                if control_intent["kind"] == "source_withdrawal" and withdrawal_resolution == "resolved" and target_id:
+                    all_rows = [
+                        dict(r)
+                        for r in db.execute(
+                            "SELECT rowid, id, session_id, role, content, created_at, request_id FROM messages WHERE workspace_id=? ORDER BY rowid ASC",
+                            (workspace_id,),
+                        ).fetchall()
+                    ]
+                    paired_asst = self.holistic._paired_assistant_ids(all_rows, {target_id})
+                    retracted_cards = self.memory.retract_single_source_cards_for_messages(
+                        workspace_id,
+                        {target_id, *paired_asst},
+                        reason="用户自然语言明确撤回该段经历来源",
+                        at=at,
+                        connection=db,
+                    )
+                    if workspace["strategy"] == "holistic":
+                        self.holistic.exclude_evidence(workspace_id, target_id, connection=db, at=at)
                         self.store.log(
                             db, workspace_id, None, "holistic_source_invalidated",
                             "用户自然语言明确要求撤回或不再使用旧经历，已先行排除并作废旧快照",
-                            None, {"message_id": message_id, "excluded_target_id": excluded_target_id}, at,
+                            None, {"message_id": message_id, "turn_id": turn_id, "excluded_target_id": target_id}, at,
                         )
-                local_withdrawal_executed = True
-            if workspace["strategy"] == "holistic" and control_intent.get("is_control_command"):
-                with self.store.connect() as db:
+                    excluded_target_id = target_id
+                    local_withdrawal_executed = True
+                    changed.extend(retracted_cards)
+                    control_receipt_state = "applied"
+                elif control_intent["kind"] == "source_withdrawal" and withdrawal_resolution in {"not_found", "ambiguous", "conflict"}:
+                    control_receipt_state = "clarification_needed"
+                else:
+                    control_receipt_state = "applied" if auto_resolved else "noop"
+
+                if workspace["strategy"] == "holistic" and control_intent.get("is_control_command"):
                     self.store.log(
                         db, workspace_id, None, "holistic_control_message",
                         "纯记忆控制指令，不作为普通经历写入记忆或复盘",
-                        None, {"message_id": message_id, "excluded_target_id": excluded_target_id}, at,
+                        None,
+                        {
+                            "message_id": message_id,
+                            "turn_id": turn_id,
+                            "excluded_target_id": excluded_target_id,
+                            "resolution_status": withdrawal_resolution,
+                        },
+                        at,
                     )
 
-        # 3) 在本地控制全部落库后再构建当轮可见 recent、snapshot 与 known（当轮绝不泄露刚排除的原话）
+                receipt_payload = {
+                    "state": control_receipt_state,
+                    "turn_id": turn_id,
+                    "user_message_id": message_id,
+                    "control_intent_kind": control_intent["kind"],
+                    "resolution_status": withdrawal_resolution,
+                    "excluded_target_id": excluded_target_id,
+                    "candidate_ids": suspect_candidate_ids if control_receipt_state == "clarification_needed" else [],
+                    "local_withdrawal_executed": local_withdrawal_executed,
+                    "retracted_card_ids": retracted_cards,
+                    "auto_resolved_loop_ids": auto_resolved,
+                }
+                db.execute(
+                    "UPDATE turns SET control_receipt_json=? WHERE id=?",
+                    (dumps(receipt_payload), turn_id),
+                )
+
+        # 2) 在本地控制全部落库后再构建当轮可见 recent、snapshot 与 known（当轮绝不泄露刚排除的原话）
         context_cutoff = self.store.context_cutoff(workspace_id)
         recent = [
             m for m in self.store.messages(workspace_id, session_id, limit=13)
@@ -397,15 +488,33 @@ class ChatService:
         ]
         holistic_turn_snap = None
         stale_window_dropped = 0
+        temp_hide_ids: set[str] = set()
         if current_only:
             recent = []
         elif workspace["strategy"] == "holistic":
             self.memory.maintain(workspace_id)
             holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+            # 目标不明/冲突时：不永久排除，仅在当轮内存快照中临时避开可疑候选及其配对回复
+            if control_receipt_state == "clarification_needed" and suspect_candidate_ids:
+                paired_suspect = self.holistic._paired_assistant_ids(
+                    holistic_turn_snap["all_rows"], set(suspect_candidate_ids),
+                )
+                temp_hide_ids = set(suspect_candidate_ids) | paired_suspect
+                holistic_turn_snap["excluded_all"] = set(holistic_turn_snap["excluded_all"]) | temp_hide_ids
             excluded = self.holistic.excluded_message_ids_with_paired(workspace_id, snapshot=holistic_turn_snap)
             recent = [m for m in recent if m["id"] not in excluded]
             recent, stale_window_dropped = self.holistic.filter_recent_window_messages(
                 workspace_id, recent, snapshot=holistic_turn_snap,
+            )
+        elif control_receipt_state == "clarification_needed" and suspect_candidate_ids:
+            temp_hide_ids = set(suspect_candidate_ids)
+            recent = [m for m in recent if m["id"] not in temp_hide_ids]
+
+        clarification_notice = ""
+        if control_receipt_state == "clarification_needed":
+            clarification_notice = (
+                "【控制目标待澄清】用户本轮表达了撤回或删除记忆的意向，但未能唯一定位目标（未执行任何永久排除或删卡）。"
+                "严禁向用户声称“已撤回/已删除/不再使用”；请避开可疑旧经历，直接请用户指明具体想撤回哪一条内容。"
             )
 
         run_foreground_extract = (
@@ -489,6 +598,8 @@ class ChatService:
                 if holistic_turn_snap is None:
                     self.memory.maintain(workspace_id)
                 holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+                if temp_hide_ids:
+                    holistic_turn_snap["excluded_all"] = set(holistic_turn_snap["excluded_all"]) | temp_hide_ids
                 excluded = self.holistic.excluded_message_ids_with_paired(workspace_id, snapshot=holistic_turn_snap)
                 recent = [m for m in recent if m["id"] not in excluded]
                 recent, extra_stale = self.holistic.filter_recent_window_messages(
@@ -513,6 +624,9 @@ class ChatService:
         )
         return {
             "control_intent": control_intent,
+            "withdrawal_resolution": withdrawal_resolution,
+            "control_receipt_state": control_receipt_state,
+            "clarification_notice": clarification_notice,
             "excluded_target_id": excluded_target_id,
             "local_withdrawal_executed": local_withdrawal_executed,
             "context_cutoff": context_cutoff,
@@ -672,11 +786,14 @@ class ChatService:
                 config["mention_policy"] = "no_past_mention"
             try:
                 pre = self._run_turn_controls_and_extract(
-                    workspace, session_id, message_id, payload.request_id, payload.content, at,
+                    workspace, session_id, turn_id, message_id, payload.request_id, payload.content, at,
                     history_mode=history_mode, turn_policy=turn_policy, config=config,
                     skip_extract=skip_extract, use_profile=use_profile,
                 )
                 control_intent = pre["control_intent"]
+                withdrawal_resolution = pre["withdrawal_resolution"]
+                control_receipt_state = pre["control_receipt_state"]
+                clarification_notice = pre["clarification_notice"]
                 excluded_target_id = pre["excluded_target_id"]
                 local_withdrawal_executed = pre["local_withdrawal_executed"]
                 context_cutoff = pre["context_cutoff"]
@@ -803,6 +920,7 @@ class ChatService:
                         and persona_mode != "v1_calm"
                         and turn_policy == "normal"
                         and not minimal_greet
+                        and control_receipt_state != "clarification_needed"
                         and (has_older or has_active_claims)
                         and config.get("holistic_tool_lookup", True)
                         and hasattr(self.provider, "reply_with_tools")
@@ -836,6 +954,8 @@ class ChatService:
                         snapshot=holistic_turn_snap, write_mode=write_mode,
                     )
                     context = assembled["context"]
+                    if clarification_notice:
+                        context = "\n\n".join(filter(None, (clarification_notice, context)))
                     allowed_note_ids = set(assembled.get("rendered_note_ids") or [])
                     note_alias_map = dict(assembled.get("note_alias_map") or {})
                     config = {**config, "mention_policy": assembled["mention_policy"]}
@@ -1013,6 +1133,8 @@ class ChatService:
                             history_mode=history_mode, forced_mention_policy=forced_mp,
                         )
                         context = assembled["context"]
+                    if clarification_notice:
+                        context = "\n\n".join(filter(None, (clarification_notice, context)))
                         if holistic_debug is not None:
                             holistic_debug["lookup"] = assembled["lookup"]
                             holistic_debug["budget_used"] = assembled["budget_used"]
@@ -1078,6 +1200,8 @@ class ChatService:
                     holistic_debug["write_mode"] = write_mode
                     holistic_debug["view_mode"] = h_state.get("view_mode", "storage")
                     holistic_debug["control_intent"] = control_intent["kind"]
+                    holistic_debug["withdrawal_resolution"] = withdrawal_resolution
+                    holistic_debug["control_receipt_state"] = control_receipt_state
                     holistic_debug["local_withdrawal_executed"] = local_withdrawal_executed
                     holistic_debug["excluded_target_id"] = excluded_target_id
                     holistic_debug["foreground_extract_ran"] = bool(run_foreground_extract)
@@ -1236,7 +1360,7 @@ class ChatService:
                 and persona_mode == "v2_banter"
             )
             pre = self._run_turn_controls_and_extract(
-                workspace, session_id, message_id, request_id, user_text, at,
+                workspace, session_id, turn_id, message_id, request_id, user_text, at,
                 history_mode=history_mode, turn_policy=turn_policy, config=config,
                 skip_extract=False, use_profile=use_profile,
             )

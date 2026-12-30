@@ -78,13 +78,35 @@ _EXPLICIT_WITHDRAWAL_RE = re.compile(
     r"\b(?:please\s+)?(?:forget|delete|remove)\s+(?:that|this|the\s+(?:previous|last)|what\s+i\s+(?:just\s+)?said)\b",
     re.I,
 )
+_NEGATED_DESTRUCTIVE_RE = re.compile(
+    r"(?:不要|别|千万别|可别|不用|不必|无需|不需要|不想|别去|不要去|保留.{0,12}别).{0,6}"
+    r"(?:把.{0,18})?(?:删掉|删除|抹掉|清除|撤回|排除|移除|忘掉|忘记)|"
+    r"\b(?:don['’]t|do\s+not|never|please\s+don['’]t|no\s+need\s+to)\s+(?:delete|remove|retract|exclude|forget)\b",
+    re.I,
+)
+_QUOTED_OR_REPORTED_RE = re.compile(
+    r"(?:他说|她说|有人说|别人说|朋友.{0,6}说|室友.{0,6}说|同事.{0,6}说|跟我说|告诉我|写着|写道)\s*[“\"「『]|"
+    r"[“\"「『][^”\"」』]{0,40}(?:删掉|删除|撤回|排除|移除|别再用|忘掉)[^”\"」』]{0,20}[”\"」』]",
+    re.I,
+)
+_HYPOTHETICAL_OR_QUESTION_RE = re.compile(
+    r"(?:^|[，,。！？!\?\s])(?:如果|假如|要是|假设|万一)|"
+    r"(?:怎么|怎样|如何|能不能|可不可以|会不会|怎么办|怎么操作|怎么删|怎么撤回|怎么排除|可以.{0,22}(?:吗|嘛|？|\?))|"
+    r"\b(?:how\s+(?:do|can|to)\b|can\s+i\b|could\s+i\b|what\s+if\b)",
+    re.I,
+)
+_RECENCY_BACKREF_RE = re.compile(
+    r"刚才那段|刚才那条|前面那段|上面那段|刚才说的|上一条|刚刚那段|"
+    r"\b(?:what i just said|the last message|the previous message)\b",
+    re.I,
+)
 _WITHDRAWAL_BACKREF_RE = re.compile(
     r"那段经历|那件事|刚才那段|刚才那条|前面那段|上面那段|刚才说的|上一条|刚刚那段|"
     r"\b(?:that experience|that memory|what i just said|the last message|that incident)\b",
     re.I,
 )
 _WITHDRAWAL_NAMED_RE = re.compile(
-    r"(?:把|别再用|不要再用|排除|移除|撤回|删掉|删除|忘掉)([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:那段|那条|那件|的?经历|的?记录|的?记忆|的?事)",
+    r"(?:把|别再用|不要再用|排除|移除|撤回|删掉|删除|忘掉)([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:刚才|刚刚|前面|上面|上次|那段|那条|那件|的?经历|的?记录|的?记忆|的?事)",
     re.I,
 )
 _TOPIC_SUPPRESS_RE = re.compile(
@@ -114,6 +136,7 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
         "kind": "none",
         "is_control_command": False,
         "explicit_backref": False,
+        "recency_backref": False,
         "named_target": "",
         "past_policy": policy,
     }
@@ -124,8 +147,15 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
     if _RECALL_QUESTION_RE.search(q) and not _EXPLICIT_WITHDRAWAL_RE.search(q):
         return {**base, "kind": "recall_request"}
 
-    # 2) 明确要求撤回/排除来源（不含“我忘了/别忘了”）
-    has_withdrawal = bool(_EXPLICIT_WITHDRAWAL_RE.search(q))
+    # 2) 否定删改、引用他人说法、假设句或询问如何操作，绝不触发永久来源撤回
+    is_non_command = bool(
+        _NEGATED_DESTRUCTIVE_RE.search(q)
+        or _QUOTED_OR_REPORTED_RE.search(q)
+        or _HYPOTHETICAL_OR_QUESTION_RE.search(q)
+    )
+
+    # 3) 肯定的明确撤回/排除来源命令（不含“我忘了/别忘了”以及否定/引用/假设/提问）
+    has_withdrawal = (not is_non_command) and bool(_EXPLICIT_WITHDRAWAL_RE.search(q))
     if has_withdrawal and not (_SELF_OR_NEGATED_FORGET_RE.search(q) and not re.search(r"别再用|不要再用|撤回|排除|移除|删掉|删除|别记|不要记", q)):
         named = ""
         m_named = _WITHDRAWAL_NAMED_RE.search(q)
@@ -133,7 +163,8 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
             cand = m_named.group(1).strip()
             if cand and cand not in _GENERIC_TARGET_WORDS and len(cand) >= 2:
                 named = cand
-        explicit_backref = bool(_WITHDRAWAL_BACKREF_RE.search(q))
+        recency_backref = bool(_RECENCY_BACKREF_RE.search(q))
+        explicit_backref = recency_backref or bool(_WITHDRAWAL_BACKREF_RE.search(q))
         # 若整句仅为撤回/别再记控制指令（不夹带独立事实更正），标为纯控制指令，不写成普通经历卡
         is_pure_ctrl = not bool(IMMEDIATE_CORRECTION_RE.search(q))
         return {
@@ -141,6 +172,7 @@ def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
             "kind": "source_withdrawal",
             "is_control_command": is_pure_ctrl,
             "explicit_backref": explicit_backref,
+            "recency_backref": recency_backref,
             "named_target": named,
         }
 
@@ -2198,28 +2230,49 @@ class HolisticEngine:
                 (dumps(evidence), dumps(pending_tail), stamp, workspace_id),
             )
 
-    def exclude_evidence(self, workspace_id: str, message_id: str) -> dict:
+    def exclude_evidence(self, workspace_id: str, message_id: str, *, connection=None, at: str | None = None) -> dict | None:
         self.store.workspace(workspace_id)
+        if connection is not None:
+            msg = connection.execute(
+                "SELECT id FROM messages WHERE id=? AND workspace_id=?",
+                (message_id, workspace_id),
+            ).fetchone()
+            if not msg:
+                raise LookupError("该空间不存在这条原话记录。")
+            stamp = at or self.store.now(workspace_id)
+            self.store.log(
+                connection, workspace_id, None, "holistic_excluded",
+                "用户从整体认识依据中移除了该句原话",
+                None, {"message_id": message_id}, stamp,
+            )
+            connection.execute(
+                """UPDATE mind_buffer
+                   SET status='suppressed', updated_at=?, decision_reason='来源原话已从整体认识依据中移除'
+                   WHERE workspace_id=? AND source_message_id=? AND status='pending'""",
+                (stamp, workspace_id, message_id),
+            )
+            self.mark_dirty(connection, workspace_id, {message_id}, clear_stale=True, at=stamp)
+            return None
         msg = self.store.one(
             "SELECT id FROM messages WHERE id=? AND workspace_id=?",
             (message_id, workspace_id),
         )
         if not msg:
             raise LookupError("该空间不存在这条原话记录。")
-        at = self.store.now(workspace_id)
+        stamp = at or self.store.now(workspace_id)
         with self.store.connect() as db:
             self.store.log(
                 db, workspace_id, None, "holistic_excluded",
                 "用户从整体认识依据中移除了该句原话",
-                None, {"message_id": message_id}, at,
+                None, {"message_id": message_id}, stamp,
             )
             db.execute(
                 """UPDATE mind_buffer
                    SET status='suppressed', updated_at=?, decision_reason='来源原话已从整体认识依据中移除'
                    WHERE workspace_id=? AND source_message_id=? AND status='pending'""",
-                (at, workspace_id, message_id),
+                (stamp, workspace_id, message_id),
             )
-            self.mark_dirty(db, workspace_id, {message_id}, clear_stale=True, at=at)
+            self.mark_dirty(db, workspace_id, {message_id}, clear_stale=True, at=stamp)
         return self.get_state(workspace_id)
 
     def bump_turn(self, workspace_id: str) -> None:

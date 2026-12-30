@@ -212,40 +212,47 @@ class MindBuffer:
             opened.append(item_id)
         return opened, resolved, warnings
 
-    def handle_user_message_side_effects(self, workspace_id: str, text: str, at: str) -> list[str]:
-        pending = self.store.rows(
-            "SELECT * FROM mind_buffer WHERE workspace_id=? AND status='pending'",
-            (workspace_id,),
-        )
-        if not pending:
-            return []
-        resolved_ids: list[str] = []
-        has_boundary = any(cue in text for cue in BOUNDARY_CUES)
-        has_closure = any(cue in text for cue in CLOSURE_CUES)
-        if not has_boundary and not has_closure:
-            return []
+    def handle_user_message_side_effects(self, workspace_id: str, text: str, at: str, *, connection=None) -> list[str]:
+        def _run(db):
+            pending = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT * FROM mind_buffer WHERE workspace_id=? AND status='pending'",
+                    (workspace_id,),
+                ).fetchall()
+            ]
+            if not pending:
+                return []
+            resolved_ids: list[str] = []
+            has_boundary = any(cue in text for cue in BOUNDARY_CUES)
+            has_closure = any(cue in text for cue in CLOSURE_CUES)
+            if not has_boundary and not has_closure:
+                return []
 
-        for row in pending:
-            combined_row = f"{row['summary']} {row['evidence_quote']} {row['topic']}"
-            matched = _text_overlap(text, combined_row) >= 0.16 or _shares_specific_topic(text, combined_row)
-            if has_boundary and matched:
-                reason = "用户明确表示暂不想提或设限，已抑制主动提及"
-                with self.store.connect() as db:
+            for row in pending:
+                combined_row = f"{row['summary']} {row['evidence_quote']} {row['topic']}"
+                matched = _text_overlap(text, combined_row) >= 0.16 or _shares_specific_topic(text, combined_row)
+                if has_boundary and matched:
+                    reason = "用户明确表示暂不想提或设限，已抑制主动提及"
                     db.execute(
                         "UPDATE mind_buffer SET status='suppressed',updated_at=?,decision_reason=? WHERE id=? AND status='pending'",
                         (at, reason, row["id"]),
                     )
                     self.store.log(db, workspace_id, None, "loop_suppressed", reason, {"id": row["id"]}, {"loop_key": row["loop_key"]}, at)
-            elif has_closure and matched:
-                reason = "用户已在后续聊天提到进展/结果，自动闭环"
-                with self.store.connect() as db:
+                elif has_closure and matched:
+                    reason = "用户已在后续聊天提到进展/结果，自动闭环"
                     db.execute(
                         "UPDATE mind_buffer SET status='resolved',updated_at=?,decision_reason=? WHERE id=? AND status='pending'",
                         (at, reason, row["id"]),
                     )
                     self.store.log(db, workspace_id, None, "loop_resolved", reason, {"id": row["id"]}, {"loop_key": row["loop_key"]}, at)
-                resolved_ids.append(row["id"])
-        return resolved_ids
+                    resolved_ids.append(row["id"])
+            return resolved_ids
+
+        if connection is not None:
+            return _run(connection)
+        with self.store.connect() as db:
+            return _run(db)
 
     def dismiss(self, workspace_id: str, item_id: str) -> dict:
         self.store.workspace(workspace_id)

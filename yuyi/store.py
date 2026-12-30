@@ -178,6 +178,8 @@ class Store:
             for name in ("history_mode", "past_policy"):
                 if name not in turn_columns:
                     db.execute(f"ALTER TABLE turns ADD COLUMN {name} TEXT")
+            if "control_receipt_json" not in turn_columns:
+                db.execute("ALTER TABLE turns ADD COLUMN control_receipt_json TEXT NOT NULL DEFAULT ''")
             holistic_cols = {row["name"] for row in db.execute("PRAGMA table_info(holistic_state)")}
             if "batch_pending" not in holistic_cols:
                 db.execute("ALTER TABLE holistic_state ADD COLUMN batch_pending INTEGER NOT NULL DEFAULT 0")

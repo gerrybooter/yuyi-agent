@@ -1668,6 +1668,7 @@ class MemoryEngine:
         reason: str = "用户自然语言要求撤回该来源经历",
         *,
         at: str | None = None,
+        connection=None,
     ) -> list[str]:
         """仅撤回全部来源都落入指定被排除消息集合中的卡片，不误伤拥有其他独立来源的卡片。"""
         target_ids = {str(mid) for mid in (message_ids or []) if str(mid)}
@@ -1675,7 +1676,8 @@ class MemoryEngine:
             return []
         stamp = at or self.store.now(workspace_id)
         retracted: list[str] = []
-        with self.store.connect() as db:
+
+        def _run(db):
             rows = db.execute(
                 """SELECT m.* FROM memories m
                    WHERE m.workspace_id=? AND m.status IN ('active', 'archived')
@@ -1706,6 +1708,12 @@ class MemoryEngine:
                     retracted.append(card["id"])
             if retracted:
                 db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+
+        if connection is not None:
+            _run(connection)
+        else:
+            with self.store.connect() as db:
+                _run(db)
         return retracted
 
     def confirm_evidence(self, workspace_id, memory_id, source_id, event_id):
