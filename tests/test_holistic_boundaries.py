@@ -129,8 +129,11 @@ def test_rejected_batch_preserves_valid_state_and_cursor_but_never_revives_exclu
     dirty, _, outcome = apply(first, "我喜欢散步")
     assert outcome == "rejected" and dirty["dirty"]
     assert not dirty["user_model"] and not dirty["evidence"]
+    empty_bad, _, outcome_bad = h.apply_review_output(wid, h.prepare_review_inputs(wid, m),
+                                                      HolisticReviewOutput(claims=[]))
+    assert outcome_bad == "rejected" and empty_bad["dirty"]
     empty, _, outcome = h.apply_review_output(wid, h.prepare_review_inputs(wid, m),
-                                              HolisticReviewOutput(claims=[]))
+                                              HolisticReviewOutput(unchanged=True, claims=[]))
     assert outcome == "applied" and not empty["dirty"]
 
 

@@ -243,3 +243,54 @@ def test_v072_b2_compare_build_review_rejection_marks_failed_and_blocks_blind_pa
     tampered_path.write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
     with pytest.raises(ValueError, match="样本|fixture|摘要"):
         cmp070.export_blind_review_from_report(tampered_path, pairs=[("M", "S_A")], seed=42, out_dir=tmp_path / "blind_bad")
+
+
+def test_v072_b2_direct_empty_non_unchanged_with_prior_claims_and_demo_all_excluded(tmp_path: Path):
+    """已有既有认识时直接传空 unchanged=False 仍须拒收；全部原话排除后 demo 复盘返回 unchanged=True 并正常清脏。"""
+    from yuyi.holistic import demo_review_holistic
+
+    store = Store(tmp_path / "empty_direct.sqlite3")
+    holistic = HolisticEngine(store)
+    mem = MemoryEngine(store)
+    wid = store.create_workspace("empty_direct", "holistic")["id"]
+    u1, a1, u2, a2 = _seed_two_pairs(store, wid)
+
+    # 先写入一条合法既有认识
+    prep1 = holistic.prepare_review_inputs(wid, mem)
+    st1, _, out1 = holistic.apply_review_output(
+        wid,
+        prep1,
+        HolisticReviewOutput(
+            unchanged=False,
+            claims=[{
+                "op": "add",
+                "section": "user_model",
+                "text": "周末去植物园看过郁金香。",
+                "quotes": [{"message_id": u1, "quote": "周末我去植物园看了郁金香"}],
+            }],
+        ),
+        memory_engine=mem,
+    )
+    assert out1 == "applied" and st1["user_model"]
+
+    # 新增一条消息后，直接对引擎传入 unchanged=False 空负载：即使 prior 有既有认识也不得被被动 kept 放行
+    sid_extra = store.create_session(wid, "新增")["id"]
+    u3 = uid()
+    with store.connect() as db:
+        db.execute("INSERT INTO messages VALUES(?,?,?,?,?,?,?)", (u3, wid, sid_extra, "user", "今晚风很大。", utcnow(), uid()))
+    prep2 = holistic.prepare_review_inputs(wid, mem)
+    st2, _, out2 = holistic.apply_review_output(
+        wid, prep2, HolisticReviewOutput(unchanged=False, claims=[], episodes=[]), memory_engine=mem,
+    )
+    assert out2 == "rejected"
+    assert st2["pending_messages"] == 1
+
+    # 无有效用户消息时，demo_review_holistic 返回 unchanged=True；排除旧原话后复盘可正常清脏且不复活排除消息
+    demo_out = demo_review_holistic({}, [], [])
+    assert demo_out.unchanged is True
+    for mid in (u1, u2):
+        holistic.exclude_evidence(wid, mid)
+    prov_demo = Provider(Settings(tmp_path), store)
+    st3, _, out3 = holistic.review_with_outcome(wid, uid(), prov_demo, mem, {"provider": "demo"}, reason="manual")
+    assert out3 == "applied" and not st3["dirty"]
+    assert "郁金香" not in st3["user_model"] and "玉米排骨汤" not in st3["user_model"]

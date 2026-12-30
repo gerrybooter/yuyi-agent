@@ -986,7 +986,7 @@ def demo_review_holistic(
     user_msgs = [m for m in messages if m["role"] == "user"]
     asst_msgs = [m for m in messages if m["role"] == "assistant"]
     if not user_msgs:
-        return HolisticReviewOutput()
+        return HolisticReviewOutput(unchanged=True)
 
     claims: list[HolisticClaim] = []
     episodes: list[HolisticEpisodeProposal] = []
@@ -1050,7 +1050,10 @@ def demo_review_holistic(
         user_msgs = [m for m in completed_msgs if m["role"] == "user"]
         asst_msgs = [m for m in completed_msgs if m["role"] == "assistant"]
         if not user_msgs:
-            return HolisticReviewOutput(pending_tail_message_ids=pending_tail_ids)
+            return HolisticReviewOutput(
+                unchanged=not bool(pending_tail_ids),
+                pending_tail_message_ids=pending_tail_ids,
+            )
 
     def add_claim(section: str, text: str, msgs: list[dict], scope: str = "", card_ids: list[str] | None = None):
         refs: list[HolisticQuoteRef] = []
@@ -3326,6 +3329,7 @@ class HolisticEngine:
                 {"rejected_ops": claim_audit["rejected_ops"][:10]},
             )
 
+        has_verified_claims_input = any(fresh_claims_by_sec.values())
         if not output.unchanged and not (
             any_structured_mutation
             or updates
@@ -3333,7 +3337,7 @@ class HolisticEngine:
             or clears
             or retract_ids
             or next_tail_msgs
-            or claim_audit["kept"]
+            or has_verified_claims_input
         ):
             warnings.append("本次复盘声明 unchanged=false 但未包含任何有效变更，已拒绝提交并保留待整理消息。")
             return _reject_review(
