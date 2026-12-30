@@ -73,10 +73,11 @@ class HolisticQuoteRef(BaseModel):
 
 
 class HolisticClaim(BaseModel):
-    """v0.6.3 逐条绑定原话依据的整体认识条目：含独立稳定 claim_id、操作意图、残缺引文计数与保守来源性质标注。"""
+    """v0.6.4 逐条绑定原话依据的整体认识条目：含独立稳定 claim_id、严格操作语义、残缺引文/异常操作标记与保守来源标注。"""
     model_config = ConfigDict(extra="ignore")
     claim_id: str = Field(default="", max_length=64)
     op: Literal["", "add", "update", "retract", "keep"] = ""
+    malformed_op: str = Field(default="", max_length=32)
     section: Literal["user_model", "relationship_model", "self_model", "recent_digest"] = "user_model"
     text: str = Field(min_length=1, max_length=600)
     scope: str = Field(default="", max_length=80)

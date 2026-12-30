@@ -1389,13 +1389,16 @@ async function loadHolistic() {
       }
       card.append(list);
     } else if (data[field]) {
-      if (data.legacy_unstructured) {
+      const isLegacyField = Array.isArray(data.legacy_unstructured_sections)
+        ? data.legacy_unstructured_sections.includes(field)
+        : !!data.legacy_unstructured;
+      if (isLegacyField) {
         const badgeRow = el('div', '', 'holistic-claim-meta');
         badgeRow.append(el('span', tr('holistic_legacy_badge'), 'claim-legacy-badge'));
         card.append(badgeRow);
       }
       card.append(el('p', data[field], 'holistic-text'));
-      if (data.legacy_unstructured) {
+      if (isLegacyField) {
         card.append(el('small', tr('holistic_legacy_hint'), 'muted'));
       }
     } else if (field === 'recent_digest' && fadedClaims.length > 0) {

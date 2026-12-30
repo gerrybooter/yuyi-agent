@@ -1328,8 +1328,9 @@ class HolisticEngine:
             db.execute(
                 """INSERT OR IGNORE INTO holistic_state(
                     workspace_id,user_model,relationship_model,self_model,recent_digest,
-                    evidence_json,claims_json,last_reviewed_msg_rowid,turns_since_review,dirty,version,updated_at
-                ) VALUES(?,?,?,?,?,'[]','[]',0,0,0,0,?)""",
+                    evidence_json,claims_json,structured_sections_json,
+                    last_reviewed_msg_rowid,turns_since_review,dirty,version,updated_at
+                ) VALUES(?,?,?,?,?,'[]','[]','[]',0,0,0,0,?)""",
                 (workspace_id, "", "", "", "", at),
             )
         return self.store.one("SELECT * FROM holistic_state WHERE workspace_id=?", (workspace_id,))
@@ -1540,30 +1541,44 @@ class HolisticEngine:
                 raw_claims = []
         except ValueError:
             raw_claims = []
+        try:
+            raw_structured_secs = json.loads(row.get("structured_sections_json") or "[]")
+            if not isinstance(raw_structured_secs, list):
+                raw_structured_secs = []
+        except ValueError:
+            raw_structured_secs = []
+        structured_secs = {s for s in raw_structured_secs if s in BLOCK_CAPS}
+        for c in raw_claims:
+            if isinstance(c, dict) and c.get("section") in BLOCK_CAPS:
+                structured_secs.add(c["section"])
+
         snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
         valid_msgs = self._valid_messages(workspace_id, snapshot=snap)
         valid_ids = {m["id"] for m in valid_msgs}
         evidence = [ev for ev in evidence if ev.get("message_id") in valid_ids]
         unreviewed = [m for m in valid_msgs if m["rowid"] > int(row["last_reviewed_msg_rowid"] or 0)]
 
-        has_stored_text = any((row.get(k) or "").strip() for k in BLOCK_CAPS)
-        legacy_unstructured = bool(not raw_claims and has_stored_text)
-        if raw_claims:
-            evaluated = self.evaluate_claims(workspace_id, raw_claims, snapshot=snap)
-            blocks = evaluated["blocks_plain"]
-            active_claims = evaluated["active_claims"]
-            all_claims = evaluated["all_claims"]
-            faded_claims = evaluated["faded_claims"]
-            # 若存在部分旧版非结构化分栏（如仅更新某栏时保留旧文本），对无结构化条目的分栏按旧文本兜底
-            structured_secs = {c.get("section") for c in raw_claims if isinstance(c, dict)}
-            for sec in BLOCK_CAPS:
-                if sec not in structured_secs and (row.get(sec) or "").strip():
-                    blocks[sec] = row[sec]
-        else:
-            blocks = {k: (row.get(k) or "") for k in BLOCK_CAPS}
-            active_claims = []
-            all_claims = []
-            faded_claims = []
+        evaluated = self.evaluate_claims(workspace_id, raw_claims, snapshot=snap) if raw_claims else {
+            "blocks_plain": {k: "" for k in BLOCK_CAPS},
+            "active_claims": [],
+            "all_claims": [],
+            "faded_claims": [],
+        }
+        active_claims = evaluated["active_claims"]
+        all_claims = evaluated["all_claims"]
+        faded_claims = evaluated["faded_claims"]
+        blocks: dict[str, str] = {}
+        legacy_unstructured_sections: list[str] = []
+        for sec in BLOCK_CAPS:
+            if sec in structured_secs:
+                # 已启用结构化条目的分栏：空就是空，绝不再读回历史纯文本列
+                blocks[sec] = evaluated["blocks_plain"].get(sec, "")
+            else:
+                legacy_txt = (row.get(sec) or "").strip()
+                blocks[sec] = row.get(sec) or ""
+                if legacy_txt:
+                    legacy_unstructured_sections.append(sec)
+        legacy_unstructured = bool(legacy_unstructured_sections)
 
         block_chars = {key: len((blocks.get(key) or "").strip()) for key in BLOCK_CAPS}
         return {
@@ -1576,6 +1591,8 @@ class HolisticEngine:
             "claims": active_claims,
             "all_claims": all_claims,
             "faded_claims": faded_claims,
+            "structured_sections": sorted(structured_secs),
+            "legacy_unstructured_sections": legacy_unstructured_sections,
             "legacy_unstructured": legacy_unstructured,
             "evidence": evidence,
             "last_reviewed_msg_rowid": int(row["last_reviewed_msg_rowid"] or 0),
@@ -1618,7 +1635,8 @@ class HolisticEngine:
             db.execute(
                 """UPDATE holistic_state
                    SET user_model='', relationship_model='', self_model='', recent_digest='',
-                       evidence_json='[]', claims_json='[]', last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
+                       evidence_json='[]', claims_json='[]', structured_sections_json='[]',
+                       last_reviewed_msg_rowid=0, dirty=1, batch_pending=0, updated_at=?
                    WHERE workspace_id=?""",
                 (stamp, workspace_id),
             )
@@ -1750,6 +1768,7 @@ class HolisticEngine:
                 "recent_digest": "",
                 "evidence": [],
                 "claims": [],
+                "structured_sections": [],
             }
             # v0.6.0: 分批按时间顺序处理，绝不把未传给模型的旧消息静默标成已读
             target_msgs = valid_msgs[:REVIEW_BATCH_LIMIT]
@@ -1762,6 +1781,7 @@ class HolisticEngine:
                 "recent_digest": state["recent_digest"],
                 "evidence": state["evidence"],
                 "claims": state.get("all_claims") or [],
+                "structured_sections": list(state.get("structured_sections") or []),
             }
             unreviewed = [m for m in valid_msgs if m["rowid"] > state["last_reviewed_msg_rowid"]]
             if unreviewed:
@@ -1886,33 +1906,95 @@ class HolisticEngine:
             verified_episodes.append((ep, ok_ep_quotes))
 
         # Only verified updates, explicit retracts, and explicit clears/replaces can change a section.
-        # Default incremental mode preserves valid prior claims in a section so returning 1 new claim never silently clobbers older ones.
+        # Strict operation semantics (v0.6.4):
+        # - add: server allocates new claim_id; colliding claim_id rejected; never fuzzy-overwrites distinct facts.
+        # - update: must hit an existing valid claim_id in the same workspace & section (never becomes add).
+        # - keep: must hit an existing valid claim_id and must not alter text.
+        # - retract / retract_claim_ids: highest priority, never resurrected by concurrent update/keep in same batch.
+        # - structured sections stay empty when last claim is retracted (never resurrected from legacy text).
         clears = set(output.clear_sections)
         replace_secs = set(getattr(output, "replace_sections", None) or [])
-        retract_ids = {str(cid).strip() for cid in (getattr(output, "retract_claim_ids", None) or []) if str(cid).strip()}
+        raw_retract_ids = {str(cid).strip() for cid in (getattr(output, "retract_claim_ids", None) or []) if str(cid).strip()}
         eligible_ids = {c["id"] for c in cards}
         cards_by_id_live, card_sources_by_msg, card_sources_by_card, _ = self._workspace_cards_and_sources(workspace_id)
         msg_content_by_id = {m["id"]: m["content"] for m in live_valid_msgs}
+
+        prior_claims = prior.get("claims") or []
+        prior_structured_secs = {
+            s for s in (prior.get("structured_sections") or []) if s in BLOCK_CAPS
+        }
+        for pc in prior_claims:
+            if isinstance(pc, dict) and pc.get("section") in BLOCK_CAPS:
+                prior_structured_secs.add(pc["section"])
+        all_prior_cids = {
+            str(pc.get("claim_id") or "").strip()
+            for pc in prior_claims
+            if isinstance(pc, dict) and str(pc.get("claim_id") or "").strip()
+        }
+        prior_cid_to_sec = {
+            str(pc.get("claim_id") or "").strip(): pc.get("section", "")
+            for pc in prior_claims
+            if isinstance(pc, dict) and str(pc.get("claim_id") or "").strip()
+        }
+
+        claim_audit = {
+            "added": [],
+            "updated": [],
+            "kept": [],
+            "retracted": [],
+            "dropped_invalid": [],
+            "replaced_out": [],
+            "cleared": [],
+            "pruned_cap": [],
+            "rejected_ops": [],
+        }
+
+        retract_ids: set[str] = set()
+        retracted_secs_touched: set[str] = set()
+        for rcid in raw_retract_ids:
+            if rcid in all_prior_cids:
+                retract_ids.add(rcid)
+                if prior_cid_to_sec.get(rcid) in BLOCK_CAPS:
+                    retracted_secs_touched.add(prior_cid_to_sec[rcid])
+            else:
+                warnings.append(f"整体复盘忽略了未知撤回目标 claim_id={rcid}。")
+                claim_audit["rejected_ops"].append({"op": "retract", "claim_id": rcid, "reason": "unknown_claim_id"})
+
         updates: dict[str, str] = {}
         fresh: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
         fresh_claims_by_sec: dict[str, list[dict]] = {name: [] for name in BLOCK_CAPS}
-        retracted_ops_by_sec: dict[str, set[str]] = {name: set() for name in BLOCK_CAPS}
         if output.claims:
-            claims = []
             for claim in output.claims:
                 sec, text = claim.section, claim.text.strip()
                 op = str(getattr(claim, "op", "") or "").strip()
+                malformed_op = str(getattr(claim, "malformed_op", "") or "").strip()
                 req_cid = str(getattr(claim, "claim_id", "") or "").strip()
-                if op == "retract" and req_cid:
-                    retract_ids.add(req_cid)
-                    retracted_ops_by_sec[sec].add(req_cid)
+                if malformed_op:
+                    warnings.append(f"整体复盘拦截了未知操作 op={malformed_op} 的 {sec} 条目。")
+                    claim_audit["rejected_ops"].append({"op": malformed_op, "claim_id": req_cid, "reason": "unknown_op"})
+                    continue
+                if op == "retract":
+                    if not req_cid:
+                        warnings.append(f"整体复盘拦截了缺少 claim_id 的撤回操作（{sec}）。")
+                        claim_audit["rejected_ops"].append({"op": "retract", "claim_id": "", "reason": "missing_claim_id"})
+                    elif req_cid not in all_prior_cids:
+                        warnings.append(f"整体复盘忽略了未知撤回目标 claim_id={req_cid}。")
+                        claim_audit["rejected_ops"].append({"op": "retract", "claim_id": req_cid, "reason": "unknown_claim_id"})
+                    elif prior_cid_to_sec.get(req_cid) != sec:
+                        warnings.append(f"整体复盘拦截了跨分栏撤回操作 claim_id={req_cid}。")
+                        claim_audit["rejected_ops"].append({"op": "retract", "claim_id": req_cid, "reason": "section_mismatch"})
+                    else:
+                        retract_ids.add(req_cid)
+                        retracted_secs_touched.add(sec)
                     continue
                 if not text or claim.malformed_quotes or not claim.quotes:
                     warnings.append(f"整体复盘拦截了 1 条缺少依据或含格式残缺引文的 {sec} 判断。")
+                    claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "missing_or_malformed_quotes"})
                     continue
                 quotes = [verify_quote(sec, item.message_id, item.quote) for item in claim.quotes]
                 if not all(quotes):
                     warnings.append(f"整体复盘拦截了 1 条含不合格引文的 {sec} 判断。")
+                    claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "quote_verification_failed"})
                     continue
                 scope = claim.scope.strip()
                 explicit_cids = [cid for cid in claim.card_ids if cid in eligible_ids]
@@ -1942,6 +2024,7 @@ class HolisticEngine:
                 source_at = max(q["created_at"] for q in quotes)
                 structured_item = {
                     "claim_id": req_cid,
+                    "op": op,
                     "section": sec,
                     "text": text,
                     "scope": scope,
@@ -1960,17 +2043,7 @@ class HolisticEngine:
                     "source_date": source_at[:10],
                     "source_at": source_at,
                 }
-                claims.append(structured_item)
                 fresh_claims_by_sec[sec].append(structured_item)
-                for quote in quotes:
-                    fresh[sec].append({
-                        **quote,
-                        "claim": text[:200],
-                        "scope": scope,
-                        "basis": basis,
-                        "card_ids": matched_cids,
-                    })
-            updates = {sec: text for sec, text in _render_blocks_from_claims(claims).items() if text}
         else:
             # Legacy clients may still send the four text fields and flat evidence.
             bad = set(output.malformed_evidence)
@@ -1989,27 +2062,30 @@ class HolisticEngine:
                     continue
                 updates[sec] = text
 
-        if warnings and not (updates or verified_episodes or clears or retract_ids):
-            warnings.append("本次复盘没有通过核验的判断，保留当前有效状态和待复盘消息。")
-            with self.store.connect() as db:
-                self.store.log(db, workspace_id, None, "holistic_review_rejected",
-                               "引文核验未通过", None, {"reason": reason}, at)
-            return self.get_state(workspace_id), warnings, "rejected"
-
         blocks = {name: "" for name in BLOCK_CAPS}
         previous = prior.get("evidence") or []
-        prior_claims = prior.get("claims") or []
         final_claims: list[dict] = []
-        claim_audit = {
-            "added": [],
-            "updated": [],
-            "kept": [],
-            "retracted": [],
-            "dropped_invalid": [],
-            "replaced_out": [],
-            "cleared": [],
-            "pruned_cap": [],
-        }
+        final_structured_secs: set[str] = set(prior_structured_secs)
+
+        def _claim_quote_sigs(item: dict) -> frozenset[tuple[str, str]]:
+            return frozenset(
+                (str(q.get("message_id") or ""), normalized(str(q.get("quote") or "")))
+                for q in (item.get("quotes") or [])
+                if q.get("message_id") and q.get("quote")
+            )
+
+        def _is_exact_same_claim(a: dict, b: dict) -> bool:
+            """仅在正文与逐字引文集合均完全一致时判为幂等重复，严禁按高字面相似度模糊覆盖独立事实。"""
+            na, nb = normalized(a.get("text", "")), normalized(b.get("text", ""))
+            if not na or na != nb:
+                return False
+            sa, sb = _claim_quote_sigs(a), _claim_quote_sigs(b)
+            return bool(sa and sa == sb)
+
+        def _clean_stored_claim(item: dict) -> dict:
+            out_item = dict(item)
+            out_item.pop("op", None)
+            return out_item
 
         def _verify_prior_claim(sec: str, pc: dict) -> dict | None:
             p_quotes = pc.get("quotes") or []
@@ -2054,28 +2130,35 @@ class HolisticEngine:
                 "source_at": pc.get("source_at") or max(q["created_at"] for q in checked_q),
             }
 
-        def _find_matching_claim_idx(pool: list[dict], cand: dict) -> int:
-            req_cid = str(cand.get("claim_id") or "").strip()
-            if req_cid:
-                for idx, item in enumerate(pool):
-                    if item.get("claim_id") == req_cid:
-                        return idx
-            cand_norm = normalized(cand["text"])
-            cand_mids = {q["message_id"] for q in cand.get("quotes") or []}
-            cand_cards = set(cand.get("card_ids") or [])
+        def _find_exact_idx(pool: list[dict], cand: dict) -> int:
             for idx, item in enumerate(pool):
-                if cand_norm and cand_norm == normalized(item["text"]):
-                    return idx
-                item_mids = {q["message_id"] for q in item.get("quotes") or []}
-                if (cand_mids & item_mids) and _bigram_overlap(cand["text"], item["text"]) >= 0.55:
-                    return idx
-                item_cards = set(item.get("card_ids") or [])
-                if (cand_cards & item_cards) and _bigram_overlap(cand["text"], item["text"]) >= 0.45:
+                if _is_exact_same_claim(item, cand):
                     return idx
             return -1
 
+        def _find_by_claim_id(pool: list[dict], target_cid: str) -> int:
+            if not target_cid:
+                return -1
+            for idx, item in enumerate(pool):
+                if item.get("claim_id") == target_cid:
+                    return idx
+            return -1
+
+        any_structured_mutation = bool(clears or retract_ids or replace_secs)
+
         for sec in blocks:
             sec_prior_raw = [c for c in prior_claims if isinstance(c, dict) and c.get("section") == sec]
+            sec_is_structured = bool(
+                sec in prior_structured_secs
+                or sec_prior_raw
+                or fresh_claims_by_sec[sec]
+                or sec in clears
+                or sec in replace_secs
+                or sec in retracted_secs_touched
+            )
+            if sec_is_structured:
+                final_structured_secs.add(sec)
+
             if sec in clears:
                 for pc in sec_prior_raw:
                     if pc.get("claim_id"):
@@ -2097,40 +2180,166 @@ class HolisticEngine:
 
             if fresh_claims_by_sec[sec]:
                 if sec in replace_secs:
-                    # 显式整栏替换：沿用匹配条目的 claim_id，并审计所有被替换移除的旧条目
                     merged_sec: list[dict] = []
                     matched_prior_ids: set[str] = set()
                     for fc in fresh_claims_by_sec[sec]:
-                        m_idx = _find_matching_claim_idx(valid_prior_sec, fc)
-                        if m_idx != -1:
-                            old_cid = valid_prior_sec[m_idx]["claim_id"]
-                            matched_prior_ids.add(old_cid)
-                            item_out = {**fc, "claim_id": old_cid}
-                            claim_audit["updated"].append(old_cid)
-                        else:
-                            new_cid = fc.get("claim_id") or f"clm_{uid()[:10]}"
-                            item_out = {**fc, "claim_id": new_cid}
+                        op = fc.get("op", "")
+                        req_cid = str(fc.get("claim_id") or "").strip()
+                        if req_cid and req_cid in retract_ids:
+                            warnings.append(f"整体复盘拒绝了针对同批已撤回条目 {req_cid} 的 {op or '写入'} 操作。")
+                            claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
+                            continue
+                        if op == "add":
+                            if req_cid and (req_cid in all_prior_cids or _find_by_claim_id(merged_sec, req_cid) != -1):
+                                warnings.append(f"整体复盘拒绝了新增撞号操作 claim_id={req_cid}。")
+                                claim_audit["rejected_ops"].append({"op": "add", "claim_id": req_cid, "reason": "duplicate_claim_id"})
+                                continue
+                            if _find_exact_idx(merged_sec, fc) != -1:
+                                continue
+                            new_cid = f"clm_{uid()[:10]}"
+                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
                             claim_audit["added"].append(new_cid)
-                        merged_sec.append(item_out)
+                            any_structured_mutation = True
+                            continue
+                        if op == "update":
+                            p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
+                            if p_idx == -1:
+                                warnings.append(f"整体复盘拒绝了未知或跨栏目标的更新操作 claim_id={req_cid or '(空)'}。")
+                                claim_audit["rejected_ops"].append({"op": "update", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                                continue
+                            old_cid = valid_prior_sec[p_idx]["claim_id"]
+                            matched_prior_ids.add(old_cid)
+                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": old_cid}))
+                            claim_audit["updated"].append(old_cid)
+                            any_structured_mutation = True
+                            continue
+                        if op == "keep":
+                            p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
+                            if p_idx == -1:
+                                warnings.append(f"整体复盘拒绝了未知目标的保留操作 claim_id={req_cid or '(空)'}。")
+                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "unknown_target"})
+                                continue
+                            if normalized(fc["text"]) != normalized(valid_prior_sec[p_idx]["text"]):
+                                warnings.append(f"整体复盘拒绝了携带改文的保留操作 claim_id={req_cid}，保留原条目不变。")
+                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "keep_cannot_modify_text"})
+                                matched_prior_ids.add(req_cid)
+                                merged_sec.append(valid_prior_sec[p_idx])
+                                claim_audit["kept"].append(req_cid)
+                                continue
+                            matched_prior_ids.add(req_cid)
+                            merged_sec.append(valid_prior_sec[p_idx])
+                            claim_audit["kept"].append(req_cid)
+                            continue
+                        # Legacy op == "" inside replace_sections
+                        if req_cid:
+                            p_idx = _find_by_claim_id(valid_prior_sec, req_cid)
+                            if p_idx == -1:
+                                warnings.append(f"整体复盘拒绝了未知目标 claim_id={req_cid}。")
+                                claim_audit["rejected_ops"].append({"op": "legacy", "claim_id": req_cid, "reason": "unknown_target"})
+                                continue
+                            old_cid = valid_prior_sec[p_idx]["claim_id"]
+                            matched_prior_ids.add(old_cid)
+                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": old_cid}))
+                            claim_audit["updated"].append(old_cid)
+                            any_structured_mutation = True
+                        else:
+                            p_idx = _find_exact_idx(valid_prior_sec, fc)
+                            if p_idx != -1:
+                                old_cid = valid_prior_sec[p_idx]["claim_id"]
+                                matched_prior_ids.add(old_cid)
+                                merged_sec.append(_clean_stored_claim({**fc, "claim_id": old_cid}))
+                                claim_audit["kept"].append(old_cid)
+                            elif _find_exact_idx(merged_sec, fc) == -1:
+                                new_cid = f"clm_{uid()[:10]}"
+                                merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
+                                claim_audit["added"].append(new_cid)
+                                any_structured_mutation = True
                     for vp in valid_prior_sec:
                         if vp["claim_id"] not in matched_prior_ids:
                             claim_audit["replaced_out"].append(vp["claim_id"])
                 else:
-                    # 默认安全增量合并：保留未触及的既有有效条目，避免单条新增静默覆盖整栏
+                    # 默认安全增量模式：严格按 op 与独立 claim_id 处理，禁止按字面相似度覆盖独立事实
                     merged_sec = list(valid_prior_sec)
                     touched_ids: set[str] = set()
                     for fc in fresh_claims_by_sec[sec]:
-                        m_idx = _find_matching_claim_idx(merged_sec, fc)
-                        if m_idx != -1:
-                            old_cid = merged_sec[m_idx]["claim_id"]
-                            merged_sec[m_idx] = {**fc, "claim_id": old_cid}
-                            touched_ids.add(old_cid)
-                            claim_audit["updated"].append(old_cid)
-                        else:
-                            new_cid = fc.get("claim_id") or f"clm_{uid()[:10]}"
-                            merged_sec.append({**fc, "claim_id": new_cid})
+                        op = fc.get("op", "")
+                        req_cid = str(fc.get("claim_id") or "").strip()
+                        if req_cid and req_cid in retract_ids:
+                            warnings.append(f"整体复盘拒绝了针对同批已撤回条目 {req_cid} 的 {op or '写入'} 操作，撤回优先。")
+                            claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
+                            continue
+                        if op == "add":
+                            if req_cid and (req_cid in all_prior_cids or _find_by_claim_id(merged_sec, req_cid) != -1):
+                                warnings.append(f"整体复盘拒绝了新增撞号操作 claim_id={req_cid}，保留原条目不变。")
+                                claim_audit["rejected_ops"].append({"op": "add", "claim_id": req_cid, "reason": "duplicate_claim_id"})
+                                continue
+                            dup_idx = _find_exact_idx(merged_sec, fc)
+                            if dup_idx != -1:
+                                # 同一条事实与原话的幂等重试：不生成重复副本
+                                touched_ids.add(merged_sec[dup_idx]["claim_id"])
+                                claim_audit["kept"].append(merged_sec[dup_idx]["claim_id"])
+                                continue
+                            new_cid = f"clm_{uid()[:10]}"
+                            merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
                             touched_ids.add(new_cid)
                             claim_audit["added"].append(new_cid)
+                            any_structured_mutation = True
+                        elif op == "update":
+                            if not req_cid:
+                                warnings.append(f"整体复盘拒绝了缺少 claim_id 的更新操作（{sec}）。")
+                                claim_audit["rejected_ops"].append({"op": "update", "claim_id": "", "reason": "missing_claim_id"})
+                                continue
+                            m_idx = _find_by_claim_id(merged_sec, req_cid)
+                            if m_idx == -1:
+                                warnings.append(f"整体复盘拒绝了未知或跨分栏目标的更新操作 claim_id={req_cid}。")
+                                claim_audit["rejected_ops"].append({"op": "update", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                                continue
+                            old_cid = merged_sec[m_idx]["claim_id"]
+                            merged_sec[m_idx] = _clean_stored_claim({**fc, "claim_id": old_cid})
+                            touched_ids.add(old_cid)
+                            claim_audit["updated"].append(old_cid)
+                            any_structured_mutation = True
+                        elif op == "keep":
+                            if not req_cid:
+                                warnings.append(f"整体复盘拒绝了缺少 claim_id 的保留操作（{sec}）。")
+                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": "", "reason": "missing_claim_id"})
+                                continue
+                            m_idx = _find_by_claim_id(merged_sec, req_cid)
+                            if m_idx == -1:
+                                warnings.append(f"整体复盘拒绝了未知或跨分栏目标的保留操作 claim_id={req_cid}。")
+                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                                continue
+                            if normalized(fc["text"]) != normalized(merged_sec[m_idx]["text"]):
+                                warnings.append(f"整体复盘拒绝了携带改文的保留操作 claim_id={req_cid}，保留原条目不变。")
+                                claim_audit["rejected_ops"].append({"op": "keep", "claim_id": req_cid, "reason": "keep_cannot_modify_text"})
+                                continue
+                            touched_ids.add(req_cid)
+                            claim_audit["kept"].append(req_cid)
+                        else:
+                            # 兼容无 op 的旧结构化格式：带 claim_id 必须精准命中；无 claim_id 仅按完全一致去重，禁止模糊覆盖
+                            if req_cid:
+                                m_idx = _find_by_claim_id(merged_sec, req_cid)
+                                if m_idx == -1:
+                                    warnings.append(f"整体复盘拒绝了未知或跨分栏目标 claim_id={req_cid}。")
+                                    claim_audit["rejected_ops"].append({"op": "legacy", "claim_id": req_cid, "reason": "unknown_or_cross_section_target"})
+                                    continue
+                                old_cid = merged_sec[m_idx]["claim_id"]
+                                merged_sec[m_idx] = _clean_stored_claim({**fc, "claim_id": old_cid})
+                                touched_ids.add(old_cid)
+                                claim_audit["updated"].append(old_cid)
+                                any_structured_mutation = True
+                            else:
+                                dup_idx = _find_exact_idx(merged_sec, fc)
+                                if dup_idx != -1:
+                                    old_cid = merged_sec[dup_idx]["claim_id"]
+                                    touched_ids.add(old_cid)
+                                    claim_audit["kept"].append(old_cid)
+                                else:
+                                    new_cid = f"clm_{uid()[:10]}"
+                                    merged_sec.append(_clean_stored_claim({**fc, "claim_id": new_cid}))
+                                    touched_ids.add(new_cid)
+                                    claim_audit["added"].append(new_cid)
+                                    any_structured_mutation = True
                     for vp in valid_prior_sec:
                         if vp["claim_id"] not in touched_ids:
                             claim_audit["kept"].append(vp["claim_id"])
@@ -2174,6 +2383,10 @@ class HolisticEngine:
                     for kc in valid_prior_sec
                     for q in kc["quotes"]
                 ]
+            elif sec_is_structured:
+                # 已启用结构化条目的分栏（如最后一条刚被撤回）：空就是空，绝不再从旧纯文本列复活
+                blocks[sec] = ""
+                evidence = []
             else:
                 evidence = [ev for ev in previous if ev.get("section") == sec]
                 if not prior.get(sec) or not evidence:
@@ -2186,9 +2399,18 @@ class HolisticEngine:
                 if sig not in seen_ev:
                     seen_ev.add(sig)
                     verified_evidence.append(ev)
+
+        if warnings and not (any_structured_mutation or updates or verified_episodes or clears or retract_ids):
+            warnings.append("本次复盘没有通过核验的有效变更，保留当前有效状态和待复盘消息。")
+            with self.store.connect() as db:
+                self.store.log(db, workspace_id, None, "holistic_review_rejected",
+                               "操作或引文核验未通过", None,
+                               {"reason": reason, "rejected_ops": claim_audit["rejected_ops"][:10]}, at)
+            return self.get_state(workspace_id), warnings, "rejected"
+
         final_claims = _assign_claim_ids(final_claims)
         kept_prior = (
-            not (updates or clears or retract_ids)
+            not (any_structured_mutation or updates or clears or retract_ids)
             and all(blocks[k] == prior.get(k, "") for k in blocks)
         )
 
@@ -2221,11 +2443,13 @@ class HolisticEngine:
             db.execute(
                 """UPDATE holistic_state
                    SET user_model=?, relationship_model=?, self_model=?, recent_digest=?,
-                       evidence_json=?, claims_json=?, last_reviewed_msg_rowid=?, turns_since_review=?,
+                       evidence_json=?, claims_json=?, structured_sections_json=?,
+                       last_reviewed_msg_rowid=?, turns_since_review=?,
                        dirty=0, batch_pending=?, version=?, updated_at=?
                    WHERE workspace_id=?""",
                 (blocks["user_model"], blocks["relationship_model"], blocks["self_model"], blocks["recent_digest"],
-                 dumps(verified_evidence), dumps(final_claims), max_rowid, remaining_turns, batch_pending, new_version, at, workspace_id),
+                 dumps(verified_evidence), dumps(final_claims), dumps(sorted(final_structured_secs)),
+                 max_rowid, remaining_turns, batch_pending, new_version, at, workspace_id),
             )
             self.store.log(
                 db, workspace_id, None, "holistic_reviewed",
@@ -2821,19 +3045,26 @@ class HolisticEngine:
             mention_policy = "holistic"
 
         active_claims = state.get("claims") if isinstance(state.get("claims"), list) else []
+        structured_secs = set(state.get("structured_sections") or [])
+        for c in active_claims:
+            if isinstance(c, dict) and c.get("section") in BLOCK_CAPS:
+                structured_secs.add(c["section"])
         allow_note_tags = bool(active_claims and policy == "normal" and scene_tier != "minimal")
         rendered_by_sec: dict[str, list[dict]] = {k: [] for k in BLOCK_CAPS}
         if allow_note_tags:
             tagged_blocks, rendered_by_sec, candidate_note_ids = _render_blocks_and_claims_by_section(
                 active_claims, include_note_id=True,
             )
-            structured_secs = {c.get("section") for c in active_claims if isinstance(c, dict)}
             render_blocks = {
                 sec: (tagged_blocks[sec] if sec in structured_secs else (state.get(sec) or ""))
                 for sec in BLOCK_CAPS
             }
         else:
-            render_blocks = {sec: (state.get(sec) or "") for sec in BLOCK_CAPS}
+            plain_blocks = _render_blocks_from_claims(active_claims) if active_claims else {k: "" for k in BLOCK_CAPS}
+            render_blocks = {
+                sec: (plain_blocks[sec] if sec in structured_secs else (state.get(sec) or ""))
+                for sec in BLOCK_CAPS
+            }
             candidate_note_ids = []
 
         if scene_tier == "minimal":

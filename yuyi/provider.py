@@ -1153,13 +1153,16 @@ class Provider:
                     if not isinstance(item, dict):
                         continue
                     raw_op = str(item.get("op") or "").strip()
-                    if raw_op not in {"", "add", "update", "retract", "keep"}:
+                    malformed_op = ""
+                    if raw_op and raw_op not in {"add", "update", "retract", "keep"}:
+                        malformed_op = raw_op[:32]
                         raw_op = ""
                     raw_claim_id = str(item.get("claim_id") or "").strip()[:64]
-                    if raw_op == "retract" and raw_claim_id:
+                    if raw_op == "retract":
                         cleaned_claims.append({
                             "claim_id": raw_claim_id,
                             "op": "retract",
+                            "malformed_op": "",
                             "section": item.get("section") if item.get("section") in valid_sections else "user_model",
                             "text": str(item.get("text") or "retract").strip()[:600] or "retract",
                             "quotes": [],
@@ -1195,6 +1198,7 @@ class Provider:
                     cleaned_claims.append({
                         "claim_id": raw_claim_id,
                         "op": raw_op,
+                        "malformed_op": malformed_op,
                         "section": sec,
                         "text": str(item["text"]).strip()[:600],
                         "scope": str(item.get("scope") or "").strip()[:80],
