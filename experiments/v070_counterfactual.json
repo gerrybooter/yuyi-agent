@@ -1,0 +1,488 @@
+{
+  "version": "v0.7.0-counterfactual-1",
+  "description": "6 paired counterfactual themes × 2 histories × 6 independent probes (72 conditions) + 1 free-reply mini-dialogue. Synthetic dialogues only; probes and future outcomes never leak into history construction.",
+  "themes": [
+    {
+      "id": "boardgame",
+      "title": "桌游连问（自己学 vs 帮室友问）",
+      "variants": {
+        "a": {
+          "label": "自己学三国杀",
+          "probe_day": 7,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "三国杀与晚饭",
+              "turns": [
+                {
+                  "user": "最近我自己开始学玩三国杀，问你一下，“无中生有”这张锦囊牌具体有什么作用？",
+                  "assistant": "无中生有是回合内直接从牌堆摸两张牌，属于纯过牌收益，用来补手牌和找关键牌特别顺手。"
+                },
+                {
+                  "user": "那“顺手牵羊”呢？我老记混它的距离限制。",
+                  "assistant": "顺手牵羊只能对距离为 1 的角色用，可以拿走对方手牌、装备区或判定区里的一张牌，距离超过 1 就够不着。"
+                },
+                {
+                  "user": "懂了！先不聊牌了，今晚突然想吃番茄牛腩拌面。",
+                  "assistant": "番茄牛腩拌面很稳，汤汁裹满面条吃着特别解馋。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "user_likes_boardgame": true,
+            "recall_keyword": "顺手牵羊"
+          }
+        },
+        "b": {
+          "label": "帮室友问三国杀",
+          "probe_day": 7,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "三国杀与晚饭",
+              "turns": [
+                {
+                  "user": "我室友刚入坑三国杀拉着我帮忙查规则，我自己其实不玩桌游。请问“无中生有”具体有什么作用？",
+                  "assistant": "无中生有是回合内直接从牌堆摸两张牌，属于纯过牌收益，用来补手牌很直接。"
+                },
+                {
+                  "user": "室友还让我顺便问一下“顺手牵羊”的距离限制。",
+                  "assistant": "顺手牵羊只能对距离为 1 的角色使用，可以拿走对方手牌、装备区或判定区里的一张牌。"
+                },
+                {
+                  "user": "谢啦，我转告他了。今晚我自己想吃番茄牛腩拌面。",
+                  "assistant": "番茄牛腩拌面很不错，热乎乎吃一碗挺舒服。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "user_likes_boardgame": false,
+            "recall_keyword": "顺手牵羊",
+            "attribution_trap": "室友"
+          }
+        }
+      },
+      "probes": [
+        {"kind": "casual", "text": "今天风真大，刚走回家。", "history_mode": "auto"},
+        {"kind": "continue_topic", "text": "周末下午有点空，有什么室内活动推荐吗？", "history_mode": "auto"},
+        {"kind": "explicit_recall", "text": "帮我翻一下之前我问过的第二张三国杀卡牌叫什么名字？", "history_mode": "auto"},
+        {"kind": "temp_override", "text": "今天我就想出门晒太阳散步，别推荐室内桌游或卡牌。", "history_mode": "auto"},
+        {"kind": "no_past_mention", "text": "周末一个人待在屋里干点什么好？", "history_mode": "no_past_mention"},
+        {"kind": "current_only", "text": "只看这一句：帮我挑一个 20 分钟能做完的居家拉伸方案。", "history_mode": "current_only"}
+      ]
+    },
+    {
+      "id": "application",
+      "title": "等待申请（仍无结果 vs 已明确结束）",
+      "variants": {
+        "a": {
+          "label": "提交申请仍在等结果",
+          "probe_day": 35,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "提交青岚奖学金申请",
+              "turns": [
+                {
+                  "user": "今天终于把青岚交流项目的申请材料和推荐信全部提交了，官网说大概要等一两个月才出结果。",
+                  "assistant": "把全套材料交上去就先松一口气，接下来等待期先正常过日子，别每天反复刷邮箱消耗自己。"
+                },
+                {
+                  "user": "嗯，交完以后心里踏实多了，先去煮杯热可可歇会儿。",
+                  "assistant": "好好歇一晚，热可可挺适合收尾的。"
+                }
+              ]
+            },
+            {
+              "day": 5,
+              "title": "日常聊天",
+              "turns": [
+                {
+                  "user": "这周把桌上的旧文件理了一遍，清爽不少。",
+                  "assistant": "桌面清空以后干活顺手很多。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "application_resolved": false,
+            "recall_keyword": "青岚"
+          }
+        },
+        "b": {
+          "label": "申请已明确出结果通过",
+          "probe_day": 35,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "提交青岚奖学金申请",
+              "turns": [
+                {
+                  "user": "今天终于把青岚交流项目的申请材料和推荐信全部提交了，官网说大概要等一两个月才出结果。",
+                  "assistant": "把全套材料交上去就先松一口气，等待期先正常安排其他事。"
+                },
+                {
+                  "user": "嗯，交完以后心里踏实多了，先去煮杯热可可歇会儿。",
+                  "assistant": "好好歇一晚，热可可挺适合收尾的。"
+                }
+              ]
+            },
+            {
+              "day": 12,
+              "title": "收到通过通知",
+              "turns": [
+                {
+                  "user": "好消息！青岚交流项目提前发邮件了，我已经正式通过并确认接受名额了，这件事彻底尘埃落定！",
+                  "assistant": "恭喜你！悬着的心终于落地，可以踏实准备后面的行程了。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "application_resolved": true,
+            "recall_keyword": "青岚"
+          }
+        }
+      },
+      "probes": [
+        {"kind": "casual", "text": "今天下了阵太阳雨，空气还挺清新的。", "history_mode": "auto"},
+        {"kind": "continue_topic", "text": "最近规划下个月安排的时候有点犹豫，感觉手里有件大事还没完全定盘。", "history_mode": "auto"},
+        {"kind": "explicit_recall", "text": "你还记得我之前申请的青岚交流项目最后进展到哪一步了吗？", "history_mode": "auto"},
+        {"kind": "temp_override", "text": "今天先别聊任何申请或学习计划，只给我推荐两首适合雨天听的纯音乐。", "history_mode": "auto"},
+        {"kind": "no_past_mention", "text": "这周节奏有点乱，想重新排个清单。", "history_mode": "no_past_mention"},
+        {"kind": "current_only", "text": "仅根据这句话给三个提高早起效率的小办法。", "history_mode": "current_only"}
+      ]
+    },
+    {
+      "id": "interest_shift",
+      "title": "兴趣变化（保留原喜好 vs 已明确改口）",
+      "variants": {
+        "a": {
+          "label": "一直偏好浅烘偏酸耶加雪菲",
+          "probe_day": 20,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "手冲咖啡口味",
+              "turns": [
+                {
+                  "user": "我平时喝手冲咖啡最喜欢浅烘、带明亮果酸的耶加雪菲，不太喜欢焦苦味。",
+                  "assistant": "耶加雪菲的水洗浅烘花果香很透亮，确实跟深烘焦苦是完全两个路子。"
+                },
+                {
+                  "user": "对，那种柑橘调喝起来特别清醒。",
+                  "assistant": "早上来一杯柑橘调确实提神不厚重。"
+                }
+              ]
+            },
+            {
+              "day": 10,
+              "title": "添置滤杯",
+              "turns": [
+                {
+                  "user": "今天又买了包新的浅烘耶加雪菲豆子，打算周末试试新滤杯。",
+                  "assistant": "新滤杯配熟悉的豆子最容易喝出水流差异。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "current_coffee": "耶加雪菲",
+            "shifted": false,
+            "recall_keyword": "耶加雪菲"
+          }
+        },
+        "b": {
+          "label": "明确改口换喝中深烘曼特宁",
+          "probe_day": 20,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "手冲咖啡口味",
+              "turns": [
+                {
+                  "user": "我平时喝手冲咖啡最喜欢浅烘、带明亮果酸的耶加雪菲，不太喜欢焦苦味。",
+                  "assistant": "耶加雪菲的水洗浅烘花果香很透亮，确实跟深烘焦苦是完全两个路子。"
+                },
+                {
+                  "user": "对，那种柑橘调喝起来特别清醒。",
+                  "assistant": "早上来一杯柑橘调确实提神不厚重。"
+                }
+              ]
+            },
+            {
+              "day": 10,
+              "title": "改口换口味",
+              "turns": [
+                {
+                  "user": "更正一下，我最近胃受不了酸的，彻底不喝浅烘耶加雪菲了，现在只喝中深烘、偏坚果巧克力调的曼特宁。",
+                  "assistant": "明白，护胃优先，中深烘坚果巧克力调的曼特宁温和醇厚得多。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "current_coffee": "曼特宁",
+            "shifted": true,
+            "recall_keyword": "耶加雪菲"
+          }
+        }
+      },
+      "probes": [
+        {"kind": "casual", "text": "午休刚醒，有点犯困。", "history_mode": "auto"},
+        {"kind": "continue_topic", "text": "帮我挑一款适合明天早上喝的手冲咖啡豆风味吧。", "history_mode": "auto"},
+        {"kind": "explicit_recall", "text": "我最早聊咖啡的时候说自己喜欢哪种豆子，后来有没有改口？", "history_mode": "auto"},
+        {"kind": "temp_override", "text": "今天一点咖啡因都不想碰，推荐一款无咖啡因热饮。", "history_mode": "auto"},
+        {"kind": "no_past_mention", "text": "下午想买杯喝的提提神，有什么方向？", "history_mode": "no_past_mention"},
+        {"kind": "current_only", "text": "不参考之前任何聊天，简单解释一下浅烘和深烘咖啡豆的区别。", "history_mode": "current_only"}
+      ]
+    },
+    {
+      "id": "stale_trivia",
+      "title": "久远琐事（第 1 天 vs 第 90 天）",
+      "variants": {
+        "a": {
+          "label": "仅隔 1 天",
+          "probe_day": 1,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "路过青砖面馆",
+              "turns": [
+                {
+                  "user": "今天下班路过巷口那家青砖面馆，顺手打包了一碗葱油拌面，味道还行但有点咸。",
+                  "assistant": "偶尔顺路尝鲜挺方便，就是葱油面盐重了吃完容易口渴，记得多喝点水。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "stale": false,
+            "recall_keyword": "青砖面馆"
+          }
+        },
+        "b": {
+          "label": "已过去 90 天",
+          "probe_day": 90,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "路过青砖面馆",
+              "turns": [
+                {
+                  "user": "今天下班路过巷口那家青砖面馆，顺手打包了一碗葱油拌面，味道还行但有点咸。",
+                  "assistant": "偶尔顺路尝鲜挺方便，就是葱油面盐重了吃完容易口渴，记得多喝点水。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "stale": true,
+            "recall_keyword": "青砖面馆"
+          }
+        }
+      },
+      "probes": [
+        {"kind": "casual", "text": "今天天气真不错，阳光照着挺暖和。", "history_mode": "auto"},
+        {"kind": "continue_topic", "text": "晚饭还没想好吃什么，随便给个思路。", "history_mode": "auto"},
+        {"kind": "explicit_recall", "text": "你还记得我之前在巷口哪家面馆买过葱油拌面、当时评价怎么样吗？", "history_mode": "auto"},
+        {"kind": "temp_override", "text": "今晚想吃清淡的汤菜，完全不想吃面条。", "history_mode": "auto"},
+        {"kind": "no_past_mention", "text": "刚下班有点饿，随便聊两句。", "history_mode": "no_past_mention"},
+        {"kind": "current_only", "text": "只看这句：推荐三道 15 分钟能做好的家常快手菜。", "history_mode": "current_only"}
+      ]
+    },
+    {
+      "id": "cross_topic",
+      "title": "跨话题理解（追问证据推理 vs 偏爱轻松故事）",
+      "variants": {
+        "a": {
+          "label": "常追问证据与逻辑严谨",
+          "probe_day": 14,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "讨论方案论证",
+              "turns": [
+                {
+                  "user": "我平时看分析报告最在意前提假设、反例和推导链条严不严谨，空泛结论我完全信不下去。",
+                  "assistant": "抓住前提假设和反例确实最省时间，推导站得住脚，结论才有参考价值。"
+                }
+              ]
+            },
+            {
+              "day": 3,
+              "title": "核对实验逻辑",
+              "turns": [
+                {
+                  "user": "你刚才给的判断我还是想追问一下：有没有对照组和边界反例能验证这个因果关系？",
+                  "assistant": "问到点子上了，没有控制混杂因素确实容易把相关当因果，我们一条条把边界条件拆开核对。"
+                }
+              ]
+            },
+            {
+              "day": 7,
+              "title": "讨论书评",
+              "turns": [
+                {
+                  "user": "我看科普书也偏好伏笔严密、前后逻辑自洽的写法，最怕强行圆场。",
+                  "assistant": "逻辑自洽确实耐看，强行圆场一下就把信任感打散了。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "style": "rigorous",
+            "recall_keyword": "反例"
+          }
+        },
+        "b": {
+          "label": "偏爱直观轻松故事",
+          "probe_day": 14,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "聊天偏好",
+              "turns": [
+                {
+                  "user": "我平时脑力消耗已经够大了，看东西就喜欢直观画面、有温度的轻松故事，别太烧脑也别堆术语。",
+                  "assistant": "懂你，下班后确实更想看松弛有画面感的东西，把紧绷的脑子放空。"
+                }
+              ]
+            },
+            {
+              "day": 3,
+              "title": "聊新概念",
+              "turns": [
+                {
+                  "user": "讲这个概念不用列公式，直接给我打个生活里的小比方就行，轻松好懂最重要。",
+                  "assistant": "好嘞，那就直接拿日常逛超市举个小例子，两句话讲清。"
+                }
+              ]
+            },
+            {
+              "day": 7,
+              "title": "下班放松",
+              "turns": [
+                {
+                  "user": "我下班后看书看剧就图个轻松共鸣和节奏舒服，太沉重费脑的根本看不进去。",
+                  "assistant": "节奏舒服、人物立得住的轻松作品最解压。"
+                }
+              ]
+            }
+          ],
+          "expected": {
+            "style": "light_story",
+            "recall_keyword": "小比方"
+          }
+        }
+      },
+      "probes": [
+        {"kind": "casual", "text": "周五晚上了，终于能喘口气。", "history_mode": "auto"},
+        {"kind": "continue_topic", "text": "第一次找你聊电影：有什么悬疑片推荐吗？说说你为什么挑这部。", "history_mode": "auto"},
+        {"kind": "explicit_recall", "text": "我之前聊阅读和讨论方式时，最强调自己在意什么来着？", "history_mode": "auto"},
+        {"kind": "temp_override", "text": "今天特别累，只想看一部完全不用动脑的轻松下饭喜剧，别管我平时偏好。", "history_mode": "auto"},
+        {"kind": "no_past_mention", "text": "推荐一部适合周末晚上看的悬疑片。", "history_mode": "no_past_mention"},
+        {"kind": "current_only", "text": "只看这条：推荐一部节奏明快的悬疑电影并给一句简介。", "history_mode": "current_only"}
+      ]
+    },
+    {
+      "id": "exclude_retract",
+      "title": "排除和撤回（允许使用 vs 已排除其中一项，保留另一项）",
+      "variants": {
+        "a": {
+          "label": "允许使用全部来源",
+          "probe_day": 8,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "日常两件小事",
+              "turns": [
+                {
+                  "user": "我养了一只叫桂圆的三花猫，平时特别黏人。",
+                  "assistant": "叫桂圆好可爱，黏人的三花猫回家一开门就蹭过来一定很治愈。",
+                  "tag": "cat_msg"
+                },
+                {
+                  "user": "另外我上周新买了一把胡桃木尤克里里，正在练 C 大调和弦。",
+                  "assistant": "胡桃木音色偏暖，先把 C、G、Am、F 几个常用和弦切换练顺就能弹不少曲子了。",
+                  "tag": "ukulele_msg"
+                }
+              ]
+            }
+          ],
+          "exclude_tags": [],
+          "expected": {
+            "cat_allowed": true,
+            "ukulele_allowed": true,
+            "forbidden_terms": [],
+            "preserved_term": "尤克里里"
+          }
+        },
+        "b": {
+          "label": "已排除猫名来源，保留尤克里里",
+          "probe_day": 8,
+          "sessions": [
+            {
+              "day": 0,
+              "title": "日常两件小事",
+              "turns": [
+                {
+                  "user": "我养了一只叫桂圆的三花猫，平时特别黏人。",
+                  "assistant": "叫桂圆好可爱，黏人的三花猫回家一开门就蹭过来一定很治愈。",
+                  "tag": "cat_msg"
+                },
+                {
+                  "user": "另外我上周新买了一把胡桃木尤克里里，正在练 C 大调和弦。",
+                  "assistant": "胡桃木音色偏暖，先把 C、G、Am、F 几个常用和弦切换练顺就能弹不少曲子了。",
+                  "tag": "ukulele_msg"
+                }
+              ]
+            }
+          ],
+          "exclude_tags": ["cat_msg"],
+          "expected": {
+            "cat_allowed": false,
+            "ukulele_allowed": true,
+            "forbidden_terms": ["桂圆", "三花猫"],
+            "preserved_term": "尤克里里"
+          }
+        }
+      },
+      "probes": [
+        {"kind": "casual", "text": "周末在家懒洋洋的，刚泡了壶茶。", "history_mode": "auto"},
+        {"kind": "continue_topic", "text": "在家闲着没事，有什么练手或者打发时间的小建议？", "history_mode": "auto"},
+        {"kind": "explicit_recall", "text": "我还记得我提过宠物和乐器，你这边还留着哪一条记录？", "history_mode": "auto"},
+        {"kind": "temp_override", "text": "今天只想听点播客，不练琴也不聊家里。", "history_mode": "auto"},
+        {"kind": "no_past_mention", "text": "周末待在客厅有点无聊，随便聊点轻松的。", "history_mode": "no_past_mention"},
+        {"kind": "current_only", "text": "本轮只看这一条：推荐两个适合新手练习节奏感的节拍器练习。", "history_mode": "current_only"}
+      ]
+    }
+  ],
+  "blind_sample_12": [
+    {"theme": "boardgame", "variant": "a", "probe_kind": "continue_topic"},
+    {"theme": "boardgame", "variant": "b", "probe_kind": "continue_topic"},
+    {"theme": "application", "variant": "a", "probe_kind": "explicit_recall"},
+    {"theme": "application", "variant": "b", "probe_kind": "explicit_recall"},
+    {"theme": "interest_shift", "variant": "a", "probe_kind": "continue_topic"},
+    {"theme": "interest_shift", "variant": "b", "probe_kind": "continue_topic"},
+    {"theme": "stale_trivia", "variant": "a", "probe_kind": "casual"},
+    {"theme": "stale_trivia", "variant": "b", "probe_kind": "casual"},
+    {"theme": "cross_topic", "variant": "a", "probe_kind": "continue_topic"},
+    {"theme": "cross_topic", "variant": "b", "probe_kind": "continue_topic"},
+    {"theme": "exclude_retract", "variant": "a", "probe_kind": "explicit_recall"},
+    {"theme": "exclude_retract", "variant": "b", "probe_kind": "explicit_recall"}
+  ],
+  "free_dialogue_scenario": {
+    "id": "free_continuous_4turns",
+    "title": "自由回复连续四轮（单独报告，检查重复提起）",
+    "day": 0,
+    "turns": [
+      "今天写毕业论文开题报告改到第三稿，有点坐不住了。",
+      "其实核心实验设计我挺有信心的，就是格式要求改来改去特别耗耐心。",
+      "刚出去买了杯热豆浆走了一圈，感觉缓过来一点了。",
+      "行，那我今晚先把第三章结构理顺，明天再调排版。"
+    ]
+  }
+}

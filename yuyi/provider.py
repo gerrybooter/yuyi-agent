@@ -762,6 +762,17 @@ class Provider:
             }
             return "我是余忆，一个 AI，没有性别。"
         if config["provider"] == "demo":
+            capture = config.get("_capture_prompt_messages")
+            if isinstance(capture, list):
+                capture.append(build_v2_messages(
+                    text, recent, context,
+                    cross_session_tail=cross_session_tail,
+                    familiarity_text=familiarity_text,
+                    timeline_footprints=timeline_footprints,
+                    digital_life_notes=digital_life_notes,
+                    now_iso=now_iso,
+                    mention_policy=config.get("mention_policy", "restrained"),
+                ))
             self._reply_meta[request_id] = {
                 "persona_mode": persona_mode,
                 "persona_version": "rule-demo-v0.4",
@@ -827,6 +838,9 @@ class Provider:
             now_iso=now_iso,
             mention_policy=config.get("mention_policy", "restrained"),
         )
+        capture = config.get("_capture_prompt_messages")
+        if isinstance(capture, list):
+            capture.append([dict(m) for m in messages])
         raw = self.complete(workspace_id, request_id, "reply", messages, config)
         reply_text = strip_accidental_tags(raw)
         ai_ism_hits = detect_ai_isms(reply_text)
@@ -902,6 +916,9 @@ class Provider:
             now_iso=now_iso,
             mention_policy=config.get("mention_policy", "holistic"),
         )
+        capture = config.get("_capture_prompt_messages")
+        if isinstance(capture, list):
+            capture.append([dict(m) for m in messages])
         msg = self.complete_message(
             workspace_id, request_id, "reply", messages, config, tools=tools, tool_choice="auto",
         )
@@ -999,6 +1016,11 @@ class Provider:
                         "content": tool_text,
                     },
                 ]
+                if isinstance(capture, list):
+                    capture.append([
+                        {k: v for k, v in m.items() if k != "reasoning_content"}
+                        for m in followup_messages
+                    ])
                 raw = self.complete(workspace_id, request_id, "reply_after_lookup", followup_messages, config)
         else:
             raw = str(msg.get("content") or "")

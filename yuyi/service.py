@@ -931,6 +931,183 @@ class ChatService:
                     db.execute("UPDATE turns SET status='failed' WHERE id=?", (turn_id,))
                 raise
 
+    def replay_fixed_turn(
+        self,
+        workspace_id: str,
+        session_id: str,
+        user_text: str,
+        fixed_assistant_text: str,
+        request_id: str,
+        config_override: dict | None = None,
+    ) -> dict:
+        """固定双方历史原话的回放适配器（供公平对照脚本使用）：
+        写入固定的 user / assistant 原话，同时完整执行当前配置下真实的抽取、立场与定期复盘写入管线，
+        确保各对照组在完全相同的双边对话历史上构建记忆，不因自由生成而分叉。
+        """
+        with self.locks[workspace_id]:
+            workspace = self.store.workspace(workspace_id)
+            self.store.session(workspace_id, session_id)
+            config = self.workspace_config(workspace, config_override)
+            at = self.store.now(workspace_id)
+            message_id, response_id, turn_id = uid(), uid(), uid()
+            with self.store.connect() as db:
+                db.execute(
+                    "INSERT INTO messages VALUES(?,?,?,?,?,?,?)",
+                    (message_id, workspace_id, session_id, "user", user_text, at, request_id),
+                )
+                db.execute(
+                    """INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,
+                       created_at,history_mode,past_policy) VALUES(?,?,?,?,?,'pending',?,'auto','normal')""",
+                    (turn_id, workspace_id, session_id, request_id, message_id, at),
+                )
+                db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (user_text[:24], session_id))
+
+            persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
+            write_mode = str(config.get("holistic_write_mode") or "standard")
+            disable_stance = bool(config.get("disable_stance_extract") or write_mode in {"no_stance", "candidate_a", "candidate_b"})
+            run_foreground_extract = self._should_run_foreground_extract(workspace["strategy"], user_text, config)
+            warnings, changed, stance_ids = [], [], []
+            corrected_this_turn = False
+
+            recent = [m for m in self.store.messages(workspace_id, session_id, limit=13) if m["id"] != message_id]
+            if workspace["strategy"] != "none" and run_foreground_extract:
+                self.proactive.handle_user_message_side_effects(workspace_id, user_text, at)
+                pending_loops = [
+                    {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
+                    for item in self.proactive.list_pending(workspace_id)
+                ]
+                known_cards = (
+                    self.holistic.eligible_cards(workspace_id, self.memory, include_archived=True)
+                    if workspace["strategy"] == "holistic"
+                    else [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
+                )
+                known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]} for m in known_cards]
+                try:
+                    extracted = self.provider.extract(
+                        workspace_id, request_id, user_text, recent, known, config,
+                        existing_open_loops=pending_loops,
+                    )
+                    cand_embeddings = None
+                    if extracted.memories and config.get("embedding_model", "").strip():
+                        try:
+                            texts_to_embed = [
+                                c.content + (" " + c.interaction_note if c.interaction_note else "")
+                                for c in extracted.memories
+                            ]
+                            cand_embeddings = self.provider.embed(workspace_id, request_id, texts_to_embed, config)
+                        except ProviderError as emb_exc:
+                            warnings.append(str(emb_exc))
+                    changed, rejected = self.memory.ingest(
+                        workspace_id, message_id, extracted.memories,
+                        auto_confirm=True, embeddings=cand_embeddings,
+                    )
+                    warnings += rejected
+                    if extracted.open_loops:
+                        _, _, l_rej = self.proactive.ingest_open_loops(
+                            workspace_id, session_id, message_id, extracted.open_loops, at=at,
+                        )
+                        warnings += l_rej
+                except ProviderError as exc:
+                    warnings.append(str(exc))
+
+            self.memory.maintain(workspace_id)
+            if workspace["strategy"] == "holistic":
+                corrected_this_turn = bool(
+                    any(c for c in changed)
+                    and self.store.one(
+                        "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
+                        (workspace_id, at),
+                    )
+                )
+
+            with self.store.connect() as db:
+                db.execute(
+                    "INSERT INTO messages VALUES(?,?,?,?,?,?,?)",
+                    (response_id, workspace_id, session_id, "assistant", fixed_assistant_text, at, request_id),
+                )
+                db.execute(
+                    "UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?",
+                    (response_id, dumps({"fixed_replay": True, "write_mode": write_mode}), turn_id),
+                )
+
+            if (
+                workspace["strategy"] in {"lifecycle", "holistic"}
+                and not disable_stance
+                and persona_mode != "v1_calm"
+                and should_extract_stance(fixed_assistant_text)
+            ):
+                try:
+                    stance_cards = (
+                        self.holistic.eligible_cards(workspace_id, self.memory)
+                        if workspace["strategy"] == "holistic" else self.memory.list(workspace_id)
+                    )
+                    existing_stances = [
+                        {k: m[k] for k in ["id", "memory_key", "content", "status"]}
+                        for m in stance_cards
+                        if m["kind"] == "agent_stance" and m["status"] in {"active", "archived"}
+                    ]
+                    stance_ext = self.provider.extract_agent_stance(
+                        workspace_id, request_id, user_text, fixed_assistant_text, existing_stances, config,
+                    )
+                    stance_embs = None
+                    if stance_ext.stances and config.get("embedding_model", "").strip():
+                        try:
+                            stance_embs = self.provider.embed(
+                                workspace_id, request_id, [s.content for s in stance_ext.stances], config,
+                            )
+                        except ProviderError as emb_exc:
+                            warnings.append(str(emb_exc))
+                    stance_ids, stance_rej = self.memory.ingest_agent_stances(
+                        workspace_id, message_id, response_id, stance_ext.stances, embeddings=stance_embs,
+                    )
+                    warnings += stance_rej
+                except ProviderError as exc:
+                    warnings.append(str(exc))
+
+            review_mode = "skipped"
+            rev_reason = "not_due"
+            if workspace["strategy"] == "holistic":
+                self.holistic.bump_turn(workspace_id)
+                need_rev, rev_reason = self.holistic.should_review(
+                    workspace_id, user_text, corrected=corrected_this_turn,
+                )
+                if need_rev:
+                    try:
+                        _, rev_warnings, rev_outcome = self.holistic.review_with_outcome(
+                            workspace_id, request_id, self.provider, self.memory, config, reason=rev_reason,
+                        )
+                        warnings.extend(rev_warnings)
+                        review_mode = "sync" if rev_outcome == "applied" else rev_outcome
+                    except ProviderError as exc:
+                        warnings.append("整体复盘未更新：" + str(exc))
+                        review_mode = "failed"
+
+            calls = self.store.rows(
+                """SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success
+                   FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid""",
+                (workspace_id, request_id),
+            )
+            return {
+                "turn_id": turn_id,
+                "user_message_id": message_id,
+                "assistant_message_id": response_id,
+                "written_memory_ids": changed,
+                "agent_stance_ids": stance_ids,
+                "review_mode": review_mode,
+                "review_reason": rev_reason,
+                "warnings": warnings,
+                "calls": calls,
+            }
+
+    def _should_run_foreground_extract(self, strategy: str, user_text: str, config: dict) -> bool:
+        """统一判断普通轮是否需要跑前台逐轮抽取（v0.6.4 默认全跑；候选 A/B 仅在即时更正/撤回/重要约定等受控入口运行）。"""
+        if strategy == "none":
+            return False
+        write_mode = str(config.get("holistic_write_mode") or "standard")
+        if strategy == "holistic" and write_mode in {"candidate_a", "candidate_b"}:
+            return self.holistic.needs_immediate_turn_extract(user_text)
+        return True
+
     def retry_turn(self, workspace_id: str, session_id: str, turn_id: str, config_override=None):
         """重新生成当前会话最后一轮回复（同时支持失败轮次重试与已完成轮次重新生成），不重复写入用户消息。"""
         from .models import ChatInput

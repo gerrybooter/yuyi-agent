@@ -909,6 +909,10 @@ class HolisticEngine:
     def __init__(self, store):
         self.store = store
 
+    def needs_immediate_turn_extract(self, user_text: str) -> bool:
+        """默认路径（v0.6.4）对普通轮保持逐轮抽取；候选 A/B 将在下一阶段收窄为仅即时纠错/改口/重要约定入口。"""
+        return bool((user_text or "").strip())
+
     def _excluded_message_ids(self, workspace_id: str) -> set[str]:
         rows = self.store.rows(
             "SELECT after_json FROM memory_changes WHERE workspace_id=? AND action='holistic_excluded'",
