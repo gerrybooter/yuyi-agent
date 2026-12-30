@@ -56,18 +56,101 @@ UNREVIEWED_CARDLESS_FRESH_DAYS = 14.0
 UNREVIEWED_ACTIVE_MAX_DAYS = 30.0
 MAX_CLAIMS_PER_SECTION = 8
 
-# 保守的即时改口 / 撤回 / 长期约定入口（供候选 A/B 在普通轮跳过前台抽卡时，保留必须立刻生效的纠错与撤回路径）
+# === 用户控制意图分类（区分：请求回忆 / 禁止主动提起 / 明确撤回来源 / 事实更正）===
+# 原则：“忘了”本身绝不代表要求系统忘掉；意图或对象不明时不永久排除，不按最后一条卡或相似度猜删。
+_RECALL_QUESTION_RE = re.compile(
+    r"还记得吗|记不记得|你还记得|帮我想|想不起来|发生在哪|发生哪|叫什么来着|是什么来着|在哪儿来着|"
+    r"\b(?:do you remember|remind me|where did that happen)\b",
+    re.I,
+)
+_SELF_OR_NEGATED_FORGET_RE = re.compile(
+    r"(?:^|[，,。！？!\?\s])(?:我|自己|我都|我又|有点|一时|彻底|老是|总是)?忘了|"
+    r"(?:别|不要|千万别|可别|勿|没|没有)忘|\b(?:don['’]t forget|do not forget|i forgot|forgot my)\b",
+    re.I,
+)
+_EXPLICIT_WITHDRAWAL_RE = re.compile(
+    r"(?:别|不要|不再|不许)(?:再)?(?:用|记着?|保留|留着?|参考|存着?)(?:这|那|刚才|上面|前面|上次|之前|以前)?.{0,10}(?:经历|事|那段|那条|这段|这条|消息|记录|记忆|着了|了)|"
+    r"(?:请|帮我|给我|麻烦你|希望你|你)?(?:把.{0,18})?(?:撤回|排除|移除)(?:这|那|刚才|上面|前面|上次)?.{0,10}(?:经历|事|记忆|记录|那段|那条|这段|这条|消息|印象)?|"
+    r"(?:请|帮我|给我|麻烦你|希望你|把.{0,18})(?:删掉|删除|抹掉|清除)(?:这|那|刚才|上面|前面|上次)?.{0,10}(?:经历|记忆|记录|那段|那条|这段|这条|消息|印象)|"
+    r"(?:请你?|希望你|麻烦你|帮我|你把.{0,18})(?:忘掉|忘记)(?!之前|以前|过去)|"
+    r"\b(?:retract|exclude|stop using)\b|\b(?:please\s+)?(?:forget|delete|remove)\s+(?:that|this|the\s+(?:previous|last)|what\s+i\s+(?:just\s+)?said)\b",
+    re.I,
+)
+_WITHDRAWAL_BACKREF_RE = re.compile(
+    r"那段经历|那件事|刚才那段|刚才那条|前面那段|上面那段|刚才说的|上一条|刚刚那段|"
+    r"\b(?:that experience|that memory|what i just said|the last message|that incident)\b",
+    re.I,
+)
+_WITHDRAWAL_NAMED_RE = re.compile(
+    r"(?:把|别再用|不要再用|排除|移除|撤回|删掉|删除|忘掉)([\u4e00-\u9fffA-Za-z0-9]{2,20}?)(?:那段|那条|那件|的?经历|的?记录|的?记忆|的?事)",
+    re.I,
+)
+_TOPIC_SUPPRESS_RE = re.compile(
+    r"(?:先)?不想提|不想聊(?:这个|这事|那个)?|别问了|不用问|别再提|不要再提|不想再提|别烦我|打住|"
+    r"\b(?:don['’]t ask about|stop asking about|don['’]t bring up)\b",
+    re.I,
+)
+# 保守的事实更正 / 改口 / 称呼约定（不含裸“忘了”或“别再提”，与撤回来源严格分离）
 IMMEDIATE_CORRECTION_RE = re.compile(
     r"更正|纠正|改口|改掉|改喝|改吃|换喝|换吃|不喝.{0,12}了|不吃.{0,12}了|不再|已经不|现在不.{0,12}了|"
-    r"彻底不|早就放弃|戒了|退坑|撤回|忘掉|忘了|删掉|删除|别再用|不要再用|别再提|不要再提|别记|不要记|排除|移除.{0,8}经历|"
+    r"彻底不|早就放弃|戒了|退坑|记错了|说错了|搞错了|不是.{0,8}而是|"
     r"叫我|称呼我|改名叫|以后请|记住以后|约定好|别叫我|"
-    r"\b(?:correct|retract|forget|stop using|no longer|don['’]t drink|call me)\b",
+    r"\b(?:correct|no longer|don['’]t drink|call me|you got it wrong)\b",
     re.I,
 )
-IMMEDIATE_WITHDRAWAL_RE = re.compile(
-    r"撤回|忘掉|忘了|删掉|删除|别再用|不要再用|排除|移除.{0,8}经历|\b(?:retract|forget|stop using|exclude)\b",
-    re.I,
-)
+IMMEDIATE_WITHDRAWAL_RE = _EXPLICIT_WITHDRAWAL_RE
+_GENERIC_TARGET_WORDS = frozenset({"那段", "那条", "那件", "这段", "这条", "这件", "刚才", "刚刚", "前面", "上面", "上次", "之前", "以前", "那个", "这个", "它", "这", "那"})
+
+
+def classify_user_control_intent(text: str, history_mode: str = "auto") -> dict:
+    """统一区分四类用户意图：请求回忆(recall_request) / 禁止主动提起(topic_suppress) /
+    明确撤回来源(source_withdrawal) / 事实更正(fact_correction) / 普通发言(none)。
+    """
+    q = (text or "").strip()
+    policy, _ = resolve_past_policy(q, history_mode)
+    base = {
+        "kind": "none",
+        "is_control_command": False,
+        "explicit_backref": False,
+        "named_target": "",
+        "past_policy": policy,
+    }
+    if not q or policy == "current_only":
+        return base
+
+    # 1) 明确请求回忆（如“我忘了那件事发生在哪儿了，你还记得吗？”）绝不当作撤回或改口
+    if _RECALL_QUESTION_RE.search(q) and not _EXPLICIT_WITHDRAWAL_RE.search(q):
+        return {**base, "kind": "recall_request"}
+
+    # 2) 明确要求撤回/排除来源（不含“我忘了/别忘了”）
+    has_withdrawal = bool(_EXPLICIT_WITHDRAWAL_RE.search(q))
+    if has_withdrawal and not (_SELF_OR_NEGATED_FORGET_RE.search(q) and not re.search(r"别再用|不要再用|撤回|排除|移除|删掉|删除|别记|不要记", q)):
+        named = ""
+        m_named = _WITHDRAWAL_NAMED_RE.search(q)
+        if m_named:
+            cand = m_named.group(1).strip()
+            if cand and cand not in _GENERIC_TARGET_WORDS and len(cand) >= 2:
+                named = cand
+        explicit_backref = bool(_WITHDRAWAL_BACKREF_RE.search(q))
+        # 若整句仅为撤回/别再记控制指令（不夹带独立事实更正），标为纯控制指令，不写成普通经历卡
+        is_pure_ctrl = not bool(IMMEDIATE_CORRECTION_RE.search(q))
+        return {
+            **base,
+            "kind": "source_withdrawal",
+            "is_control_command": is_pure_ctrl,
+            "explicit_backref": explicit_backref,
+            "named_target": named,
+        }
+
+    # 3) 明确事实更正 / 改口 / 称呼约定（如“你记错了，我家猫叫米粒”“我现在不喝咖啡了”）
+    if IMMEDIATE_CORRECTION_RE.search(q):
+        return {**base, "kind": "fact_correction"}
+
+    # 4) 暂不想提 / 禁止主动提起（如“先不想提面试”“青岚项目面试的事别问了”）-> 仅限提醒与表达边界，不永久排除来源
+    if policy == "implicit_only" or _TOPIC_SUPPRESS_RE.search(q):
+        return {**base, "kind": "topic_suppress"}
+
+    return base
 _TOPIC_SWITCH_RE = re.compile(r"先不聊|换个话题|说点别的|不聊.{0,6}了|另外|顺便说个别的|题外话", re.I)
 _FOLLOWUP_START_RE = re.compile(r"^(?:那|还有|顺便|懂了|嗯|对|对了|刚才|这张|那张|那它|那这个|谢谢|谢啦|好嘞|明白)")
 _THIRD_PARTY_ATTR_RE = re.compile(r"(?:我?室友|我?朋友|我?同事|我?表弟|我?家人|帮他|帮她|替他|替她|拉着我帮忙|转告他|转告她)")
@@ -898,7 +981,7 @@ def demo_review_holistic(
             if not seg_user_msgs:
                 continue
             first_u = seg_user_msgs[0]
-            if all(IMMEDIATE_WITHDRAWAL_RE.search(m["content"] or "") for m in seg_user_msgs):
+            if all(classify_user_control_intent(m["content"] or "")["is_control_command"] for m in seg_user_msgs):
                 continue
             h = hashlib.sha256(first_u["id"].encode("utf-8")).hexdigest()[:12]
             seg_joined = "；".join(m["content"].strip()[:110] for m in seg_user_msgs[:3])
@@ -1106,13 +1189,34 @@ class HolisticEngine:
     def __init__(self, store):
         self.store = store
 
-    def needs_immediate_turn_extract(self, user_text: str) -> bool:
-        """候选 A/B 专用的保守即时纠错入口：仅当用户明确表达改口、撤回、排除或长期称呼/相处约定时才触发前台即时抽取。"""
-        return bool(IMMEDIATE_CORRECTION_RE.search(user_text or ""))
+    def classify_user_control_intent(self, user_text: str, history_mode: str = "auto") -> dict:
+        return classify_user_control_intent(user_text, history_mode)
 
-    def is_immediate_withdrawal_cue(self, user_text: str) -> bool:
-        """检测用户自然语言中的明确撤回/排除/别再用请求，用于立刻失效迟到的旧后台复盘。"""
-        return bool(IMMEDIATE_WITHDRAWAL_RE.search(user_text or ""))
+    def needs_immediate_turn_extract(self, user_text: str, history_mode: str = "auto") -> bool:
+        """候选 A/B 专用的保守即时纠错入口：仅在明确事实更正/改口/长期称呼约定时触发前台抽取（不含裸“忘了”或纯撤回指令）。"""
+        intent = classify_user_control_intent(user_text, history_mode)
+        return intent["kind"] == "fact_correction"
+
+    def is_immediate_withdrawal_cue(self, user_text: str, history_mode: str = "auto") -> bool:
+        """检测用户自然语言中的明确撤回/排除来源请求（绝不误伤“我忘了/别忘了/先不想提”）。"""
+        return classify_user_control_intent(user_text, history_mode)["kind"] == "source_withdrawal"
+
+    def _control_message_ids(self, workspace_id: str) -> set[str]:
+        """读取已登记为纯记忆控制指令的用户消息 ID，避免复盘与跨窗原话把“别再用那段经历”写成普通经历。"""
+        rows = self.store.rows(
+            "SELECT after_json FROM memory_changes WHERE workspace_id=? AND action='holistic_control_message'",
+            (workspace_id,),
+        )
+        ids: set[str] = set()
+        for row in rows:
+            try:
+                data = json.loads(row["after_json"] or "{}")
+            except ValueError:
+                continue
+            mid = data.get("message_id")
+            if isinstance(mid, str) and mid:
+                ids.add(mid)
+        return ids
 
     def _excluded_message_ids(self, workspace_id: str) -> set[str]:
         rows = self.store.rows(
@@ -1260,12 +1364,14 @@ class HolisticEngine:
         """单轮只读状态快照：集中读取一次消息、屏蔽集合、卡片状态与归并链，消除同轮 6 次重复全表扫描。"""
         excluded_direct = self._excluded_message_ids(workspace_id)
         source_blocked_direct = self._source_blocked_message_ids(workspace_id) | self._superseded_or_retracted_only_messages(workspace_id)
+        control_direct = self._control_message_ids(workspace_id)
         rows = self.store.rows(
             "SELECT rowid, id, session_id, role, content, created_at, request_id FROM messages WHERE workspace_id=? ORDER BY rowid ASC",
             (workspace_id,),
         )
         excluded_all = excluded_direct | self._paired_assistant_ids(rows, excluded_direct)
         source_blocked_all = source_blocked_direct | self._paired_assistant_ids(rows, source_blocked_direct)
+        control_all = control_direct | self._paired_assistant_ids(rows, control_direct)
         now_iso = self.store.now(workspace_id)
         user_by_req: dict[tuple[str, str], dict] = {}
         prev_user_by_msg: dict[str, dict] = {}
@@ -1285,6 +1391,7 @@ class HolisticEngine:
             "now_iso": now_iso,
             "excluded_all": excluded_all,
             "source_blocked_all": source_blocked_all,
+            "control_all": control_all,
             "all_rows": rows,
             "paired_user_by_asst": prev_user_by_msg,
         }
@@ -1322,7 +1429,12 @@ class HolisticEngine:
         snapshot: dict | None = None,
     ) -> list[dict]:
         excluded_all, source_blocked_all, rows = self._blocked_message_sets(workspace_id, snapshot=snapshot)
-        all_blocked = excluded_all | source_blocked_all
+        if snapshot is not None and snapshot.get("workspace_id") == workspace_id and "control_all" in snapshot:
+            control_all = snapshot["control_all"]
+        else:
+            ctrl_direct = self._control_message_ids(workspace_id)
+            control_all = ctrl_direct | self._paired_assistant_ids(rows, ctrl_direct)
+        all_blocked = excluded_all | source_blocked_all | control_all
         result = []
         for row in rows:
             if exclude_message_id and row["id"] == exclude_message_id:
@@ -1733,6 +1845,51 @@ class HolisticEngine:
             "rendered_note_ids": rendered_note_ids,
         }
 
+    @staticmethod
+    def _card_dedup_reason(
+        card: dict,
+        src_pairs: list[tuple[str, str]],
+        *,
+        loaded_verbatim_msgs: dict[str, str] | None = None,
+        unreviewed_message_ids: set[str] | None = None,
+        loaded_um_claims: list[dict] | None = None,
+        loaded_lookup_mids: set[str] | None = None,
+    ) -> str:
+        """按本轮最终装入预算的来源 ID 与覆盖范围判定卡片是否已重复，供动态第④栏与备用卡片路径共用。"""
+        cid = card["id"]
+        content = (card.get("content") or "").strip()
+        src_mids = {mid for mid, _ in src_pairs if mid}
+
+        # 去重 1：按最终装入跨窗原话的消息 ID 与实际可见文本核验（不误删被预算截掉或截断尾部的不同事实）
+        if loaded_verbatim_msgs is not None:
+            if src_pairs and all(mid in loaded_verbatim_msgs for mid, _ in src_pairs):
+                covered = True
+                for mid, quote in src_pairs:
+                    vis = loaded_verbatim_msgs.get(mid, "")
+                    norm_vis = normalized(vis)
+                    norm_q = normalized(quote)
+                    if not ((norm_q and norm_q in norm_vis) or _bigram_overlap(content, vis) >= 0.45):
+                        covered = False
+                        break
+                if covered:
+                    return "unreviewed_verbatim"
+        elif unreviewed_message_ids:
+            if src_mids and src_mids.issubset(unreviewed_message_ids):
+                return "unreviewed_verbatim"
+
+        # 去重 2：按实际装入的① user_model 条目核验（共享原话且内容重合才去重，保留同源不同事实）
+        for um in loaded_um_claims or []:
+            um_mids = {str(q.get("message_id") or "") for q in (um.get("quotes") or []) if q.get("message_id")}
+            um_cids = set(um.get("card_ids") or [])
+            ov = _bigram_overlap(content, um.get("text") or "")
+            if (src_mids and (src_mids & um_mids) and ov >= 0.60) or (cid in um_cids and ov >= 0.50):
+                return "user_model"
+
+        # 去重 3：本轮翻库已直接取回全部来源原话
+        if loaded_lookup_mids and src_mids and src_mids.issubset(loaded_lookup_mids):
+            return "lookup_quotes"
+        return ""
+
     def build_dynamic_recent_digest(
         self,
         workspace_id: str,
@@ -1740,16 +1897,18 @@ class HolisticEngine:
         *,
         active_claims: list[dict] | None = None,
         unreviewed_message_ids: set[str] | None = None,
+        loaded_verbatim_msgs: dict[str, str] | None = None,
+        loaded_lookup_mids: set[str] | None = None,
         query: str = "",
         cap: int = BLOCK_CAPS["recent_digest"],
         snapshot: dict | None = None,
     ) -> dict:
-        """候选 B 读取期动态第④栏：从有效活跃事件卡按日期、当前相关性与预算即时拼装，自动去重①与未复盘原话。"""
+        """候选 B 读取期动态第④栏：从有效活跃事件卡按日期、当前相关性与预算即时拼装，按最终装入来源去重。"""
         snap = snapshot if (snapshot is not None and snapshot.get("workspace_id") == workspace_id) else self.build_turn_snapshot(workspace_id)
         now_iso = snap["now_iso"]
         _, _, card_sources_by_card, _ = self._workspace_cards_and_sources(workspace_id, snapshot=snap)
         msg_by_id = {r["id"]: r for r in snap["all_rows"]}
-        unrev_ids = set(unreviewed_message_ids or [])
+        unrev_ids = set(unreviewed_message_ids or []) if unreviewed_message_ids is not None else None
         um_claims = [
             c for c in (active_claims or [])
             if isinstance(c, dict) and c.get("section") == "user_model" and c.get("active_in_prompt", True)
@@ -1771,22 +1930,16 @@ class HolisticEngine:
             src_pairs = card_sources_by_card.get(cid, [])
             src_mids = {mid for mid, _ in src_pairs if mid}
 
-            # 去重 1：若该事件的所有来源原话本轮已直接展示在“未复盘跨窗原话”中，不再重复列出
-            if src_mids and unrev_ids and src_mids.issubset(unrev_ids):
-                dedup_skipped.append({"card_id": cid, "reason": "unreviewed_verbatim"})
-                continue
-
-            # 去重 2：若该事件已在① user_model 的某条活跃认识中表达（共享原话且高度重合），避免一件事说两遍
-            dup_um = False
-            for um in um_claims:
-                um_mids = {str(q.get("message_id") or "") for q in (um.get("quotes") or []) if q.get("message_id")}
-                um_cids = set(um.get("card_ids") or [])
-                ov = _bigram_overlap(content, um.get("text") or "")
-                if (src_mids and (src_mids & um_mids) and ov >= 0.60) or (cid in um_cids and ov >= 0.50):
-                    dup_um = True
-                    break
-            if dup_um:
-                dedup_skipped.append({"card_id": cid, "reason": "user_model"})
+            skip_reason = self._card_dedup_reason(
+                card,
+                src_pairs,
+                loaded_verbatim_msgs=loaded_verbatim_msgs,
+                unreviewed_message_ids=unrev_ids,
+                loaded_um_claims=um_claims,
+                loaded_lookup_mids=loaded_lookup_mids,
+            )
+            if skip_reason:
+                dedup_skipped.append({"card_id": cid, "reason": skip_reason})
                 continue
 
             src_dates = [msg_by_id[mid]["created_at"] for mid in src_mids if mid in msg_by_id]
@@ -1899,21 +2052,28 @@ class HolisticEngine:
                     legacy_unstructured_sections.append(sec)
         legacy_unstructured = bool(legacy_unstructured_sections)
         stored_recent_digest = blocks["recent_digest"]
+        stored_recent_digest_claims = [c for c in active_claims if c.get("section") == "recent_digest"]
         recent_digest_mode = "stored_claims"
+        view_mode = "storage"
         recent_digest_event_ids: list[str] = []
         legacy_recent_preserved = False
+        visible_claims = list(active_claims)
+        view_legacy_sections = list(legacy_unstructured_sections)
         if write_mode == "candidate_b":
-            recent_digest_mode = "dynamic_events"
             if memory_engine is not None:
+                recent_digest_mode = "dynamic_events"
+                view_mode = "candidate_b_dynamic"
+                visible_claims = [c for c in active_claims if c.get("section") != "recent_digest"]
                 eligible_active = self.eligible_cards(
                     workspace_id, memory_engine, include_archived=False, snapshot=snap,
                 )
                 dyn = self.build_dynamic_recent_digest(
-                    workspace_id, eligible_active, active_claims=active_claims, query=query, snapshot=snap,
+                    workspace_id, eligible_active, active_claims=visible_claims, query=query, snapshot=snap,
                 )
                 recent_digest_event_ids = dyn["card_ids"]
                 if dyn["text"]:
                     blocks["recent_digest"] = dyn["text"]
+                    view_legacy_sections = [s for s in view_legacy_sections if s != "recent_digest"]
                 else:
                     has_any_event_cards = any(
                         c.get("kind") in {"episode", "fact"}
@@ -1925,11 +2085,17 @@ class HolisticEngine:
                         legacy_recent_preserved = True
                     else:
                         blocks["recent_digest"] = ""
+                        view_legacy_sections = [s for s in view_legacy_sections if s != "recent_digest"]
+            else:
+                recent_digest_mode = "storage_fallback_no_engine"
+                view_mode = "storage"
 
         block_chars = {key: len((blocks.get(key) or "").strip()) for key in BLOCK_CAPS}
         return {
             "workspace_id": workspace_id,
             "enabled": ws["strategy"] == "holistic",
+            "write_mode": write_mode,
+            "view_mode": view_mode,
             "user_model": blocks["user_model"],
             "relationship_model": blocks["relationship_model"],
             "self_model": blocks["self_model"],
@@ -1938,12 +2104,26 @@ class HolisticEngine:
             "recent_digest_event_ids": recent_digest_event_ids,
             "legacy_recent_digest": stored_recent_digest,
             "legacy_recent_digest_preserved": legacy_recent_preserved,
-            "claims": active_claims,
+            "storage_view": {
+                "recent_digest": stored_recent_digest,
+                "recent_digest_claims_count": len(stored_recent_digest_claims),
+                "structured_sections": sorted(structured_secs),
+                "legacy_unstructured_sections": list(legacy_unstructured_sections),
+            },
+            "candidate_view": {
+                "write_mode": write_mode,
+                "view_mode": view_mode,
+                "recent_digest_mode": recent_digest_mode,
+                "recent_digest": blocks["recent_digest"],
+                "recent_digest_event_ids": recent_digest_event_ids,
+                "legacy_recent_digest_preserved": legacy_recent_preserved,
+            },
+            "claims": visible_claims,
             "all_claims": all_claims,
             "faded_claims": faded_claims,
             "structured_sections": sorted(structured_secs),
-            "legacy_unstructured_sections": legacy_unstructured_sections,
-            "legacy_unstructured": legacy_unstructured,
+            "legacy_unstructured_sections": view_legacy_sections,
+            "legacy_unstructured": bool(view_legacy_sections),
             "evidence": evidence,
             "pending_tail_message_ids": pending_tail_ids,
             "last_reviewed_msg_rowid": last_rev_rowid,
@@ -3177,7 +3357,7 @@ class HolisticEngine:
                 },
                 at,
             )
-        return self.get_state(workspace_id), warnings, "applied"
+        return self.get_state(workspace_id, memory_engine=memory_engine, write_mode=write_mode), warnings, "applied"
 
     def review_with_outcome(
         self,
@@ -3195,7 +3375,8 @@ class HolisticEngine:
             workspace_id, memory_engine, exclude_message_id=exclude_message_id,
         )
         if not prepared:
-            return self.get_state(workspace_id), [], "applied"
+            write_mode = str((config or {}).get("holistic_write_mode") or "standard")
+            return self.get_state(workspace_id, memory_engine=memory_engine, write_mode=write_mode), [], "applied"
         write_mode = str((config or {}).get("holistic_write_mode") or "standard")
         output = provider.review_holistic(
             workspace_id,
@@ -3808,29 +3989,17 @@ class HolisticEngine:
                 else:
                     stale_unreviewed_skipped += 1
 
-        recent_digest_mode = "stored_claims"
+        recent_digest_mode = "dynamic_events" if write_mode == "candidate_b" else "stored_claims"
         recent_digest_dedup_skipped: list[dict] = []
-        recent_digest_title = "【④ 近期发生了什么（压缩概括）】"
+        recent_digest_event_ids: list[str] = []
+        recent_digest_title = (
+            "【④ 近期发生了什么（由有效事件动态生成）】"
+            if write_mode == "candidate_b"
+            else "【④ 近期发生了什么（压缩概括）】"
+        )
         if write_mode == "candidate_b":
-            recent_digest_mode = "dynamic_events"
-            recent_digest_title = "【④ 近期发生了什么（由有效事件动态生成）】"
             rendered_by_sec["recent_digest"] = []
-            unrev_dedup_ids = {m["id"] for m in cross_msgs[-24:]}
-            dyn_rd = self.build_dynamic_recent_digest(
-                workspace_id,
-                active_cards or [],
-                active_claims=active_claims,
-                unreviewed_message_ids=unrev_dedup_ids,
-                query=q_str,
-                snapshot=snap,
-            )
-            recent_digest_dedup_skipped = dyn_rd["dedup_skipped"]
-            if dyn_rd["text"]:
-                render_blocks["recent_digest"] = dyn_rd["text"]
-            elif state.get("legacy_recent_digest_preserved") and (state.get("legacy_recent_digest") or "").strip():
-                render_blocks["recent_digest"] = state["legacy_recent_digest"]
-            else:
-                render_blocks["recent_digest"] = ""
+            render_blocks["recent_digest"] = ""
 
         if scene_tier == "minimal":
             header = "[轻量相处背景｜自然寒暄即可，不要分析用户或翻旧账]"
@@ -3860,7 +4029,7 @@ class HolisticEngine:
                 sections.append(("relationship_model", "【② 我们之间的关系】", render_blocks["relationship_model"]))
             if render_blocks.get("self_model"):
                 sections.append(("self_model", "【③ 我对自己的认识】", render_blocks["self_model"]))
-            if render_blocks.get("recent_digest") and not no_past_mention:
+            if write_mode != "candidate_b" and render_blocks.get("recent_digest") and not no_past_mention:
                 sections.append(("recent_digest", recent_digest_title, render_blocks["recent_digest"]))
 
         parts = [header]
@@ -3876,6 +4045,7 @@ class HolisticEngine:
         used_sections: list[str] = []
         rendered_note_ids: list[str] = []
         note_alias_map: dict[str, dict] = {}
+        loaded_um_claims: list[dict] = []
         total = len(header)
 
         for key, title, body in sections:
@@ -3885,6 +4055,10 @@ class HolisticEngine:
                 total += len(block) + 2
                 budget_used[key] = len(block)
                 used_sections.append(key)
+                if key == "user_model":
+                    loaded_um_claims = list(rendered_by_sec.get("user_model") or [
+                        c for c in active_claims if isinstance(c, dict) and c.get("section") == "user_model"
+                    ])
                 # 严格从实际装入的结构化条目生成本轮许可集合与别名映射，绝不反扫正文中的同形字符（如 [N4]）
                 if allow_note_tags:
                     for item in rendered_by_sec.get(key, []):
@@ -3903,8 +4077,10 @@ class HolisticEngine:
                             ],
                         }
 
-        note_span = (len(header), total)
+        section_insert_idx = len(parts)
+        note_end = total
         hits = lookup.get("hits") or []
+        loaded_lookup_mids: set[str] = set()
         if hits:
             lookup_block = self.format_lookup_hits(hits, min(LOOKUP_BUDGET_CHARS, max(0, HOLISTIC_TOTAL_CHARS - total - 2)))
             if lookup_block and total + len(lookup_block) + 2 <= HOLISTIC_TOTAL_CHARS:
@@ -3912,37 +4088,82 @@ class HolisticEngine:
                 total += len(lookup_block) + 2
                 budget_used["lookup_quotes"] = len(lookup_block)
                 used_sections.append("lookup_quotes")
+                loaded_lookup_mids = {str(h.get("message_id") or "") for h in hits if h.get("message_id")}
 
-        # 未复盘跨会话原话动态共享剩余预算（跳过纯寒暄与不提往事模式，且过滤已过期/已归档陈旧消息）
+        # 先按真实预算裁剪跨窗未复盘原话，得到最终装入的 loaded_verbatim_msgs，再做候选 B 动态第④栏与备用卡片去重
+        verbatim_block = ""
+        loaded_verbatim_msgs: dict[str, str] = {}
         if scene_tier != "minimal" and not no_past_mention:
-            remaining_for_recent = max(0, HOLISTIC_TOTAL_CHARS - total - 2)
+            reserve_for_dyn_rd = (BLOCK_CAPS["recent_digest"] + 48) if (write_mode == "candidate_b" and active_cards) else 0
+            remaining_for_recent = max(0, HOLISTIC_TOTAL_CHARS - total - 2 - reserve_for_dyn_rd)
+            if remaining_for_recent < 120:
+                remaining_for_recent = max(0, HOLISTIC_TOTAL_CHARS - total - 2)
             if cross_msgs and remaining_for_recent >= 120:
                 cap = min(remaining_for_recent, DEFAULT_RECENT_VERBATIM_CHARS if budget_used["user_model"] else 5500)
-                chosen_rev: list[str] = []
+                chosen_rev: list[tuple[dict, str]] = []
                 used_r = 60
-                has_recent_revision = any(
-                    m["role"] == "user" and IMMEDIATE_CORRECTION_RE.search(m["content"] or "")
-                    for m in cross_msgs[-24:]
-                )
                 for m in reversed(cross_msgs[-24:]):
                     role_label = "用户" if m["role"] == "user" else "余忆"
                     line = f"- [{m['created_at'][:10]}] {role_label}：{_clip_chars(m['content'], 260)}"
                     if used_r + len(line) + 1 > cap:
                         break
-                    chosen_rev.append(line)
+                    chosen_rev.append((m, line))
                     used_r += len(line) + 1
                 if chosen_rev:
+                    chosen_chron = list(reversed(chosen_rev))
+                    has_recent_revision = any(
+                        m["role"] == "user" and classify_user_control_intent(m["content"] or "")["kind"] in {"fact_correction", "source_withdrawal"}
+                        for m, _ in chosen_chron
+                    )
                     verbatim_hdr = (
                         "【其他窗口未复盘原话（含最新改口/撤回，与上方旧认识冲突时一律以下方最新原话为准）】\n"
                         if has_recent_revision
                         else "【其他窗口未复盘原话（动态共享预算）】\n"
                     )
-                    verbatim_block = verbatim_hdr + "\n".join(reversed(chosen_rev))
-                    if total + len(verbatim_block) + 2 <= HOLISTIC_TOTAL_CHARS:
-                        parts.append(verbatim_block)
-                        total += len(verbatim_block) + 2
-                        budget_used["cross_recent_verbatim"] = len(verbatim_block)
-                        used_sections.append("cross_recent_verbatim")
+                    cand_vblock = verbatim_hdr + "\n".join(line for _, line in chosen_chron)
+                    if total + len(cand_vblock) + 2 <= HOLISTIC_TOTAL_CHARS:
+                        verbatim_block = cand_vblock
+                        loaded_verbatim_msgs = {m["id"]: line for m, line in chosen_chron}
+
+        loaded_rd_card_ids: set[str] = set()
+        if write_mode == "candidate_b" and scene_tier != "minimal" and not no_past_mention:
+            avail_for_rd = max(0, HOLISTIC_TOTAL_CHARS - total - (len(verbatim_block) + 2 if verbatim_block else 0) - len(recent_digest_title) - 4)
+            rd_cap = min(BLOCK_CAPS["recent_digest"], avail_for_rd)
+            rd_body = ""
+            if rd_cap >= 40:
+                dyn_rd = self.build_dynamic_recent_digest(
+                    workspace_id,
+                    active_cards or [],
+                    active_claims=loaded_um_claims,
+                    loaded_verbatim_msgs=loaded_verbatim_msgs,
+                    loaded_lookup_mids=loaded_lookup_mids,
+                    query=q_str,
+                    cap=rd_cap,
+                    snapshot=snap,
+                )
+                recent_digest_dedup_skipped = dyn_rd["dedup_skipped"]
+                if dyn_rd["text"]:
+                    rd_body = dyn_rd["text"]
+                    recent_digest_event_ids = list(dyn_rd["card_ids"])
+                    loaded_rd_card_ids.update(dyn_rd["card_ids"])
+                elif state.get("legacy_recent_digest_preserved") and (state.get("legacy_recent_digest") or "").strip():
+                    rd_body = _clip_chars(state["legacy_recent_digest"], rd_cap)
+            if rd_body:
+                rd_block = f"{recent_digest_title}\n{rd_body}"
+                if total + len(rd_block) + 2 + (len(verbatim_block) + 2 if verbatim_block else 0) <= HOLISTIC_TOTAL_CHARS:
+                    parts.insert(section_insert_idx, rd_block)
+                    total += len(rd_block) + 2
+                    note_end += len(rd_block) + 2
+                    budget_used["recent_digest"] = len(rd_block)
+                    used_sections.append("recent_digest")
+
+        note_span = (len(header), note_end)
+
+        if verbatim_block and total + len(verbatim_block) + 2 <= HOLISTIC_TOTAL_CHARS:
+            parts.append(verbatim_block)
+            total += len(verbatim_block) + 2
+            budget_used["cross_recent_verbatim"] = len(verbatim_block)
+            used_sections.append("cross_recent_verbatim")
 
         if (
             active_cards
@@ -3953,14 +4174,32 @@ class HolisticEngine:
             and not hits
             and total + 120 < HOLISTIC_TOTAL_CHARS
         ):
-            card_lines = ["【底层记忆卡片参考】"]
-            for c in active_cards[:3]:
-                card_lines.append(f"- （{c['created_at'][:10]}）{c['content'][:160]}")
-            c_block = "\n".join(card_lines)
-            if total + len(c_block) + 2 <= HOLISTIC_TOTAL_CHARS:
-                parts.append(c_block)
-                total += len(c_block) + 2
-                used_sections.append("active_cards_fallback")
+            _, _, card_sources_by_card, _ = self._workspace_cards_and_sources(workspace_id, snapshot=snap)
+            fallback_candidates: list[dict] = []
+            for c in active_cards:
+                if c["id"] in loaded_rd_card_ids:
+                    continue
+                src_pairs = card_sources_by_card.get(c["id"], [])
+                if self._card_dedup_reason(
+                    c,
+                    src_pairs,
+                    loaded_verbatim_msgs=loaded_verbatim_msgs,
+                    loaded_um_claims=loaded_um_claims,
+                    loaded_lookup_mids=loaded_lookup_mids,
+                ):
+                    continue
+                fallback_candidates.append(c)
+                if len(fallback_candidates) >= 3:
+                    break
+            if fallback_candidates:
+                card_lines = ["【底层记忆卡片参考】"]
+                for c in fallback_candidates:
+                    card_lines.append(f"- （{c['created_at'][:10]}）{c['content'][:160]}")
+                c_block = "\n".join(card_lines)
+                if total + len(c_block) + 2 <= HOLISTIC_TOTAL_CHARS:
+                    parts.append(c_block)
+                    total += len(c_block) + 2
+                    used_sections.append("active_cards_fallback")
 
         context = "\n\n".join(parts)
         assert len(context) <= HOLISTIC_TOTAL_CHARS
@@ -3982,7 +4221,9 @@ class HolisticEngine:
             "temp_override": False,
             "used_sections": used_sections,
             "recent_digest_mode": recent_digest_mode,
+            "recent_digest_event_ids": recent_digest_event_ids,
             "recent_digest_dedup_skipped": recent_digest_dedup_skipped,
+            "loaded_verbatim_message_ids": list(loaded_verbatim_msgs.keys()),
             "filtered_excluded_count": excluded_count,
             "lookup": lookup,
             "version": state["version"],

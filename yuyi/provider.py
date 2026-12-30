@@ -37,6 +37,7 @@ from .holistic import (
     IMMEDIATE_WITHDRAWAL_RE,
     MAX_PENDING_TAIL_MESSAGES,
     _clean_lookup_terms,
+    classify_user_control_intent,
     demo_decide_lookup,
     demo_review_holistic,
 )
@@ -1525,36 +1526,34 @@ def demo_extract(text, known, existing_open_loops=None):
     is_retell = any(word in text for word in RETELLING_CUES)
     active_known = [k for k in (known or []) if isinstance(k, dict) and k.get("status") in {"active", "archived"} and k.get("kind") in {"episode", "fact", "habit"}]
 
-    # 保守的离线改口 / 撤回规则：使离线回归测试可真实覆盖 superseded / retracted 路径
+    # 保守的离线改口 / 控制意图规则：
+    # - 绝不把“我忘了/别忘了/先不想提”当撤回；
+    # - 绝不按最后一条卡或模糊相似度猜删；
+    # - 纯撤回控制指令不写成普通经历卡。
+    control_intent = classify_user_control_intent(text or "")
     handled_revision = False
-    if active_known and IMMEDIATE_WITHDRAWAL_RE.search(text or ""):
-        q_terms = _clean_lookup_terms(text)
-        best = None
-        best_sc = 0.0
-        for item in active_known:
-            c_txt = str(item.get("content") or "")
-            sc = _bigram_overlap(text, c_txt) + (0.3 if any(t in c_txt.lower() for t in q_terms) else 0.0)
-            if sc > best_sc:
-                best_sc = sc
-                best = item
-        if best is None or best_sc < 0.14:
-            if any(cue in text for cue in ("那段经历", "那件事", "刚才那段", "前面那段")):
-                best = active_known[-1]
-        if best is not None and (best_sc >= 0.14 or any(cue in text for cue in ("那段经历", "那件事", "刚才那段", "前面那段"))):
-            result.append(Candidate(
-                kind=best["kind"],
-                key=best.get("memory_key") or "retract:item",
-                content=best["content"][:600],
-                evidence_quote=text,
-                topics=tags,
-                importance=0.6,
-                confidence=1.0,
-                operation="retract",
-                target_id=best["id"],
-            ))
-            handled_revision = True
-    elif active_known and IMMEDIATE_CORRECTION_RE.search(text or ""):
-        q_terms = [t for t in _clean_lookup_terms(text) if t not in {"现在", "最近", "已经", "彻底", "一下", "以后", "不再", "不喝", "不吃"}]
+    if control_intent["is_control_command"]:
+        handled_revision = True
+    elif active_known and control_intent["kind"] == "source_withdrawal":
+        named = control_intent.get("named_target") or ""
+        if named:
+            exact_hits = [item for item in active_known if named in str(item.get("content") or "")]
+            if len(exact_hits) == 1:
+                best = exact_hits[0]
+                result.append(Candidate(
+                    kind=best["kind"],
+                    key=best.get("memory_key") or "retract:item",
+                    content=best["content"][:600],
+                    evidence_quote=text,
+                    topics=tags,
+                    importance=0.6,
+                    confidence=1.0,
+                    operation="retract",
+                    target_id=best["id"],
+                ))
+        handled_revision = True
+    elif active_known and control_intent["kind"] == "fact_correction":
+        q_terms = [t for t in _clean_lookup_terms(text) if t not in {"现在", "最近", "已经", "彻底", "一下", "以后", "不再", "不喝", "不吃", "记错了", "说错了", "搞错了"}]
         neg_obj = re.findall(r"(?:不喝|不吃|不再喝|不再吃|改掉|戒了)([\u4e00-\u9fff]{1,6}?)(?:了|$|[，。！？、\s])", text or "")
         match_terms = [t for t in (neg_obj + q_terms) if len(t) >= 2]
         best = None

@@ -1661,6 +1661,53 @@ class MemoryEngine:
             )
         return old
 
+    def retract_single_source_cards_for_messages(
+        self,
+        workspace_id: str,
+        message_ids: set[str] | list[str],
+        reason: str = "用户自然语言要求撤回该来源经历",
+        *,
+        at: str | None = None,
+    ) -> list[str]:
+        """仅撤回全部来源都落入指定被排除消息集合中的卡片，不误伤拥有其他独立来源的卡片。"""
+        target_ids = {str(mid) for mid in (message_ids or []) if str(mid)}
+        if not target_ids:
+            return []
+        stamp = at or self.store.now(workspace_id)
+        retracted: list[str] = []
+        with self.store.connect() as db:
+            rows = db.execute(
+                """SELECT m.* FROM memories m
+                   WHERE m.workspace_id=? AND m.status IN ('active', 'archived')
+                     AND EXISTS (
+                       SELECT 1 FROM memory_sources s
+                       WHERE s.memory_id=m.id AND s.message_id IN (SELECT value FROM json_each(?))
+                     )""",
+                (workspace_id, dumps(sorted(target_ids))),
+            ).fetchall()
+            for r in rows:
+                card = dict(r)
+                src_mids = {
+                    sr["message_id"]
+                    for sr in db.execute("SELECT message_id FROM memory_sources WHERE memory_id=?", (card["id"],)).fetchall()
+                }
+                if src_mids and src_mids.issubset(target_ids):
+                    db.execute(
+                        "UPDATE memories SET status='retracted', updated_at=? WHERE id=? AND workspace_id=?",
+                        (stamp, card["id"], workspace_id),
+                    )
+                    self.record_rejection(db, workspace_id, card, reason, stamp)
+                    self.store.log(
+                        db, workspace_id, card["id"], "retracted", reason,
+                        {"status": card["status"], "content": card["content"][:200]},
+                        {"status": "retracted", "message_ids": sorted(target_ids)},
+                        stamp,
+                    )
+                    retracted.append(card["id"])
+            if retracted:
+                db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+        return retracted
+
     def confirm_evidence(self, workspace_id, memory_id, source_id, event_id):
         old = self.get(workspace_id, memory_id)
         if old["status"] in {"superseded", "retracted"}:

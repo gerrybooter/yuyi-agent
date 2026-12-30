@@ -144,9 +144,12 @@ def create_app(data_dir=None, transport=None):
     @app.get("/api/workspaces/{wid}/holistic")
     def read_holistic(wid: str):
         with service.locks[wid]:
+            ws = store.workspace(wid)
+            cfg = service.workspace_config(ws)
+            write_mode = str(cfg.get("holistic_write_mode") or "standard")
             status = service.holistic_review_status(wid)
             return {
-                **service.holistic.get_state(wid),
+                **service.holistic.get_state(wid, memory_engine=service.memory, write_mode=write_mode),
                 "reviewing": status["reviewing"],
                 "review_status": status,
             }

@@ -284,6 +284,343 @@ class ChatService:
                     "llm_memory_selector": False}
         return config
 
+    def _resolve_explicit_withdrawal_target(
+        self,
+        workspace_id: str,
+        session_id: str,
+        current_message_id: str,
+        control_intent: dict,
+    ) -> str | None:
+        """仅在意图与目标均明确无歧义时解析本地撤回对象；绝不按最后一张全局卡或模糊相似度猜删。"""
+        if control_intent.get("kind") != "source_withdrawal":
+            return None
+        excluded_all = self.holistic.excluded_message_ids_with_paired(workspace_id)
+        control_ids = self.holistic._control_message_ids(workspace_id)
+        skip_ids = excluded_all | control_ids | {current_message_id}
+
+        if control_intent.get("explicit_backref"):
+            session_msgs = self.store.messages(workspace_id, session_id, limit=30)
+            prior_users = [
+                m for m in session_msgs
+                if m.get("role") == "user" and m.get("id") not in skip_ids
+            ]
+            return prior_users[-1]["id"] if prior_users else None
+
+        named = (control_intent.get("named_target") or "").strip()
+        if named:
+            all_users = self.store.rows(
+                "SELECT id, content FROM messages WHERE workspace_id=? AND role='user' ORDER BY rowid ASC",
+                (workspace_id,),
+            )
+            matches = [m["id"] for m in all_users if m["id"] not in skip_ids and named in (m.get("content") or "")]
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
+    def _run_turn_controls_and_extract(
+        self,
+        workspace: dict,
+        session_id: str,
+        message_id: str,
+        request_id: str,
+        user_text: str,
+        at: str,
+        *,
+        history_mode: str,
+        turn_policy: str,
+        config: dict,
+        skip_extract: bool,
+        use_profile: bool,
+    ) -> dict:
+        """chat() 与 replay_fixed_turn() 共用的前段控制、过滤与抽取管线：
+        1) 先执行不依赖模型的本地提醒抑制/闭环（P0-4，与前台抽卡解耦，尊重 current_only）；
+        2) 先执行显式且目标明确的本地来源撤回（P0-3，早于 recent/known/snapshot 与任何模型请求）；
+        3) 刷新快照、重建 recent 与 known 后再按需执行前台抽取。
+        """
+        workspace_id = workspace["id"]
+        current_only = turn_policy == "current_only"
+        write_mode = str(config.get("holistic_write_mode") or "standard")
+        warnings: list[str] = []
+        changed: list[str] = []
+        consolidated_ids: list[str] = []
+        observations: list = []
+        habit_report: dict = {}
+        opened_loops, ext_resolved, auto_resolved = [], [], []
+        control_intent = self.holistic.classify_user_control_intent(user_text, history_mode)
+        excluded_target_id: str | None = None
+        local_withdrawal_executed = False
+
+        # 1) 本地提醒控制（抑制 / 闭环）从前台抽卡解耦：standard 与候选 A/B 均一致执行，仍严格尊重 current_only
+        if workspace["strategy"] != "none" and not current_only and not skip_extract:
+            auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, user_text, at)
+
+        # 2) 显式且目标明确的来源撤回：先在本地完成排除与单源撤卡，再构建当轮可见历史与快照
+        if workspace["strategy"] != "none" and not current_only and not skip_extract and control_intent["kind"] == "source_withdrawal":
+            excluded_target_id = self._resolve_explicit_withdrawal_target(
+                workspace_id, session_id, message_id, control_intent,
+            )
+            if excluded_target_id:
+                all_rows = self.store.rows(
+                    "SELECT rowid, id, session_id, role, content, created_at, request_id FROM messages WHERE workspace_id=? ORDER BY rowid ASC",
+                    (workspace_id,),
+                )
+                paired_asst = self.holistic._paired_assistant_ids(all_rows, {excluded_target_id})
+                retracted_cards = self.memory.retract_single_source_cards_for_messages(
+                    workspace_id,
+                    {excluded_target_id, *paired_asst},
+                    reason="用户自然语言明确撤回该段经历来源",
+                    at=at,
+                )
+                changed.extend(retracted_cards)
+                if workspace["strategy"] == "holistic":
+                    self.holistic.exclude_evidence(workspace_id, excluded_target_id)
+                    with self.store.connect() as db:
+                        self.store.log(
+                            db, workspace_id, None, "holistic_source_invalidated",
+                            "用户自然语言明确要求撤回或不再使用旧经历，已先行排除并作废旧快照",
+                            None, {"message_id": message_id, "excluded_target_id": excluded_target_id}, at,
+                        )
+                local_withdrawal_executed = True
+            if workspace["strategy"] == "holistic" and control_intent.get("is_control_command"):
+                with self.store.connect() as db:
+                    self.store.log(
+                        db, workspace_id, None, "holistic_control_message",
+                        "纯记忆控制指令，不作为普通经历写入记忆或复盘",
+                        None, {"message_id": message_id, "excluded_target_id": excluded_target_id}, at,
+                    )
+
+        # 3) 在本地控制全部落库后再构建当轮可见 recent、snapshot 与 known（当轮绝不泄露刚排除的原话）
+        context_cutoff = self.store.context_cutoff(workspace_id)
+        recent = [
+            m for m in self.store.messages(workspace_id, session_id, limit=13)
+            if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)
+        ]
+        holistic_turn_snap = None
+        stale_window_dropped = 0
+        if current_only:
+            recent = []
+        elif workspace["strategy"] == "holistic":
+            self.memory.maintain(workspace_id)
+            holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+            excluded = self.holistic.excluded_message_ids_with_paired(workspace_id, snapshot=holistic_turn_snap)
+            recent = [m for m in recent if m["id"] not in excluded]
+            recent, stale_window_dropped = self.holistic.filter_recent_window_messages(
+                workspace_id, recent, snapshot=holistic_turn_snap,
+            )
+
+        run_foreground_extract = (
+            workspace["strategy"] != "none"
+            and not skip_extract
+            and not current_only
+            and not control_intent.get("is_control_command")
+            and self._should_run_foreground_extract(workspace["strategy"], user_text, config, history_mode=history_mode)
+        )
+        immediate_correction_triggered = bool(
+            workspace["strategy"] == "holistic"
+            and write_mode in {"candidate_a", "candidate_b"}
+            and (run_foreground_extract or local_withdrawal_executed)
+        )
+
+        if run_foreground_extract:
+            pending_loops = [
+                {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
+                for item in self.proactive.list_pending(workspace_id)
+            ]
+            known_cards = (
+                self.holistic.eligible_cards(workspace_id, self.memory, include_archived=True, snapshot=holistic_turn_snap)
+                if workspace["strategy"] == "holistic"
+                else [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
+            )
+            known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]} for m in known_cards]
+            try:
+                extraction = self.provider.extract(
+                    workspace_id, request_id, user_text, recent, known, config,
+                    existing_open_loops=pending_loops,
+                )
+                if use_profile:
+                    observations = observe(user_text, extraction.observations)
+                cand_embeddings = None
+                if extraction.memories and config.get("embedding_model", "").strip():
+                    try:
+                        texts_to_embed = [
+                            c.content + (" " + c.interaction_note if c.interaction_note else "")
+                            for c in extraction.memories
+                        ]
+                        cand_embeddings = self.provider.embed(workspace_id, request_id, texts_to_embed, config)
+                    except ProviderError as emb_exc:
+                        warnings.append(str(emb_exc))
+                ext_changed, rejected = self.memory.ingest(
+                    workspace_id, message_id, extraction.memories,
+                    auto_confirm=True, embeddings=cand_embeddings, habit_report=habit_report,
+                )
+                changed.extend(ext_changed)
+                warnings += rejected
+                opened_loops, ext_resolved, loop_warnings = self.proactive.ingest_open_loops(
+                    workspace_id, session_id, message_id, extraction.open_loops, at=at,
+                )
+                warnings += loop_warnings
+                if any(item.operation in {"correct", "retract"} for item in extraction.memories) and ext_changed:
+                    recent = []
+                    context_cutoff = self.store.now(workspace_id)
+                    self.proactive.sync_lifecycle(workspace_id, cutoff_created_at=context_cutoff)
+            except ProviderError as exc:
+                warnings.append(str(exc))
+
+            if workspace["strategy"] == "lifecycle":
+                for topic, episodes in self.memory.find_consolidation_candidates(workspace_id):
+                    try:
+                        item = self.provider.consolidate(workspace_id, request_id, topic, episodes, config)
+                        imp_emb = None
+                        if config.get("embedding_model", "").strip():
+                            try:
+                                vecs = self.provider.embed(workspace_id, request_id, [item.content], config)
+                                imp_emb = vecs[0] if vecs else None
+                            except ProviderError as emb_exc:
+                                warnings.append(str(emb_exc))
+                        saved = self.memory.save_consolidation(workspace_id, topic, episodes, item, embedding=imp_emb)
+                        if saved:
+                            consolidated_ids.append(saved["id"])
+                    except ProviderError as exc:
+                        warnings.append(str(exc))
+
+        # 若抽取更新了卡片/阻断状态，同步刷新 snapshot 并重过滤 recent
+        if workspace["strategy"] == "holistic" and not current_only:
+            if holistic_turn_snap is None or changed:
+                if holistic_turn_snap is None:
+                    self.memory.maintain(workspace_id)
+                holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
+                excluded = self.holistic.excluded_message_ids_with_paired(workspace_id, snapshot=holistic_turn_snap)
+                recent = [m for m in recent if m["id"] not in excluded]
+                recent, extra_stale = self.holistic.filter_recent_window_messages(
+                    workspace_id, recent, snapshot=holistic_turn_snap,
+                )
+                stale_window_dropped += extra_stale
+
+        corrected_this_turn = bool(
+            workspace["strategy"] == "holistic"
+            and (
+                immediate_correction_triggered
+                or local_withdrawal_executed
+                or (
+                    not skip_extract
+                    and bool(changed)
+                    and self.store.one(
+                        "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
+                        (workspace_id, at),
+                    )
+                )
+            )
+        )
+        return {
+            "control_intent": control_intent,
+            "excluded_target_id": excluded_target_id,
+            "local_withdrawal_executed": local_withdrawal_executed,
+            "context_cutoff": context_cutoff,
+            "recent": recent,
+            "holistic_turn_snap": holistic_turn_snap,
+            "stale_window_dropped": stale_window_dropped,
+            "run_foreground_extract": run_foreground_extract,
+            "immediate_correction_triggered": immediate_correction_triggered,
+            "corrected_this_turn": corrected_this_turn,
+            "observations": observations,
+            "warnings": warnings,
+            "changed": changed,
+            "consolidated_ids": consolidated_ids,
+            "habit_report": habit_report,
+            "opened_loops": opened_loops,
+            "ext_resolved": ext_resolved,
+            "auto_resolved": auto_resolved,
+        }
+
+    def _run_post_reply_memory_updates(
+        self,
+        workspace: dict,
+        session_id: str,
+        message_id: str,
+        response_id: str,
+        request_id: str,
+        user_text: str,
+        assistant_text: str,
+        config: dict,
+        *,
+        turn_policy: str,
+        skip_extract: bool,
+        disable_stance: bool,
+        persona_mode: str,
+        corrected_this_turn: bool,
+        holistic_turn_snap: dict | None,
+        reply_meta: dict,
+        sync_review: bool = False,
+    ) -> dict:
+        """chat() 与 replay_fixed_turn() 共用的回复后写入管线（立场抽取 + 复盘计数与触发）。"""
+        workspace_id = workspace["id"]
+        current_only = turn_policy == "current_only"
+        warnings: list[str] = []
+        stance_ids: list[str] = []
+        if (
+            workspace["strategy"] in {"lifecycle", "holistic"}
+            and not disable_stance
+            and not current_only
+            and persona_mode != "v1_calm"
+            and reply_meta.get("scene") != "identity"
+            and should_extract_stance(assistant_text)
+        ):
+            try:
+                stance_cards = (
+                    self.holistic.eligible_cards(workspace_id, self.memory)
+                    if workspace["strategy"] == "holistic"
+                    else self.memory.list(workspace_id)
+                )
+                existing_stances = [
+                    {k: m[k] for k in ["id", "memory_key", "content", "status"]}
+                    for m in stance_cards
+                    if m["kind"] == "agent_stance" and m["status"] in {"active", "archived"}
+                ]
+                stance_ext = self.provider.extract_agent_stance(
+                    workspace_id, request_id, user_text, assistant_text, existing_stances, config,
+                )
+                stance_embs = None
+                if stance_ext.stances and config.get("embedding_model", "").strip():
+                    try:
+                        stance_embs = self.provider.embed(
+                            workspace_id, request_id, [s.content for s in stance_ext.stances], config,
+                        )
+                    except ProviderError as emb_exc:
+                        warnings.append(str(emb_exc))
+                stance_ids, stance_rejected = self.memory.ingest_agent_stances(
+                    workspace_id, message_id, response_id, stance_ext.stances, embeddings=stance_embs,
+                )
+                warnings += stance_rejected
+            except ProviderError as exc:
+                warnings.append(str(exc))
+
+        review_mode = "skipped"
+        rev_reason = "current_only" if current_only else ("skip_extract" if skip_extract else "not_due")
+        if workspace["strategy"] == "holistic" and not skip_extract and not current_only:
+            self.holistic.bump_turn(workspace_id)
+            need_rev, rev_reason = self.holistic.should_review(
+                workspace_id,
+                user_text,
+                corrected=corrected_this_turn,
+                snapshot=holistic_turn_snap,
+            )
+            if need_rev:
+                try:
+                    review_mode = self._schedule_holistic_review(
+                        workspace_id, request_id, config, rev_reason, sync=sync_review,
+                    )
+                except ProviderError as exc:
+                    warnings.append("整体复盘未更新：" + str(exc))
+                    review_mode = "failed"
+            if review_mode in {"sync", "rejected"}:
+                warnings.extend(self.holistic_review_status(workspace_id)["last_warnings"])
+        return {
+            "stance_ids": stance_ids,
+            "review_mode": review_mode,
+            "review_reason": rev_reason,
+            "warnings": warnings,
+        }
+
     def chat(self, workspace_id, session_id, payload, config_override=None, *, smooth_episode_fade=True, skip_extract=False):
         with self.locks[workspace_id]:
             workspace = self.store.workspace(workspace_id)
@@ -322,112 +659,41 @@ class ChatService:
                                 requested_mode, turn_policy))
                     db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (payload.content[:24], session_id))
             current_only = turn_policy == "current_only"
-            context_cutoff = self.store.context_cutoff(workspace_id)
-            recent = [m for m in self.store.messages(workspace_id, session_id, limit=13)
-                      if m["id"] != message_id and (not context_cutoff or m["created_at"] > context_cutoff)]
-            holistic_turn_snap = None
-            stale_window_dropped = 0
-            if current_only:
-                recent = []
-            elif workspace["strategy"] == "holistic":
-                self.memory.maintain(workspace_id)
-                holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
-                excluded = self.holistic.excluded_message_ids_with_paired(workspace_id, snapshot=holistic_turn_snap)
-                recent = [m for m in recent if m["id"] not in excluded]
-                recent, stale_window_dropped = self.holistic.filter_recent_window_messages(
-                    workspace_id, recent, snapshot=holistic_turn_snap,
-                )
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
             write_mode = str(config.get("holistic_write_mode") or "standard")
             disable_stance = bool(
                 config.get("disable_stance_extract")
                 or (workspace["strategy"] == "holistic" and write_mode in {"no_stance", "candidate_a", "candidate_b"})
             )
-            run_foreground_extract = (
-                workspace["strategy"] != "none"
-                and not skip_extract
-                and not current_only
-                and self._should_run_foreground_extract(workspace["strategy"], payload.content, config)
-            )
-            immediate_correction_triggered = bool(
-                workspace["strategy"] == "holistic"
-                and write_mode in {"candidate_a", "candidate_b"}
-                and run_foreground_extract
-            )
-            immediate_withdrawal_triggered = bool(
-                immediate_correction_triggered and self.holistic.is_immediate_withdrawal_cue(payload.content)
-            )
             use_profile = bool(not current_only and workspace["profile_enabled"] and workspace["strategy"] == "lifecycle"
                                and persona_mode == "v2_banter")
             config = {**config, "profile_enabled": use_profile}
             if turn_policy != "normal":
                 config["mention_policy"] = "no_past_mention"
-            observations = []
-            warnings, changed, consolidated_ids = [], [], []
-            habit_report = {}
-            opened_loops, ext_resolved, auto_resolved = [], [], []
             try:
-                if run_foreground_extract:
-                    auto_resolved = self.proactive.handle_user_message_side_effects(workspace_id, payload.content, at)
-                    pending_loops = [
-                        {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
-                        for item in self.proactive.list_pending(workspace_id)
-                    ]
-                    known_cards = (
-                        self.holistic.eligible_cards(workspace_id, self.memory, include_archived=True)
-                        if workspace["strategy"] == "holistic"
-                        else [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
-                    )
-                    known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]} for m in known_cards]
-                    try:
-                        extraction = self.provider.extract(
-                            workspace_id, payload.request_id, payload.content, recent, known, config,
-                            existing_open_loops=pending_loops,
-                        )
-                        if use_profile:
-                            observations = observe(payload.content, extraction.observations)
-                        cand_embeddings = None
-                        if extraction.memories and config.get("embedding_model", "").strip():
-                            try:
-                                texts_to_embed = [
-                                    c.content + (" " + c.interaction_note if c.interaction_note else "")
-                                    for c in extraction.memories
-                                ]
-                                cand_embeddings = self.provider.embed(workspace_id, payload.request_id, texts_to_embed, config)
-                            except ProviderError as emb_exc:
-                                warnings.append(str(emb_exc))
-                        changed, rejected = self.memory.ingest(
-                            workspace_id, message_id, extraction.memories,
-                            auto_confirm=True, embeddings=cand_embeddings, habit_report=habit_report,
-                        )
-                        warnings += rejected
-                        opened_loops, ext_resolved, loop_warnings = self.proactive.ingest_open_loops(
-                            workspace_id, session_id, message_id, extraction.open_loops, at=at,
-                        )
-                        warnings += loop_warnings
-                        if any(item.operation in {"correct", "retract"} for item in extraction.memories) and changed:
-                            recent = []
-                            context_cutoff = self.store.now(workspace_id)
-                            self.proactive.sync_lifecycle(workspace_id, cutoff_created_at=context_cutoff)
-                    except ProviderError as exc:
-                        warnings.append(str(exc))
-
-                    if workspace["strategy"] == "lifecycle":
-                        for topic, episodes in self.memory.find_consolidation_candidates(workspace_id):
-                            try:
-                                item = self.provider.consolidate(workspace_id, payload.request_id, topic, episodes, config)
-                                imp_emb = None
-                                if config.get("embedding_model", "").strip():
-                                    try:
-                                        vecs = self.provider.embed(workspace_id, payload.request_id, [item.content], config)
-                                        imp_emb = vecs[0] if vecs else None
-                                    except ProviderError as emb_exc:
-                                        warnings.append(str(emb_exc))
-                                saved = self.memory.save_consolidation(workspace_id, topic, episodes, item, embedding=imp_emb)
-                                if saved:
-                                    consolidated_ids.append(saved["id"])
-                            except ProviderError as exc:
-                                warnings.append(str(exc))
+                pre = self._run_turn_controls_and_extract(
+                    workspace, session_id, message_id, payload.request_id, payload.content, at,
+                    history_mode=history_mode, turn_policy=turn_policy, config=config,
+                    skip_extract=skip_extract, use_profile=use_profile,
+                )
+                control_intent = pre["control_intent"]
+                excluded_target_id = pre["excluded_target_id"]
+                local_withdrawal_executed = pre["local_withdrawal_executed"]
+                context_cutoff = pre["context_cutoff"]
+                recent = pre["recent"]
+                holistic_turn_snap = pre["holistic_turn_snap"]
+                stale_window_dropped = pre["stale_window_dropped"]
+                run_foreground_extract = pre["run_foreground_extract"]
+                immediate_correction_triggered = pre["immediate_correction_triggered"]
+                corrected_this_turn = pre["corrected_this_turn"]
+                observations = pre["observations"]
+                warnings = pre["warnings"]
+                changed = pre["changed"]
+                consolidated_ids = pre["consolidated_ids"]
+                habit_report = pre["habit_report"]
+                opened_loops = pre["opened_loops"]
+                ext_resolved = pre["ext_resolved"]
+                auto_resolved = pre["auto_resolved"]
 
                 context, selected, retrieval_report = "", [], None
                 profile = None
@@ -507,56 +773,9 @@ class ChatService:
                         context = workspace["summary"]
                     selected = [m for m in records if m["content"] in context] if config["provider"] == "demo" else []
                 elif workspace["strategy"] == "holistic":
-                    if immediate_withdrawal_triggered:
-                        # 用户在自然语言中明确要求撤回/别再用：
-                        # 1) 若尚未形成底层卡（候选 A 普通轮未逐轮抽卡），识别同窗直接指代的上一条经历原话并立即排除；
-                        # 2) 推进失效序号，确保并发迟到的旧后台复盘必然被判为 discarded_stale。
-                        retracted_any = bool(
-                            changed and self.store.one(
-                                "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action='retracted' AND created_at>=? LIMIT 1",
-                                (workspace_id, at),
-                            )
-                        )
-                        excluded_target_id = None
-                        if not retracted_any:
-                            prior_users = [m for m in recent if m.get("role") == "user" and m.get("id") != message_id]
-                            if prior_users:
-                                if any(cue in payload.content for cue in ("那段经历", "那件事", "刚才那段", "前面那段", "刚才说的", "上面那段")):
-                                    excluded_target_id = prior_users[-1]["id"]
-                                else:
-                                    best_u = max(
-                                        prior_users,
-                                        key=lambda m: _bigram_overlap(payload.content, m.get("content") or ""),
-                                    )
-                                    if _bigram_overlap(payload.content, best_u.get("content") or "") >= 0.14:
-                                        excluded_target_id = best_u["id"]
-                        if excluded_target_id:
-                            self.holistic.exclude_evidence(workspace_id, excluded_target_id)
-                        with self.store.connect() as db:
-                            self.store.log(
-                                db, workspace_id, None, "holistic_source_invalidated",
-                                "用户自然语言要求撤回或不再使用旧经历，作废在途旧复盘快照",
-                                None, {"message_id": message_id, "excluded_target_id": excluded_target_id}, at,
-                            )
-                            self.holistic.mark_dirty(db, workspace_id, at=at)
-                        holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
-                    elif holistic_turn_snap is None:
+                    if holistic_turn_snap is None:
                         self.memory.maintain(workspace_id)
                         holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
-                    elif changed:
-                        # 仅当本轮抽取确实写入/修改了卡片时刷新快照中的卡片与阻断状态
-                        holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
-                    corrected_this_turn = bool(
-                        immediate_correction_triggered
-                        or (
-                            workspace["strategy"] != "none" and not skip_extract
-                            and any(c for c in changed)
-                            and self.store.one(
-                                "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
-                                (workspace_id, at),
-                            )
-                        )
-                    )
                     minimal_greet = bool(turn_policy == "normal" and is_minimal_greeting(payload.content))
                     h_state = self.holistic.get_state(
                         workspace_id,
@@ -840,40 +1059,34 @@ class ChatService:
                         explicit_recall=bool((retrieval_report or {}).get("explicit_recall")),
                         at=at,
                     )
-                stance_ids: list[str] = []
-                if (
-                    workspace["strategy"] in {"lifecycle", "holistic"}
-                    and not disable_stance
-                    and not current_only
-                    and reply_meta.get("scene") != "identity"
-                    and should_extract_stance(text)
-                ):
-                    try:
-                        stance_cards = (self.holistic.eligible_cards(workspace_id, self.memory)
-                                        if workspace["strategy"] == "holistic" else self.memory.list(workspace_id))
-                        existing_stances = [
-                            {k: m[k] for k in ["id", "memory_key", "content", "status"]}
-                            for m in stance_cards
-                            if m["kind"] == "agent_stance" and m["status"] in {"active", "archived"}
-                        ]
-                        stance_ext = self.provider.extract_agent_stance(
-                            workspace_id, payload.request_id, payload.content, text, existing_stances, config,
-                        )
-                        stance_embs = None
-                        if stance_ext.stances and config.get("embedding_model", "").strip():
-                            try:
-                                stance_embs = self.provider.embed(
-                                    workspace_id, payload.request_id, [s.content for s in stance_ext.stances], config,
-                                )
-                            except ProviderError as emb_exc:
-                                warnings.append(str(emb_exc))
-                        stance_ids, stance_rejected = self.memory.ingest_agent_stances(
-                            workspace_id, message_id, response_id, stance_ext.stances, embeddings=stance_embs,
-                        )
-                        warnings += stance_rejected
-                    except ProviderError as exc:
-                        warnings.append(str(exc))
+                post = self._run_post_reply_memory_updates(
+                    workspace, session_id, message_id, response_id, payload.request_id,
+                    payload.content, text, config,
+                    turn_policy=turn_policy, skip_extract=skip_extract,
+                    disable_stance=disable_stance, persona_mode=persona_mode,
+                    corrected_this_turn=corrected_this_turn,
+                    holistic_turn_snap=holistic_turn_snap,
+                    reply_meta=reply_meta,
+                    sync_review=False,
+                )
+                stance_ids = post["stance_ids"]
+                review_mode = post["review_mode"]
+                rev_reason = post["review_reason"]
+                warnings.extend(post["warnings"])
                 calls = self.store.rows("SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid", (workspace_id, payload.request_id))
+                if holistic_debug is not None:
+                    holistic_debug["write_mode"] = write_mode
+                    holistic_debug["view_mode"] = h_state.get("view_mode", "storage")
+                    holistic_debug["control_intent"] = control_intent["kind"]
+                    holistic_debug["local_withdrawal_executed"] = local_withdrawal_executed
+                    holistic_debug["excluded_target_id"] = excluded_target_id
+                    holistic_debug["foreground_extract_ran"] = bool(run_foreground_extract)
+                    holistic_debug["stance_extract_enabled"] = not disable_stance
+                    holistic_debug["immediate_correction_triggered"] = immediate_correction_triggered
+                    holistic_debug["reviewed_this_turn"] = review_mode == "sync"
+                    holistic_debug["review_queued"] = review_mode == "background"
+                    holistic_debug["review_mode"] = review_mode
+                    holistic_debug["review_reason"] = rev_reason
                 recent_window_msgs = recent[-12:]
                 near_tl_text = format_near_timeline(cross_session_tail, now_iso=at) if cross_session_tail else ""
                 mid_tl_text = format_mid_timeline(timeline_footprints, now_iso=at) if timeline_footprints else ""
@@ -970,45 +1183,6 @@ class ChatService:
                     if use_profile:
                         save_signals(db, message_id, observations)
                     db.execute("UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?", (response_id, dumps(debug), turn_id))
-                if workspace["strategy"] == "holistic":
-                    review_mode = "skipped"
-                    rev_reason = "current_only" if current_only else ("skip_extract" if skip_extract else "not_due")
-                    if not skip_extract and not current_only:
-                        self.holistic.bump_turn(workspace_id)
-                        need_rev, rev_reason = self.holistic.should_review(
-                            workspace_id,
-                            payload.content,
-                            corrected=corrected_this_turn,
-                            snapshot=holistic_turn_snap,
-                        )
-                        if need_rev:
-                            try:
-                                review_mode = self._schedule_holistic_review(
-                                    workspace_id, payload.request_id, config, rev_reason,
-                                )
-                            except ProviderError as exc:
-                                warnings.append("整体复盘未更新：" + str(exc))
-                                review_mode = "failed"
-                    if review_mode in {"sync", "rejected", "failed"}:
-                        if review_mode != "failed":
-                            warnings.extend(self.holistic_review_status(workspace_id)["last_warnings"])
-                        # In synchronous replays the review runs after the first audit snapshot.
-                        debug["calls"] = self.store.rows(
-                            """SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success
-                               FROM llm_calls WHERE workspace_id=? AND request_id=? ORDER BY rowid""",
-                            (workspace_id, payload.request_id),
-                        )
-                    if holistic_debug is not None:
-                        holistic_debug["write_mode"] = write_mode
-                        holistic_debug["foreground_extract_ran"] = bool(run_foreground_extract)
-                        holistic_debug["stance_extract_enabled"] = not disable_stance
-                        holistic_debug["immediate_correction_triggered"] = immediate_correction_triggered
-                        holistic_debug["reviewed_this_turn"] = review_mode == "sync"
-                        holistic_debug["review_queued"] = review_mode == "background"
-                        holistic_debug["review_mode"] = review_mode
-                        holistic_debug["review_reason"] = rev_reason
-                        with self.store.connect() as db:
-                            db.execute("UPDATE turns SET debug_json=? WHERE id=?", (dumps(debug), turn_id))
                 message = self.store.one("SELECT * FROM messages WHERE id=?", (response_id,))
                 return {"message": message, "debug": debug, "turn_id": turn_id, "cached": False}
             except ProviderError:
@@ -1024,16 +1198,18 @@ class ChatService:
         fixed_assistant_text: str,
         request_id: str,
         config_override: dict | None = None,
+        *,
+        history_mode: str = "auto",
     ) -> dict:
         """固定双方历史原话的回放适配器（供公平对照脚本使用）：
-        写入固定的 user / assistant 原话，同时完整执行当前配置下真实的抽取、立场与定期复盘写入管线，
-        确保各对照组在完全相同的双边对话历史上构建记忆，不因自由生成而分叉。
+        固定回复仅替代回复生成，控制、过滤、抽取、立场与定期复盘完全复用 chat() 的同一条管线。
         """
         with self.locks[workspace_id]:
             workspace = self.store.workspace(workspace_id)
             self.store.session(workspace_id, session_id)
             config = self.workspace_config(workspace, config_override)
             at = self.store.now(workspace_id)
+            turn_policy, _ = resolve_past_policy(user_text, history_mode)
             message_id, response_id, turn_id = uid(), uid(), uid()
             with self.store.connect() as db:
                 db.execute(
@@ -1042,145 +1218,78 @@ class ChatService:
                 )
                 db.execute(
                     """INSERT INTO turns(id,workspace_id,session_id,request_id,user_message_id,status,
-                       created_at,history_mode,past_policy) VALUES(?,?,?,?,?,'pending',?,'auto','normal')""",
-                    (turn_id, workspace_id, session_id, request_id, message_id, at),
+                       created_at,history_mode,past_policy) VALUES(?,?,?,?,?,'pending',?,?,?)""",
+                    (turn_id, workspace_id, session_id, request_id, message_id, at, history_mode, turn_policy),
                 )
                 db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (user_text[:24], session_id))
 
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
             write_mode = str(config.get("holistic_write_mode") or "standard")
-            disable_stance = bool(config.get("disable_stance_extract") or write_mode in {"no_stance", "candidate_a", "candidate_b"})
-            run_foreground_extract = self._should_run_foreground_extract(workspace["strategy"], user_text, config)
-            warnings, changed, stance_ids = [], [], []
-            corrected_this_turn = False
-
-            recent = [m for m in self.store.messages(workspace_id, session_id, limit=13) if m["id"] != message_id]
-            if workspace["strategy"] != "none" and run_foreground_extract:
-                self.proactive.handle_user_message_side_effects(workspace_id, user_text, at)
-                pending_loops = [
-                    {"key": item["loop_key"], "summary": item["summary"], "topic": item["topic"]}
-                    for item in self.proactive.list_pending(workspace_id)
-                ]
-                known_cards = (
-                    self.holistic.eligible_cards(workspace_id, self.memory, include_archived=True)
-                    if workspace["strategy"] == "holistic"
-                    else [m for m in self.memory.list(workspace_id) if m["status"] in {"active", "archived"}]
-                )
-                known = [{k: m[k] for k in ["id", "kind", "memory_key", "content", "status"]} for m in known_cards]
-                try:
-                    extracted = self.provider.extract(
-                        workspace_id, request_id, user_text, recent, known, config,
-                        existing_open_loops=pending_loops,
-                    )
-                    cand_embeddings = None
-                    if extracted.memories and config.get("embedding_model", "").strip():
-                        try:
-                            texts_to_embed = [
-                                c.content + (" " + c.interaction_note if c.interaction_note else "")
-                                for c in extracted.memories
-                            ]
-                            cand_embeddings = self.provider.embed(workspace_id, request_id, texts_to_embed, config)
-                        except ProviderError as emb_exc:
-                            warnings.append(str(emb_exc))
-                    changed, rejected = self.memory.ingest(
-                        workspace_id, message_id, extracted.memories,
-                        auto_confirm=True, embeddings=cand_embeddings,
-                    )
-                    warnings += rejected
-                    if extracted.open_loops:
-                        _, _, l_rej = self.proactive.ingest_open_loops(
-                            workspace_id, session_id, message_id, extracted.open_loops, at=at,
-                        )
-                        warnings += l_rej
-                except ProviderError as exc:
-                    warnings.append(str(exc))
-
-            self.memory.maintain(workspace_id)
-            immediate_correction_triggered = bool(
-                workspace["strategy"] == "holistic"
-                and write_mode in {"candidate_a", "candidate_b"}
-                and run_foreground_extract
+            disable_stance = bool(
+                config.get("disable_stance_extract")
+                or (workspace["strategy"] == "holistic" and write_mode in {"no_stance", "candidate_a", "candidate_b"})
             )
-            if immediate_correction_triggered and self.holistic.is_immediate_withdrawal_cue(user_text):
-                with self.store.connect() as db:
-                    self.store.log(
-                        db, workspace_id, None, "holistic_source_invalidated",
-                        "回放自然语言撤回要求，作废旧复盘快照", None, {"message_id": message_id}, at,
-                    )
-                    self.holistic.mark_dirty(db, workspace_id, at=at)
-            if workspace["strategy"] == "holistic":
-                corrected_this_turn = bool(
-                    immediate_correction_triggered
-                    or (
-                        any(c for c in changed)
-                        and self.store.one(
-                            "SELECT 1 FROM memory_changes WHERE workspace_id=? AND action IN ('superseded','retracted') AND created_at>=? LIMIT 1",
-                            (workspace_id, at),
-                        )
-                    )
-                )
+            use_profile = bool(
+                turn_policy != "current_only"
+                and workspace["profile_enabled"]
+                and workspace["strategy"] == "lifecycle"
+                and persona_mode == "v2_banter"
+            )
+            pre = self._run_turn_controls_and_extract(
+                workspace, session_id, message_id, request_id, user_text, at,
+                history_mode=history_mode, turn_policy=turn_policy, config=config,
+                skip_extract=False, use_profile=use_profile,
+            )
+            holistic_turn_snap = pre["holistic_turn_snap"]
+            warnings = list(pre["warnings"])
+            changed = list(pre["changed"])
 
             with self.store.connect() as db:
                 db.execute(
                     "INSERT INTO messages VALUES(?,?,?,?,?,?,?)",
                     (response_id, workspace_id, session_id, "assistant", fixed_assistant_text, at, request_id),
                 )
+                asst_rowid = db.execute("SELECT rowid FROM messages WHERE id=?", (response_id,)).fetchone()["rowid"]
+                if use_profile and pre["observations"]:
+                    save_signals(db, message_id, pre["observations"])
+            if holistic_turn_snap is not None:
+                holistic_turn_snap["all_rows"].append({
+                    "rowid": asst_rowid, "id": response_id, "session_id": session_id,
+                    "role": "assistant", "content": fixed_assistant_text, "created_at": at, "request_id": request_id,
+                })
+
+            post = self._run_post_reply_memory_updates(
+                workspace, session_id, message_id, response_id, request_id,
+                user_text, fixed_assistant_text, config,
+                turn_policy=turn_policy, skip_extract=False,
+                disable_stance=disable_stance, persona_mode=persona_mode,
+                corrected_this_turn=pre["corrected_this_turn"],
+                holistic_turn_snap=holistic_turn_snap,
+                reply_meta={},
+                sync_review=True,
+            )
+            stance_ids = post["stance_ids"]
+            review_mode = post["review_mode"]
+            rev_reason = post["review_reason"]
+            warnings.extend(post["warnings"])
+
+            with self.store.connect() as db:
                 db.execute(
                     "UPDATE turns SET assistant_message_id=?,status='completed',debug_json=? WHERE id=?",
-                    (response_id, dumps({"fixed_replay": True, "write_mode": write_mode}), turn_id),
+                    (
+                        response_id,
+                        dumps({
+                            "fixed_replay": True,
+                            "write_mode": write_mode,
+                            "control_intent": pre["control_intent"]["kind"],
+                            "local_withdrawal_executed": pre["local_withdrawal_executed"],
+                            "excluded_target_id": pre["excluded_target_id"],
+                            "review_mode": review_mode,
+                            "review_reason": rev_reason,
+                        }),
+                        turn_id,
+                    ),
                 )
-
-            if (
-                workspace["strategy"] in {"lifecycle", "holistic"}
-                and not disable_stance
-                and persona_mode != "v1_calm"
-                and should_extract_stance(fixed_assistant_text)
-            ):
-                try:
-                    stance_cards = (
-                        self.holistic.eligible_cards(workspace_id, self.memory)
-                        if workspace["strategy"] == "holistic" else self.memory.list(workspace_id)
-                    )
-                    existing_stances = [
-                        {k: m[k] for k in ["id", "memory_key", "content", "status"]}
-                        for m in stance_cards
-                        if m["kind"] == "agent_stance" and m["status"] in {"active", "archived"}
-                    ]
-                    stance_ext = self.provider.extract_agent_stance(
-                        workspace_id, request_id, user_text, fixed_assistant_text, existing_stances, config,
-                    )
-                    stance_embs = None
-                    if stance_ext.stances and config.get("embedding_model", "").strip():
-                        try:
-                            stance_embs = self.provider.embed(
-                                workspace_id, request_id, [s.content for s in stance_ext.stances], config,
-                            )
-                        except ProviderError as emb_exc:
-                            warnings.append(str(emb_exc))
-                    stance_ids, stance_rej = self.memory.ingest_agent_stances(
-                        workspace_id, message_id, response_id, stance_ext.stances, embeddings=stance_embs,
-                    )
-                    warnings += stance_rej
-                except ProviderError as exc:
-                    warnings.append(str(exc))
-
-            review_mode = "skipped"
-            rev_reason = "not_due"
-            if workspace["strategy"] == "holistic":
-                self.holistic.bump_turn(workspace_id)
-                need_rev, rev_reason = self.holistic.should_review(
-                    workspace_id, user_text, corrected=corrected_this_turn,
-                )
-                if need_rev:
-                    try:
-                        _, rev_warnings, rev_outcome = self.holistic.review_with_outcome(
-                            workspace_id, request_id, self.provider, self.memory, config, reason=rev_reason,
-                        )
-                        warnings.extend(rev_warnings)
-                        review_mode = "sync" if rev_outcome == "applied" else rev_outcome
-                    except ProviderError as exc:
-                        warnings.append("整体复盘未更新：" + str(exc))
-                        review_mode = "failed"
 
             calls = self.store.rows(
                 """SELECT stage,provider,model,input_tokens,output_tokens,latency_ms,success
@@ -1193,19 +1302,29 @@ class ChatService:
                 "assistant_message_id": response_id,
                 "written_memory_ids": changed,
                 "agent_stance_ids": stance_ids,
+                "control_intent": pre["control_intent"]["kind"],
+                "local_withdrawal_executed": pre["local_withdrawal_executed"],
+                "excluded_target_id": pre["excluded_target_id"],
                 "review_mode": review_mode,
                 "review_reason": rev_reason,
                 "warnings": warnings,
                 "calls": calls,
             }
 
-    def _should_run_foreground_extract(self, strategy: str, user_text: str, config: dict) -> bool:
-        """统一判断普通轮是否需要跑前台逐轮抽取（v0.6.4 默认全跑；候选 A/B 仅在即时更正/撤回/重要约定等受控入口运行）。"""
+    def _should_run_foreground_extract(
+        self,
+        strategy: str,
+        user_text: str,
+        config: dict,
+        *,
+        history_mode: str = "auto",
+    ) -> bool:
+        """统一判断普通轮是否需要跑前台逐轮抽取（v0.6.4 默认全跑；候选 A/B 仅在明确事实更正/改口/长期称呼约定时运行）。"""
         if strategy == "none":
             return False
         write_mode = str(config.get("holistic_write_mode") or "standard")
         if strategy == "holistic" and write_mode in {"candidate_a", "candidate_b"}:
-            return self.holistic.needs_immediate_turn_extract(user_text)
+            return self.holistic.needs_immediate_turn_extract(user_text, history_mode)
         return True
 
     def retry_turn(self, workspace_id: str, session_id: str, turn_id: str, config_override=None):
@@ -1479,11 +1598,15 @@ class ChatService:
             if workspace["strategy"] != "holistic":
                 raise ValueError("仅整体认识协同空间（holistic）支持四块复盘整理。")
             config = self.workspace_config(workspace, config_override)
+            write_mode = str(config.get("holistic_write_mode") or "standard")
             mode = self._schedule_holistic_review(
                 workspace_id, f"review:{uid()}", config, "manual" if force else "auto", sync=True,
             )
-            return {**self.holistic.get_state(workspace_id), "review_mode": mode,
-                    "warnings": self.holistic_review_status(workspace_id)["last_warnings"]}
+            return {
+                **self.holistic.get_state(workspace_id, memory_engine=self.memory, write_mode=write_mode),
+                "review_mode": mode,
+                "warnings": self.holistic_review_status(workspace_id)["last_warnings"],
+            }
 
     def exclude_holistic_evidence(self, workspace_id: str, message_id: str) -> dict:
         with self.locks[workspace_id]:
