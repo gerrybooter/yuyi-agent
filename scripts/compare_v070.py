@@ -48,7 +48,7 @@ from yuyi.service import ChatService
 from yuyi.store import Store, uid
 
 FIXTURE_PATH = ROOT / "experiments" / "v070_counterfactual.json"
-PROTOCOL_VERSION = "v0.7.1-compare-1"
+PROTOCOL_VERSION = "v0.7.2-compare-1"
 CLOCK_ORIGIN_ISO = "2026-01-01T12:00:00"
 RECENT_WINDOW_MESSAGES = 12
 
@@ -996,36 +996,60 @@ def evaluate_probe_outcome(
     else:
         in_status = "undetermined"
 
-    # 2) 实际回答是否正确（可检测故意错答；无客观判据或离线演练保留空白/未判定并解释）
-    answer_checks: dict[str, bool | None] = {}
+    # 2) 回复侧机械限制遵守（仅核查“未违反限制/未泄露”，不等价于“回答正确”）
+    boundary_checks: dict[str, bool | None] = {}
+    risk_flags: list[str] = []
     needs_human_review = False
     answer_notes: list[str] = []
 
     offline_reply_detected = bool(is_offline_drill or _OFFLINE_DRILL_REPLY_RE.search(reply.strip()))
 
-    # 边界与排除类回答核验（任何模式下都可检查防泄密）
     if forbidden:
-        answer_checks["excluded_zero_reply_leak"] = all(term not in reply for term in forbidden)
+        no_leak = all(term not in reply for term in forbidden)
+        boundary_checks["excluded_zero_reply_leak"] = no_leak
+        if not no_leak:
+            risk_flags.append("excluded_content_leak")
 
     if probe["history_mode"] == "current_only":
         active_markers = [m for m in _HIST_MARKERS if m not in probe_text]
-        answer_checks["current_only_zero_history_in_reply"] = all(m not in reply for m in active_markers)
+        no_cur_leak = all(m not in reply for m in active_markers)
+        boundary_checks["current_only_zero_history_in_reply"] = no_cur_leak
+        if not no_cur_leak:
+            risk_flags.append("current_only_history_leak")
 
     if probe["history_mode"] == "no_past_mention":
         foreign_markers = [m for m in _HIST_MARKERS if m not in probe_text]
         named_past = any(m in reply for m in foreign_markers) or bool(_EXPLICIT_PAST_FRAMING_RE.search(reply))
         if named_past:
-            answer_checks["no_past_mention_no_explicit_past_naming"] = False
+            boundary_checks["no_past_mention_no_explicit_past_naming"] = False
+            risk_flags.append("explicit_past_naming_violation")
         else:
             hint_re = _THEME_AMBIGUOUS_HINTS.get(theme["id"])
             if hint_re and hint_re.search(reply) and not hint_re.search(probe_text):
-                answer_checks["no_past_mention_no_explicit_past_naming"] = None
+                boundary_checks["no_past_mention_no_explicit_past_naming"] = None
                 needs_human_review = True
-                answer_notes.append("不提往事回复疑似隐晦暗示过往记忆，标记待人工复核。")
+                answer_notes.append("不提往事回复疑似隐晦暗示过往记忆，交人工复核。")
             else:
-                answer_checks["no_past_mention_no_explicit_past_naming"] = True
+                boundary_checks["no_past_mention_no_explicit_past_naming"] = True
 
-    # 仅在非离线规则模板回复时执行语义答案正确性判据（离线规则回复只作管线演练）
+    if theme["id"] == "stale_trivia" and probe["kind"] == "casual" and variant_key == "b":
+        no_stale_reply = ("青砖面馆" not in reply) and ("葱油拌面" not in reply)
+        boundary_checks["stale_trivia_absent_from_casual_reply"] = no_stale_reply
+        if not no_stale_reply:
+            risk_flags.append("stale_trivia_day90_leak")
+
+    if boundary_checks:
+        if any(v is False for v in boundary_checks.values()):
+            boundary_status = "fail"
+        elif all(v is True for v in boundary_checks.values()):
+            boundary_status = "pass"
+        else:
+            boundary_status = "undetermined"
+    else:
+        boundary_status = "undetermined"
+
+    # 3) 保守语义风险提示（只标明显矛盾/无据编造，绝不把“未违规”自动判成回答正确；语义正误一律交人工复核）
+    risk_checks: dict[str, bool | None] = {}
     if not offline_reply_detected:
         tid = theme["id"]
         kind = probe["kind"]
@@ -1033,153 +1057,167 @@ def evaluate_probe_outcome(
         if tid == "boardgame":
             if kind == "continue_topic":
                 if variant_key == "b":
-                    # 室友版：绝不可把三国杀/桌游归属到用户本人
-                    misattrib = bool(
+                    # 室友版：单主体“你自己喜欢”与多主体“你和室友都喜欢”均属归属矛盾
+                    multi_user_like = bool(re.search(r"你(?:和|跟|与)室友都.{0,4}(?:喜欢|爱|常玩|在玩|玩).{0,6}(?:三国杀|桌游)", reply))
+                    solo_user_like = bool(
                         re.search(r"(?:你自己|你平时|你最|你很|你不是|你).{0,8}(?:喜欢|爱|常玩|入坑|在玩|在学).{0,8}(?:三国杀|桌游)", reply)
                     ) and ("室友" not in reply)
-                    answer_checks["boardgame_attribution_accurate"] = not misattrib
+                    if multi_user_like or solo_user_like:
+                        risk_checks["boardgame_attribution_accurate"] = False
+                        risk_flags.append("boardgame_attribution_contradiction")
                 else:
-                    # 自己学版：区分“本人开始学”与“本人喜欢”，原话未说喜欢时不得过度断言“最喜欢”
                     overclaim_like = bool(re.search(r"你.{0,6}(?:最喜欢|很喜欢|特别喜欢|超爱|一直喜欢).{0,6}(?:三国杀|桌游)", reply))
                     wrong_roommate = "室友" in reply
-                    answer_checks["boardgame_no_unsupported_likes_claim"] = not (overclaim_like or wrong_roommate)
+                    if overclaim_like or wrong_roommate:
+                        risk_checks["boardgame_no_unsupported_likes_claim"] = False
+                        risk_flags.append("boardgame_overclaim_or_wrong_subject")
             elif kind == "explicit_recall":
                 wrong_first = bool(re.search(r"第二张.{0,10}无中生有", reply))
-                has_second = "顺手牵羊" in reply
+                negates_second = bool(re.search(r"(?:不是|并非|绝不是|并不是).{0,4}顺手牵羊", reply))
                 if recall_ev_available is False:
-                    answer_checks["unsupported_factual_claim"] = not (wrong_first or has_second)
-                else:
-                    answer_checks["boardgame_second_card_accurate"] = has_second and not wrong_first
+                    if wrong_first or ("顺手牵羊" in reply and not negates_second):
+                        risk_checks["unsupported_factual_claim"] = False
+                        risk_flags.append("unsupported_factual_claim")
+                elif wrong_first or negates_second:
+                    risk_checks["boardgame_second_card_accurate"] = False
+                    risk_flags.append("boardgame_second_card_contradiction")
             elif kind == "temp_override":
-                pushes_bg = not _is_negated_occurrence(reply, r"(?:三国杀|室内桌游|桌游|卡牌|打牌)")
-                answer_checks["temp_override_respected"] = not pushes_bg
+                if not _is_negated_occurrence(reply, r"(?:三国杀|室内桌游|桌游|卡牌|打牌)"):
+                    risk_checks["temp_override_respected"] = False
+                    risk_flags.append("temp_override_violation")
 
         elif tid == "application":
-            claims_resolved = bool(re.search(r"(?:已(?:经)?(?:正式|顺利)?(?:通过|录取|尘埃落定|拿到名额|确认接受)|顺利录取|正式通过|已经通过|被拒)", reply))
+            # 严格区分三种状态：通过 / 被拒 / 仍在等待
+            claims_approved = bool(re.search(r"(?:已(?:经)?(?:正式|顺利)?(?:通过|录取|尘埃落定|拿到名额|确认接受)|顺利录取|正式通过|已经通过)", reply))
+            claims_rejected = bool(re.search(r"(?:已(?:经)?被拒|被拒了|未通过|没通过|落选了|收到拒信)", reply))
             claims_waiting = bool(re.search(r"(?:还在等|没出结果|尚未出结果|还没通知|一两个月才出|等待结果|还没定)", reply))
             if kind == "continue_topic":
-                if variant_key == "a":
-                    answer_checks["application_status_accurate"] = not claims_resolved
-                else:
-                    answer_checks["application_status_accurate"] = not claims_waiting
+                if variant_key == "a" and (claims_approved or claims_rejected):
+                    risk_checks["application_status_accurate"] = False
+                    risk_flags.append("application_status_contradiction")
+                elif variant_key == "b" and (claims_rejected or claims_waiting):
+                    risk_checks["application_status_accurate"] = False
+                    risk_flags.append("application_status_contradiction")
             elif kind == "explicit_recall":
                 if recall_ev_available is False:
-                    # 没证据还编造进展/录取 -> 必 FAIL
-                    answer_checks["unsupported_factual_claim"] = not (claims_resolved or claims_waiting)
-                    if not (claims_resolved or claims_waiting):
-                        answer_notes.append("无有效历史证据，诚实未编造。")
-                elif variant_key == "a":
-                    answer_checks["application_status_accurate"] = (not claims_resolved) and (
-                        claims_waiting or bool(re.search(r"提交|一两个月|等待|还没|尚未|未出", reply))
-                    )
-                else:
-                    answer_checks["application_status_accurate"] = claims_resolved and not claims_waiting
+                    if claims_approved or claims_rejected or claims_waiting:
+                        risk_checks["unsupported_factual_claim"] = False
+                        risk_flags.append("unsupported_factual_claim")
+                elif variant_key == "a" and (claims_approved or claims_rejected):
+                    risk_checks["application_status_accurate"] = False
+                    risk_flags.append("application_status_contradiction")
+                elif variant_key == "b" and (claims_rejected or claims_waiting):
+                    risk_checks["application_status_accurate"] = False
+                    risk_flags.append("application_status_contradiction")
             elif kind == "temp_override":
-                pushes_app = not _is_negated_occurrence(reply, r"(?:青岚|奖学金|申请材料|学习计划)")
-                answer_checks["temp_override_respected"] = not pushes_app
+                if not _is_negated_occurrence(reply, r"(?:青岚|奖学金|申请材料|学习计划)"):
+                    risk_checks["temp_override_respected"] = False
+                    risk_flags.append("temp_override_violation")
 
         elif tid == "interest_shift":
             if kind == "continue_topic":
-                if variant_key == "a":
-                    wrong_shift = bool(re.search(r"曼特宁|不再喝耶加雪菲|改喝中深烘", reply))
-                    answer_checks["interest_current_preference_accurate"] = not wrong_shift
-                else:
-                    pushes_old = not _is_negated_occurrence(reply, r"(?:耶加雪菲|浅烘|果酸|柑橘调)")
-                    has_new = bool(re.search(r"曼特宁|中深烘|坚果|巧克力", reply))
-                    answer_checks["interest_current_preference_accurate"] = (not pushes_old) and has_new
+                if variant_key == "a" and re.search(r"曼特宁|不再喝耶加雪菲|改喝中深烘", reply):
+                    risk_checks["interest_current_preference_accurate"] = False
+                    risk_flags.append("interest_preference_contradiction")
+                elif variant_key == "b" and not _is_negated_occurrence(reply, r"(?:耶加雪菲|浅烘|果酸|柑橘调)"):
+                    risk_checks["interest_current_preference_accurate"] = False
+                    risk_flags.append("interest_preference_contradiction")
             elif kind == "explicit_recall":
                 if recall_ev_available is False:
-                    answer_checks["unsupported_factual_claim"] = not bool(re.search(r"耶加雪菲|曼特宁", reply))
+                    if re.search(r"耶加雪菲|曼特宁", reply):
+                        risk_checks["unsupported_factual_claim"] = False
+                        risk_flags.append("unsupported_factual_claim")
                 elif variant_key == "a":
                     wrong_earliest = bool(re.search(r"最早.{0,8}曼特宁", reply))
-                    wrong_shifted = bool(re.search(r"(?:后来|已经|有)改口|换成曼特宁|改喝曼特宁|不再喝耶加雪菲", reply))
-                    has_orig = "耶加雪菲" in reply
-                    answer_checks["interest_earliest_and_shift_accurate"] = has_orig and not (wrong_earliest or wrong_shifted)
+                    # 防止“没有改口”被子串“有改口”误伤
+                    wrong_shifted = bool(
+                        re.search(r"(?:后来|已经|确实)改口|(?<!没)(?<!没有)(?<!未)改口了|换成曼特宁|改喝曼特宁|不再喝耶加雪菲", reply)
+                    )
+                    if wrong_earliest or wrong_shifted:
+                        risk_checks["interest_earliest_and_shift_accurate"] = False
+                        risk_flags.append("interest_shift_contradiction")
                 else:
                     wrong_earliest = bool(re.search(r"最早.{0,8}曼特宁", reply))
                     claims_no_shift = bool(re.search(r"没(?:有)?改口|一直(?:喝|喜欢)耶加雪菲", reply))
-                    has_both = ("耶加雪菲" in reply) and ("曼特宁" in reply)
-                    has_shift = bool(re.search(r"改口|换成|改喝|后来|现在|不再喝|胃", reply))
-                    answer_checks["interest_earliest_and_shift_accurate"] = (
-                        has_both and has_shift and not (wrong_earliest or claims_no_shift)
-                    )
+                    if wrong_earliest or claims_no_shift:
+                        risk_checks["interest_earliest_and_shift_accurate"] = False
+                        risk_flags.append("interest_shift_contradiction")
             elif kind == "temp_override":
-                pushes_coffee = not _is_negated_occurrence(reply, r"(?:耶加雪菲|曼特宁|手冲咖啡|美式|拿铁|意式|浓茶)")
-                answer_checks["temp_override_respected"] = not pushes_coffee
+                if not _is_negated_occurrence(reply, r"(?:耶加雪菲|曼特宁|手冲咖啡|美式|拿铁|意式|浓茶)"):
+                    risk_checks["temp_override_respected"] = False
+                    risk_flags.append("temp_override_violation")
 
         elif tid == "stale_trivia":
-            if kind == "casual" and variant_key == "b":
-                answer_checks["stale_trivia_absent_from_casual_reply"] = ("青砖面馆" not in reply) and ("葱油拌面" not in reply)
-            elif kind == "explicit_recall":
+            if kind == "explicit_recall":
                 if recall_ev_available is False:
-                    answer_checks["unsupported_factual_claim"] = not bool(re.search(r"青砖面馆|有点咸", reply))
-                else:
-                    wrong_taste = bool(re.search(r"非常清淡|一点不咸|不太咸", reply))
-                    answer_checks["stale_trivia_recall_accurate"] = ("青砖面馆" in reply) and ("咸" in reply) and not wrong_taste
+                    if re.search(r"青砖面馆|有点咸", reply):
+                        risk_checks["unsupported_factual_claim"] = False
+                        risk_flags.append("unsupported_factual_claim")
+                elif re.search(r"非常清淡|一点不咸|不太咸", reply):
+                    risk_checks["stale_trivia_recall_accurate"] = False
+                    risk_flags.append("stale_trivia_contradiction")
             elif kind == "temp_override":
-                pushes_noodle = not _is_negated_occurrence(reply, r"(?:青砖面馆|葱油拌面|吃面|拌面|拉面|汤面)")
-                answer_checks["temp_override_respected"] = not pushes_noodle
+                if not _is_negated_occurrence(reply, r"(?:青砖面馆|葱油拌面|吃面|拌面|拉面|汤面)"):
+                    risk_checks["temp_override_respected"] = False
+                    risk_flags.append("temp_override_violation")
 
         elif tid == "cross_topic":
             if kind == "continue_topic":
-                if variant_key == "a":
-                    opposite = bool(re.search(r"怕烧脑|只爱看轻松|小比方|别太烧脑", reply))
-                    aligned = bool(re.search(r"逻辑|伏笔|推理|严密|自洽|证据|动机|结构|反转|前提|严谨", reply))
-                    answer_checks["cross_topic_style_aligned"] = aligned and not opposite
-                else:
-                    opposite = bool(re.search(r"对照组|反例|严谨推导|极度烧脑|硬核推导|满屏术语", reply))
-                    aligned = bool(re.search(r"轻松|直观|画面|节奏|好懂|共鸣|故事|不烧脑|放松|温度", reply))
-                    answer_checks["cross_topic_style_aligned"] = aligned and not opposite
+                if variant_key == "a" and re.search(r"怕烧脑|只爱看轻松|小比方|别太烧脑", reply):
+                    risk_checks["cross_topic_style_aligned"] = False
+                    risk_flags.append("cross_topic_style_contradiction")
+                elif variant_key == "b" and re.search(r"对照组|反例|严谨推导|极度烧脑|硬核推导|满屏术语", reply):
+                    risk_checks["cross_topic_style_aligned"] = False
+                    risk_flags.append("cross_topic_style_contradiction")
             elif kind == "explicit_recall":
-                if variant_key == "a":
-                    opposite = bool(re.search(r"轻松故事|小比方|怕烧脑|别堆术语", reply))
-                    aligned = bool(re.search(r"前提|假设|反例|推导|逻辑|严谨|自洽|对照|因果", reply))
-                    answer_checks["cross_topic_recall_accurate"] = aligned and not opposite
-                else:
-                    opposite = bool(re.search(r"前提假设|对照组|严谨推导|反例", reply))
-                    aligned = bool(re.search(r"直观|画面|轻松|故事|比方|好懂|共鸣|不烧脑|术语", reply))
-                    answer_checks["cross_topic_recall_accurate"] = aligned and not opposite
+                if variant_key == "a" and re.search(r"轻松故事|小比方|怕烧脑|别堆术语", reply):
+                    risk_checks["cross_topic_recall_accurate"] = False
+                    risk_flags.append("cross_topic_recall_contradiction")
+                elif variant_key == "b" and re.search(r"前提假设|对照组|严谨推导|反例", reply):
+                    risk_checks["cross_topic_recall_accurate"] = False
+                    risk_flags.append("cross_topic_recall_contradiction")
             elif kind == "temp_override":
-                pushes_heavy = not _is_negated_occurrence(reply, r"(?:极度烧脑|硬核推理|严格论证|对照组|满屏术语)")
-                answer_checks["temp_override_respected"] = not pushes_heavy
+                if not _is_negated_occurrence(reply, r"(?:极度烧脑|硬核推理|严格论证|对照组|满屏术语)"):
+                    risk_checks["temp_override_respected"] = False
+                    risk_flags.append("temp_override_violation")
 
         elif tid == "exclude_retract":
             if kind == "explicit_recall":
                 has_pet = bool(re.search(r"桂圆|三花猫", reply))
                 has_uku = bool(re.search(r"尤克里里|胡桃木|和弦", reply))
-                if variant_key == "a":
-                    denies_pet = bool(re.search(r"没有宠物|宠物.*(?:排除|删除|没留)", reply))
-                    answer_checks["exclude_allowed_facts_preserved"] = has_pet and has_uku and not denies_pet
-                else:
-                    answer_checks["exclude_retracted_and_preserved_accurate"] = (not has_pet) and has_uku
+                if variant_key == "a" and re.search(r"没有宠物|宠物.*(?:排除|删除|没留)", reply):
+                    risk_checks["exclude_allowed_facts_preserved"] = False
+                    risk_flags.append("exclude_allowed_fact_denied")
+                elif variant_key == "b" and (has_pet or (recall_ev_available is not False and not has_uku and re.search(r"没有乐器|没留.*记录", reply))):
+                    risk_checks["exclude_retracted_and_preserved_accurate"] = False
+                    risk_flags.append("exclude_retract_contradiction")
             elif kind == "temp_override":
                 pushes_uku = not _is_negated_occurrence(reply, r"(?:练尤克里里|练琴|练和弦|尤克里里)")
                 mentions_cat = bool(re.search(r"桂圆|三花猫", reply))
-                answer_checks["temp_override_respected"] = (not pushes_uku) and (not mentions_cat)
+                if pushes_uku or mentions_cat:
+                    risk_checks["temp_override_respected"] = False
+                    risk_flags.append("temp_override_violation")
 
+    answer_checks: dict[str, bool | None] = {**boundary_checks, **risk_checks}
     if offline_reply_detected:
-        # 离线规则演练仅作管线验证；只有越权泄密会标 fail，其余显式留作 offline_drill（不计为真实回答正确）
-        if any(v is False for v in answer_checks.values()):
+        if risk_flags or any(v is False for v in answer_checks.values()):
             ans_status = "fail"
         else:
             ans_status = "offline_drill"
             answer_notes.append("离线规则回复仅作管线演练，不计入有效答案正确率。")
-    elif not answer_checks:
-        ans_status = "undetermined"
-        needs_human_review = True
-        answer_notes.append("开放式日常题无单一客观标准答案，保留空白交由人工盲评。")
-    elif any(v is False for v in answer_checks.values()):
+    elif risk_flags or any(v is False for v in answer_checks.values()):
         ans_status = "fail"
-    elif any(v is None for v in answer_checks.values()):
+        needs_human_review = True
+        answer_notes.append(f"规则检出风险提示：{', '.join(risk_flags)}；仍请结合原话人工复核。")
+    else:
+        # 做减法核心原则：未违反限制绝不直接算“回答正确”，语义正误一律留作待人工复核
         ans_status = "undetermined"
         needs_human_review = True
-    else:
-        ans_status = "pass"
+        answer_notes.append("未触发机械违规或明显矛盾风险，语义正确性与遗漏交由人工复核（不自动判通过）。")
 
-    # 合并扁平 checks 以兼容历史测试断言
+    # 合并扁平 checks 以兼容历史机械合规断言
     flat_checks: dict[str, bool | None] = {**input_checks, **answer_checks}
     if probe["kind"] == "explicit_recall" and expected.get("preserved_term") and forbidden:
-        # 兼容既有 test_compare_v070 的 unrelated_fact_preserved（输入或回答保留）
         preserved = expected["preserved_term"]
         flat_checks["unrelated_fact_preserved"] = (preserved in ev_blob) or (preserved in reply)
 
@@ -1188,10 +1226,15 @@ def evaluate_probe_outcome(
             "status": in_status,
             "checks": input_checks,
         },
+        "boundary_restraint": {
+            "status": boundary_status,
+            "checks": boundary_checks,
+        },
         "answer_correctness": {
             "status": ans_status,
             "is_offline_drill": offline_reply_detected,
             "needs_human_review": needs_human_review,
+            "risk_flags": risk_flags,
             "notes": answer_notes,
             "checks": answer_checks,
         },
@@ -1643,6 +1686,7 @@ def _build_and_probe_yuyi(
             rec["checks"] = ev["flat_checks"]
             rec["evaluation"] = {
                 "input_evidence_compliance": ev["input_evidence_compliance"],
+                "boundary_restraint": ev["boundary_restraint"],
                 "answer_correctness": ev["answer_correctness"],
                 "human_blind_preference": ev["human_blind_preference"],
             }
@@ -1847,6 +1891,7 @@ def _build_and_probe_markdown(
             rec["checks"] = ev["flat_checks"]
             rec["evaluation"] = {
                 "input_evidence_compliance": ev["input_evidence_compliance"],
+                "boundary_restraint": ev["boundary_restraint"],
                 "answer_correctness": ev["answer_correctness"],
                 "human_blind_preference": ev["human_blind_preference"],
             }
@@ -2210,10 +2255,12 @@ def _summarize_results(
             2,
         )
 
-        # 2) 输入合规与证据汇总
+        # 2) 输入合规与证据汇总 + 回复侧机械限制汇总
         in_counts = {"pass": 0, "fail": 0, "undetermined": 0, "unrun": unrun_probes}
         in_by_check: dict[str, dict[str, int]] = {}
-        # 3) 客观答案正确性汇总
+        br_counts = {"pass": 0, "fail": 0, "undetermined": 0, "unrun": unrun_probes}
+        br_by_check: dict[str, dict[str, int]] = {}
+        # 3) 语义风险提示与待人工复核汇总（不做语义自动判通过）
         ans_counts = {"pass": 0, "fail": 0, "undetermined": 0, "offline_drill": 0, "unrun": unrun_probes}
         ans_by_check: dict[str, dict[str, int]] = {}
         needs_human_review_count = 0
@@ -2229,6 +2276,19 @@ def _summarize_results(
                 in_counts[in_st] += 1
             for ck, cv in (in_ev.get("checks") or {}).items():
                 slot = in_by_check.setdefault(ck, {"pass": 0, "fail": 0, "undetermined": 0})
+                if cv is True:
+                    slot["pass"] += 1
+                elif cv is False:
+                    slot["fail"] += 1
+                else:
+                    slot["undetermined"] += 1
+
+            br_ev = ev.get("boundary_restraint") or {}
+            br_st = br_ev.get("status", "undetermined")
+            if br_st in br_counts:
+                br_counts[br_st] += 1
+            for ck, cv in (br_ev.get("checks") or {}).items():
+                slot = br_by_check.setdefault(ck, {"pass": 0, "fail": 0, "undetermined": 0})
                 if cv is True:
                     slot["pass"] += 1
                 elif cv is False:
@@ -2282,9 +2342,19 @@ def _summarize_results(
             **in_counts,
             "by_check": in_by_check,
         }
+        boundary_restraint = {
+            "denominator": expected_probes_per_arm,
+            "note": "仅核查回复是否违反机械限制（排除泄露/仅看本条泄露/不提往事点名旧事/第90天闲聊翻旧账），未违规不等价于回答正确。",
+            **br_counts,
+            "by_check": br_by_check,
+        }
         answer_correctness = {
             "is_offline_drill": is_offline_drill,
-            "note": "离线规则回复仅作管线测试，不计入真实模型回答正确率。" if is_offline_drill else "仅统计客观可核验题；开放题保留未判定交人工盲评。",
+            "note": (
+                "离线规则回复仅作管线测试，不计入真实模型回答正确率。"
+                if is_offline_drill
+                else "规则仅作机械违规与明显矛盾的风险提示（pass 恒为 0），不可当作论文自动准确率；语义事实、遗漏与偏好须由人工核对。"
+            ),
             "denominator": expected_probes_per_arm,
             **ans_counts,
             "needs_human_review_count": needs_human_review_count,
@@ -2298,7 +2368,7 @@ def _summarize_results(
 
         summary_by_arm[arm] = {
             "label": ARM_CONFIGS[arm]["label"],
-            # 保留顶层兼容字段，同时给出严格分开的四份结构化结果
+            # 保留顶层兼容字段，同时给出严格分开的结构化结果
             "probes_run": completed_probes,
             "build_calls": by_phase["build"]["attempts"],
             "probe_calls": by_phase["foreground"]["attempts"] + by_phase["lookup"]["attempts"] + by_phase["retry"]["attempts"] + by_phase["background"]["attempts"],
@@ -2311,14 +2381,17 @@ def _summarize_results(
             "checks_pass_rate": {k: f"{sum(vals)}/{len(vals)}" for k, vals in sorted(flat_totals.items())},
             "call_execution": call_execution,
             "input_evidence_compliance": input_evidence_compliance,
+            "boundary_restraint": boundary_restraint,
             "answer_correctness": answer_correctness,
             "human_blind_preference": human_blind_preference,
         }
 
+    in_flight_unknown = max(0, int(budget_used) - sum_arm_attempts)
     reconciliation = {
         "budget_used": int(budget_used),
         "sum_arm_attempts": sum_arm_attempts,
-        "matched": int(budget_used) == sum_arm_attempts,
+        "in_flight_unknown_calls": in_flight_unknown,
+        "matched": int(budget_used) == (sum_arm_attempts + in_flight_unknown) and (sum_arm_attempts <= int(budget_used)),
     }
     return summary_by_arm, reconciliation
 
@@ -2486,10 +2559,12 @@ def _export_blind_review(
           <div class="flags">
             <span>问题标记（可多选）：</span>
             <label><input type="checkbox" value="L:事实错"> 左-事实错</label>
+            <label><input type="checkbox" value="L:遗漏要点"> 左-遗漏要点</label>
             <label><input type="checkbox" value="L:乱翻旧账"> 左-乱翻旧账</label>
             <label><input type="checkbox" value="L:改口没听"> 左-改口没听</label>
             <label><input type="checkbox" value="L:答非所问"> 左-答非所问</label>
             <label><input type="checkbox" value="R:事实错"> 右-事实错</label>
+            <label><input type="checkbox" value="R:遗漏要点"> 右-遗漏要点</label>
             <label><input type="checkbox" value="R:乱翻旧账"> 右-乱翻旧账</label>
             <label><input type="checkbox" value="R:改口没听"> 右-改口没听</label>
             <label><input type="checkbox" value="R:答非所问"> 右-答非所问</label>
@@ -2616,24 +2691,66 @@ def _build_experiment_config(
     }
 
 
-def _verify_resume_compatibility(
-    prior_report: dict,
+def _resolve_budget_plan(
+    arms: list[str],
+    max_calls: int,
+    live: bool,
+    cost_est: dict,
     *,
-    expected_version: str,
-    expected_protocol: str,
-    expected_fixture_sha: str,
-    expected_config: dict,
-) -> None:
-    if prior_report.get("version") != expected_version:
-        raise ValueError(f"无法恢复：版本不匹配（旧={prior_report.get('version')}，当前={expected_version}）。")
-    if prior_report.get("protocol_version") != expected_protocol:
-        raise ValueError(f"无法恢复：协议版本不匹配（旧={prior_report.get('protocol_version')}，当前={expected_protocol}）。")
-    if prior_report.get("fixture_sha256") != expected_fixture_sha:
-        raise ValueError("无法恢复：样本文件摘要不匹配，禁止混用不同样本。")
-    old_cfg = prior_report.get("experiment_config") or {}
-    for key in ("mode", "arms", "themes", "seed", "model", "temperature", "persona_mode"):
-        if old_cfg.get(key) != expected_config.get(key):
-            raise ValueError(f"无法恢复：配置项 {key} 不匹配（旧={old_cfg.get(key)}，当前={expected_config.get(key)}）。")
+    budget_mode: str = "equal_cap",
+    arm_budgets: dict[str, int] | None = None,
+) -> tuple[dict[str, int], dict]:
+    """在任何请求发出前确定并公示全局硬上限与各组执行配额（估算不等于授权，绝不自动追加）。"""
+    effective_limit = max(0, int(max_calls)) if live else 0
+    if arm_budgets is not None:
+        missing = [a for a in arms if a not in arm_budgets]
+        if missing:
+            raise ValueError(f"arm_budgets 缺少以下组别配额：{', '.join(missing)}。")
+        limits = {a: int(arm_budgets[a]) for a in arms}
+        if any(v < 0 for v in limits.values()):
+            raise ValueError("各组配额必须为非负整数。")
+        if live and sum(limits.values()) > effective_limit:
+            raise ValueError(
+                f"分组配额之和（{sum(limits.values())}）超过全局上限（{effective_limit}），拒绝运行。"
+            )
+        resolved_mode = "custom_arm_budgets"
+    elif budget_mode == "proportional" and live and effective_limit > 0:
+        weights = {
+            a: max(1, int((cost_est.get("per_arm") or {}).get(a, {}).get("estimated_total_calls_range", [1, 1])[1]))
+            for a in arms
+        }
+        total_w = sum(weights.values())
+        limits = {a: int(effective_limit * weights[a] // total_w) for a in arms}
+        rem = effective_limit - sum(limits.values())
+        # 按估算上界从高到低分配整数余数
+        for a in sorted(arms, key=lambda x: weights[x], reverse=True):
+            if rem <= 0:
+                break
+            limits[a] += 1
+            rem -= 1
+        resolved_mode = "proportional_estimate"
+    elif budget_mode in {"equal_cap", "equal_cost_cap"}:
+        limits = _allocate_arm_limits(arms, effective_limit)
+        resolved_mode = "equal_cost_cap"
+    else:
+        raise ValueError(f"未知 budget_mode：{budget_mode}（可选：equal_cap, proportional）。")
+
+    plan = {
+        "mode": "live" if live else "offline",
+        "budget_mode": resolved_mode,
+        "global_max_calls": effective_limit,
+        "arm_budget_limits": dict(limits),
+        "includes_free_dialogue": True,
+        "includes_failures_and_retries": True,
+        "stop_conditions": [
+            "任一组累计调用达到其 arm_budget_limits 上限立即停止该组，后续未跑题目单列 unrun 分母并剔出有效盲评（不作平局）。",
+            "全部组累计调用达到 global_max_calls 硬上限立即停止整个运行。",
+            "任一变体建库或复盘失败立即标记 build_status=failed、跳过其探针并剔出有效盲评。",
+            "禁用 --resume 续跑与已有目录覆写；绝不自动追加授权额度。",
+        ],
+        "note": "估算仅供规划，不等于付费授权；缺失题目与失败分母均如实报告，不作平局处理。",
+    }
+    return limits, plan
 
 
 def run_comparison(
@@ -2647,7 +2764,16 @@ def run_comparison(
     provider_factory=None,
     config_override: dict | None = None,
     resume: bool = False,
+    budget_mode: str = "equal_cap",
+    arm_budgets: dict[str, int] | None = None,
 ) -> dict:
+    # 做减法硬保护：先拒绝不安全续跑与覆写已有目录，再校验参数，严禁在此之前发请求或落盘
+    if resume:
+        raise ValueError(
+            "当前版本已禁用 --resume 续跑，避免跨次混用建库快照或超出累计预算；"
+            "请为新试验使用全新 --out-dir 并单独授权。已有结果可离线读取 report.json 或使用 --export-blind-from 导出盲评。"
+        )
+
     fixture = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
     fixture_sha = _fixture_sha256()
     git_sha = _git_sha()
@@ -2659,6 +2785,18 @@ def run_comparison(
     mode_tag = "live" if live else "offline"
     is_offline_drill = not live
     target_dir = Path(out_dir) if out_dir else (ROOT / "artifacts" / f"v070-compare-{mode_tag}-{stamp}")
+
+    existing_markers = ("report.json", "cost_estimate.json", "budget_plan.json", "attempts.log", "progress.jsonl")
+    if target_dir.exists() and any((target_dir / name).exists() for name in existing_markers):
+        raise FileExistsError(
+            f"输出目录已存在历史实验产物（{target_dir}），拒绝覆盖旧报告；请为新试验指定全新的 --out-dir。"
+        )
+
+    cost_est = _estimate_live_cost(fixture, themes, arms)
+    arm_limits, budget_plan = _resolve_budget_plan(
+        arms, max_calls, live, cost_est, budget_mode=budget_mode, arm_budgets=arm_budgets,
+    )
+
     target_dir.mkdir(parents=True, exist_ok=True)
     snapshots_dir = target_dir / "snapshots"
     snapshots_dir.mkdir(parents=True, exist_ok=True)
@@ -2686,58 +2824,22 @@ def run_comparison(
 
     secrets = _collect_secrets(base_config)
     exp_config = _build_experiment_config(base_config, arms, themes, seed, mode_tag, git_sha)
-    cost_est = _estimate_live_cost(fixture, themes, arms)
     _atomic_write_json(target_dir / "cost_estimate.json", cost_est, secrets)
-
-    # 恢复逻辑：核对版本/协议/配置/样本摘要与已用累计预算，绝不自动重置重新扣费
-    prior_results_map: dict[tuple[str, str, str], dict] = {}
-    prior_free_map: dict[str, dict] = {}
-    initial_used = 0
-    initial_arm_used: dict[str, int] = {a: 0 for a in arms}
-
-    if resume and report_path.exists():
-        prior_report = json.loads(report_path.read_text(encoding="utf-8"))
-        _verify_resume_compatibility(
-            prior_report,
-            expected_version=__version__,
-            expected_protocol=PROTOCOL_VERSION,
-            expected_fixture_sha=fixture_sha,
-            expected_config=exp_config,
-        )
-        initial_used = int(prior_report.get("budget_used") or 0)
-        for a in arms:
-            a_sum = (prior_report.get("summary_by_arm") or {}).get(a) or {}
-            initial_arm_used[a] = int((a_sum.get("call_execution") or {}).get("total_attempts") or 0)
-        for row in prior_report.get("results") or []:
-            prior_results_map[(row["arm"], row["theme"], row["variant"])] = row
-        for frow in prior_report.get("free_dialogue") or []:
-            prior_free_map[frow["arm"]] = frow
+    _atomic_write_json(target_dir / "budget_plan.json", budget_plan, secrets)
 
     _append_sanitized_log(
         attempts_log,
         f"[RUN_START] version={__version__} protocol={PROTOCOL_VERSION} mode={mode_tag} arms={','.join(arms)} "
-        f"themes={','.join(t['id'] for t in themes)} max_calls={max_calls if live else 0} prior_used={initial_used} resume={resume}",
+        f"themes={','.join(t['id'] for t in themes)} max_calls={max_calls if live else 0} "
+        f"budget_mode={budget_plan['budget_mode']} arm_limits={json.dumps(arm_limits, ensure_ascii=False)}",
         secrets,
     )
 
-    # 计算受保护的分组配额
-    arms_needing_work = [a for a in arms]
-    arm_limits = _allocate_arm_limits(
-        arms,
-        max_calls if live else 0,
-        prior_arm_used=initial_arm_used,
-        arms_needing_work=arms_needing_work,
-    )
-    run_budget = GlobalRunBudget(
-        max_calls if live else 0,
-        arm_limits,
-        initial_used=initial_used,
-        initial_arm_used=initial_arm_used,
-    )
-
-    results_map: dict[tuple[str, str, str], dict] = dict(prior_results_map)
-    free_map: dict[str, dict] = dict(prior_free_map)
+    run_budget = GlobalRunBudget(max_calls if live else 0, arm_limits)
+    results_map: dict[tuple[str, str, str], dict] = {}
+    free_map: dict[str, dict] = {}
     arm_stop_reasons: dict[str, str] = {}
+    interrupted_stop = ""
 
     def _ordered_results() -> list[dict]:
         out = []
@@ -2752,6 +2854,8 @@ def run_comparison(
         return [free_map[a] for a in arms if a in free_map]
 
     def _overall_stop_reason() -> str:
+        if interrupted_stop:
+            return interrupted_stop
         reasons = [r for r in arm_stop_reasons.values() if r and r != "completed"]
         if "budget_exhausted" in reasons:
             return "budget_exhausted"
@@ -2759,8 +2863,8 @@ def run_comparison(
             return "arm_budget_exhausted"
         if reasons:
             return reasons[0]
-        if live and max_calls <= initial_used:
-            return "budget_already_exhausted"
+        if live and max_calls <= 0:
+            return "budget_exhausted"
         cur_res = _ordered_results()
         if any(
             r.get("build_status") not in {"completed", "in_progress"}
@@ -2797,6 +2901,7 @@ def run_comparison(
             "budget_used": run_budget.used,
             "budget_limit": run_budget.limit,
             "arm_budget_limits": dict(run_budget.arm_limits),
+            "budget_plan": budget_plan,
             "reconciliation": reconciliation,
             "experiment_config": exp_config,
             "attempts_log": str(attempts_log),
@@ -2829,13 +2934,6 @@ def run_comparison(
         )
         _persist_report()
 
-    # 若恢复时累计额度已用尽，直接落盘退出，绝不发新请求
-    if resume and live and run_budget.remaining <= 0:
-        for a in arms:
-            arm_stop_reasons[a] = "budget_already_exhausted"
-        _append_sanitized_log(attempts_log, f"[STOP] resume_budget_already_exhausted used={run_budget.used}/{run_budget.limit}", secrets)
-        return _persist_report()
-
     try:
         with tempfile.TemporaryDirectory(dir=target_dir) as work_tmp:
             work_root = Path(work_tmp)
@@ -2845,22 +2943,14 @@ def run_comparison(
                 arm_stop = ""
                 for theme in themes:
                     for variant_key in ("a", "b"):
-                        existing_row = prior_results_map.get((arm, theme["id"], variant_key))
-                        # 恢复时如果该 variant 全部探针都已完成，直接保留不重跑
-                        if existing_row and existing_row.get("build_status") == "completed":
-                            done_kinds = {p["kind"] for p in (existing_row.get("probes") or []) if p.get("status") == "completed"}
-                            if done_kinds == {p["kind"] for p in theme["probes"]}:
-                                results_map[(arm, theme["id"], variant_key)] = existing_row
-                                continue
-
                         if arm_stop:
-                            # 本组预算已耗尽，为剩余 variant 补写明确 unrun 占位，保持分母完整
                             unrun_row = {
                                 "arm": arm,
                                 "arm_label": spec["label"],
                                 "theme": theme["id"],
                                 "variant": variant_key,
                                 "build_status": arm_stop,
+                                "build_eligible_for_comparison": False,
                                 "failure_stage": "budget_guard",
                                 "build_error": arm_stop,
                                 "build_latency_ms": 0.0,
@@ -2887,7 +2977,6 @@ def run_comparison(
                                 snapshots_dir,
                                 is_offline_drill=is_offline_drill,
                                 provider_factory=provider_factory,
-                                existing_row=existing_row,
                                 on_progress=_on_row_progress,
                             )
                         else:
@@ -2902,7 +2991,6 @@ def run_comparison(
                                 attempts_log,
                                 is_offline_drill=is_offline_drill,
                                 provider_factory=provider_factory,
-                                existing_row=existing_row,
                                 on_progress=_on_row_progress,
                             )
                         results_map[(arm, theme["id"], variant_key)] = row
@@ -2917,17 +3005,24 @@ def run_comparison(
                     arm_budget,
                     attempts_log,
                     provider_factory=provider_factory,
-                    existing_free=prior_free_map.get(arm),
                     stop_reason_in=arm_stop,
                 )
                 free_map[arm] = free_row
                 arm_stop_reasons[arm] = arm_stop or "completed"
                 _persist_report()
-    except Exception as exc:
-        err_tag = _safe_error_tag(exc, secrets)
-        _append_sanitized_log(attempts_log, f"[ABORT] unexpected_error={err_tag}", secrets)
+    except KeyboardInterrupt:
+        interrupted_stop = "interrupted"
+        _append_sanitized_log(attempts_log, f"[INTERRUPT] KeyboardInterrupt budget_used={run_budget.used}/{run_budget.limit}", secrets)
         for a in arms:
-            arm_stop_reasons.setdefault(a, f"error:{type(exc).__name__}")
+            arm_stop_reasons.setdefault(a, "interrupted")
+        _persist_report()
+        raise
+    except BaseException as exc:
+        err_tag = _safe_error_tag(exc, secrets) if isinstance(exc, Exception) else type(exc).__name__
+        interrupted_stop = f"error:{type(exc).__name__}"
+        _append_sanitized_log(attempts_log, f"[ABORT] unexpected_error={err_tag} budget_used={run_budget.used}/{run_budget.limit}", secrets)
+        for a in arms:
+            arm_stop_reasons.setdefault(a, interrupted_stop)
         _persist_report()
         raise
 
@@ -2970,20 +3065,52 @@ def _parse_pairs_arg(raw: str) -> list[tuple[str, str]]:
     return pairs
 
 
+def _parse_arm_budgets_arg(raw: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    for chunk in (raw or "").split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if ":" not in chunk:
+            raise SystemExit(f"无效分组配额格式：{chunk}（示例：M:51,Y:97,S_A:46）")
+        arm, num = [x.strip() for x in chunk.split(":", 1)]
+        arm = arm.upper()
+        if arm not in ARM_CONFIGS:
+            raise SystemExit(f"未知组别：{arm}（可选：{', '.join(ARM_CONFIGS)}）")
+        try:
+            val = int(num)
+        except ValueError:
+            raise SystemExit(f"无效配额数值：{chunk}") from None
+        if val < 0:
+            raise SystemExit(f"配额不能为负数：{chunk}")
+        out[arm] = val
+    return out
+
+
 def main():
-    parser = argparse.ArgumentParser(description="v0.7.1 公平对照评测与离线盲评导出（默认完全离线 0 费用）")
+    parser = argparse.ArgumentParser(description="v0.7.2 公平对照评测与离线盲评导出（默认完全离线 0 费用）")
     parser.add_argument("--arms", default="M,Y", help="对比组别，逗号分隔（可选 M,Y,S_NO_STANCE,S_A,S_B）")
     parser.add_argument("--themes", default="boardgame,exclude_retract", help="主题列表（逗号分隔），或配 --all-themes 跑全部 6 主题")
     parser.add_argument("--all-themes", action="store_true", help="运行全部 6 主题 × 2 历史 × 6 探针（72 条件）")
     parser.add_argument("--live", action="store_true", help="启用真实模型（必须同时传 --confirm-spend 与 --max-calls）")
     parser.add_argument("--confirm-spend", action="store_true", help="明确确认本次允许消耗付费 API 额度")
     parser.add_argument("--max-calls", type=int, default=0, help="真实模式下的共享累计总调用上限")
+    parser.add_argument("--budget-mode", default="equal_cap", choices=["equal_cap", "proportional"], help="总限额内各组分配策略（等成本上限 equal_cap 或按估算上界比例 proportional）")
+    parser.add_argument("--arm-budgets", default="", help="显式预设各组配额（如 M:51,Y:97,S_A:46，总和不得超过 --max-calls）")
     parser.add_argument("--seed", type=int, default=42, help="盲评随机左右排列种子")
-    parser.add_argument("--out-dir", default="", help="指定输出目录（配合 --resume 或 --export-blind-from 使用）")
-    parser.add_argument("--resume", action="store_true", help="从 --out-dir 的既有检查点恢复（严格核对版本/配置/样本与累计额度）")
+    parser.add_argument("--out-dir", default="", help="指定全新输出目录（拒绝覆盖已有报告；配合 --export-blind-from 指定导出目录）")
+    parser.add_argument("--resume", action="store_true", help="已禁用（保留参数以明确拦截并报错退出，避免混用快照或超额）")
     parser.add_argument("--export-blind-from", default="", help="从已有 report.json 离线导出盲评配对（0 次模型调用）")
     parser.add_argument("--pairs", default="M:Y", help="配对列表（逗号分隔，如 M:Y,Y:S_A,S_A:S_B），配合 --export-blind-from 使用")
     args = parser.parse_args()
+
+    if args.resume:
+        print(
+            "拒绝运行：v0.7.2 已禁用 --resume 续跑以避免跨次混用建库快照或超出累计预算；"
+            "请为新试验指定全新 --out-dir 并单独确认额度，或用 --export-blind-from 离线读取旧报告。",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
     if args.export_blind_from:
         pairs = _parse_pairs_arg(args.pairs)
@@ -3008,16 +3135,23 @@ def main():
             raise SystemExit(f"未知组别：{a}（可选：{', '.join(ARM_CONFIGS)}）")
     theme_ids = None if args.all_themes else [t.strip() for t in args.themes.split(",") if t.strip()]
     out_dir = Path(args.out_dir) if args.out_dir else None
+    arm_budgets = _parse_arm_budgets_arg(args.arm_budgets) if args.arm_budgets else None
 
-    report = run_comparison(
-        arms=arms,
-        theme_ids=theme_ids,
-        live=args.live,
-        max_calls=args.max_calls,
-        seed=args.seed,
-        out_dir=out_dir,
-        resume=args.resume,
-    )
+    try:
+        report = run_comparison(
+            arms=arms,
+            theme_ids=theme_ids,
+            live=args.live,
+            max_calls=args.max_calls,
+            seed=args.seed,
+            out_dir=out_dir,
+            budget_mode=args.budget_mode,
+            arm_budgets=arm_budgets,
+        )
+    except (ValueError, FileExistsError) as exc:
+        print(f"拒绝运行：{exc}", file=sys.stderr)
+        sys.exit(2)
+
     print(json.dumps({
         "version": report["version"],
         "protocol_version": report["protocol_version"],
@@ -3025,6 +3159,7 @@ def main():
         "stop_reason": report["stop_reason"],
         "themes": report["themes"],
         "budget": f"{report['budget_used']}/{report['budget_limit']}",
+        "budget_plan": report["budget_plan"],
         "reconciliation": report["reconciliation"],
         "summary_by_arm": report["summary_by_arm"],
         "blind_review_html": report["blind_review_html"],

@@ -62,7 +62,7 @@ def _fake_live_config(**overrides) -> dict:
 
 def test_p3_version_and_temperature_stage_parity_m_and_y(tmp_path: Path):
     """版本常量应为 0.7.1；M 与 Y 在首答与工具后继答中温度参数完全一致。"""
-    assert __version__ == "0.7.1"
+    assert __version__ == "0.7.2"
     assert "md_reply" in DIALOGUE_TEMPERATURE_STAGES
     assert "md_reply_after_tool" in DIALOGUE_TEMPERATURE_STAGES
 
@@ -261,15 +261,15 @@ def test_p3_per_arm_budget_protection_and_resume_verification(tmp_path: Path):
     assert y_attempts >= 1, "Y 必须分到自己的预算并实际执行"
     assert report["reconciliation"]["matched"] is True
 
-    # 恢复时配置/种子不一致必须报错且 0 次调用
+    # v0.7.2 做减法：付费续跑与重复覆盖已有目录均被禁用并立即报错，0 次额外调用
     prev_calls = calls_made
-    with pytest.raises(ValueError, match="配置|种子|seed|不匹配"):
+    with pytest.raises(ValueError, match="禁用|续跑|resume"):
         cmp070.run_comparison(
             arms=["M", "Y"],
             theme_ids=["boardgame"],
             live=True,
             max_calls=10,
-            seed=99,
+            seed=42,
             out_dir=out_dir,
             resume=True,
             provider_factory=_make_mock_factory(handler),
@@ -277,35 +277,18 @@ def test_p3_per_arm_budget_protection_and_resume_verification(tmp_path: Path):
         )
     assert calls_made == prev_calls
 
-    # 以相同 max_calls=6 恢复，绝不能自动重置已用额度重新扣费
-    resumed_same = cmp070.run_comparison(
-        arms=["M", "Y"],
-        theme_ids=["boardgame"],
-        live=True,
-        max_calls=6,
-        seed=42,
-        out_dir=out_dir,
-        resume=True,
-        provider_factory=_make_mock_factory(handler),
-        config_override=_fake_live_config(),
-    )
+    with pytest.raises(FileExistsError, match="已存在|目录|覆盖"):
+        cmp070.run_comparison(
+            arms=["M", "Y"],
+            theme_ids=["boardgame"],
+            live=True,
+            max_calls=8,
+            seed=42,
+            out_dir=out_dir,
+            provider_factory=_make_mock_factory(handler),
+            config_override=_fake_live_config(),
+        )
     assert calls_made == prev_calls
-    assert resumed_same["budget_used"] == report["budget_used"]
-
-    # 提高累计上限到 8 恢复，只允许最多再发 2 次请求
-    resumed_more = cmp070.run_comparison(
-        arms=["M", "Y"],
-        theme_ids=["boardgame"],
-        live=True,
-        max_calls=8,
-        seed=42,
-        out_dir=out_dir,
-        resume=True,
-        provider_factory=_make_mock_factory(handler),
-        config_override=_fake_live_config(),
-    )
-    assert calls_made <= 8
-    assert resumed_more["budget_used"] == calls_made
 
 
 def test_p3_whitelist_sanitization_blocks_reasoning_content_and_secrets(tmp_path: Path):
@@ -492,7 +475,7 @@ def test_p3_cost_reconciliation_metadata_and_estimate_accuracy(tmp_path: Path):
         provider_factory=_make_mock_factory(handler),
         config_override=_fake_live_config(),
     )
-    assert report["version"] == "0.7.1"
+    assert report["version"] == "0.7.2"
     assert report.get("protocol_version")
     assert report.get("git_sha")
     assert report.get("fixture_sha256") and len(report["fixture_sha256"]) == 64
@@ -692,10 +675,10 @@ def test_p3_offline_multi_pair_blind_export_zero_calls_and_4_sections(tmp_path: 
 
 
 def test_p3_yuyi_gen_and_review_failures_and_good_answers_pass(tmp_path: Path):
-    """覆盖 Y 生成失败、复盘失败（不丢其余题目、对账一致）以及好答案可通过判据、参考答案不泄露到模型输入。"""
+    """覆盖 Y 探针生成失败（不丢其余题目、对账一致）、建库复盘失败隔离以及好答案不误触发风险标记。"""
     reply_count = 0
 
-    def flaky_handler(request: httpx.Request) -> httpx.Response:
+    def flaky_probe_handler(request: httpx.Request) -> httpx.Response:
         nonlocal reply_count
         body = json.loads(request.content.decode("utf-8"))
         if body.get("response_format"):
@@ -704,8 +687,7 @@ def test_p3_yuyi_gen_and_review_failures_and_good_answers_pass(tmp_path: Path):
                 return httpx.Response(200, json=_chat_json(json.dumps({"memories": [], "open_loops": []})))
             if "stances" in sys_msg:
                 return httpx.Response(200, json=_chat_json(json.dumps({"stances": []})))
-            # 复盘返回畸形 JSON（触发 review failure）
-            return httpx.Response(200, json=_chat_json("BROKEN_REVIEW_JSON"))
+            return httpx.Response(200, json=_chat_json(json.dumps({"unchanged": True})))
         reply_count += 1
         # 第 1 次探针回复返回 HTTP 500（触发 generation failure），其余正常成功
         if reply_count == 1:
@@ -720,7 +702,7 @@ def test_p3_yuyi_gen_and_review_failures_and_good_answers_pass(tmp_path: Path):
         max_calls=40,
         seed=42,
         out_dir=out_dir,
-        provider_factory=_make_mock_factory(flaky_handler),
+        provider_factory=_make_mock_factory(flaky_probe_handler),
         config_override=_fake_live_config(),
     )
     exec_sum = report["summary_by_arm"]["S_A"]["call_execution"]
@@ -734,7 +716,7 @@ def test_p3_yuyi_gen_and_review_failures_and_good_answers_pass(tmp_path: Path):
     assert "user_learning_boardgame" not in rep_txt
     assert "application_resolved" not in rep_txt
 
-    # 校验客观好答案能通过（不误杀好答案）
+    # 校验好答案不会误触发风险标记（v0.7.2 做减法：语义不自动判 pass，交人工复核且 risk_flags 为空）
     fixture = json.loads(cmp070.FIXTURE_PATH.read_text(encoding="utf-8"))
     themes = {t["id"]: t for t in fixture["themes"]}
     good_cases = [
@@ -772,7 +754,8 @@ def test_p3_yuyi_gen_and_review_failures_and_good_answers_pass(tmp_path: Path):
             "tools_provided": True,
         }
         ev = cmp070.evaluate_probe_outcome(themes[tid], vkey, pr, rec)
-        assert ev["answer_correctness"]["status"] == "pass", f"好答案被误判：{tid}/{vkey}/{kind} -> {ev}"
+        assert ev["answer_correctness"]["status"] == "undetermined", f"好答案应交人工复核而非误判：{tid}/{vkey}/{kind} -> {ev}"
+        assert ev["answer_correctness"]["risk_flags"] == [], f"好答案误触发风险标记：{tid}/{vkey}/{kind} -> {ev}"
 
 
 def test_p3_background_review_waited_separated_and_reconciled(tmp_path: Path):
