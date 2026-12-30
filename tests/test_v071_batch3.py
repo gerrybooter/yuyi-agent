@@ -61,8 +61,8 @@ def _fake_live_config(**overrides) -> dict:
 
 
 def test_p3_version_and_temperature_stage_parity_m_and_y(tmp_path: Path):
-    """版本常量应为 0.7.1；M 与 Y 在首答与工具后继答中温度参数完全一致。"""
-    assert __version__ == "0.7.2"
+    """版本常量应为 0.8.0；M 与 Y 在首答与工具后继答中温度参数完全一致。"""
+    assert __version__ == "0.8.0"
     assert "md_reply" in DIALOGUE_TEMPERATURE_STAGES
     assert "md_reply_after_tool" in DIALOGUE_TEMPERATURE_STAGES
 
@@ -475,7 +475,7 @@ def test_p3_cost_reconciliation_metadata_and_estimate_accuracy(tmp_path: Path):
         provider_factory=_make_mock_factory(handler),
         config_override=_fake_live_config(),
     )
-    assert report["version"] == "0.7.2"
+    assert report["version"] == __version__
     assert report.get("protocol_version")
     assert report.get("git_sha")
     assert report.get("fixture_sha256") and len(report["fixture_sha256"]) == 64

@@ -60,7 +60,7 @@ def test_p0_retract_last_claim_stays_empty_across_sections_restart_and_rereview(
     db_path = tmp_path / "p0.sqlite3"
     s = Store(db_path)
     h, m = HolisticEngine(s), MemoryEngine(s)
-    wid = s.create_workspace("P0-草莓", "holistic")["id"]
+    wid = s.create_workspace("P0-草莓", "holistic", holistic_mode="standard")["id"]
     sid = s.create_session(wid)["id"]
 
     m_berry = _add_msg(s, wid, sid, "我喜欢种草莓。")
@@ -192,7 +192,7 @@ def test_p0_user_exclude_source_blocks_all_read_paths(tmp_path: Path):
 def test_p1_similar_distinct_facts_never_fuzzy_overwrite_and_retry_is_idempotent(tmp_path: Path):
     s = Store(tmp_path / "p1_facts.sqlite3")
     h, m = HolisticEngine(s), MemoryEngine(s)
-    wid = s.create_workspace("P1-facts", "holistic")["id"]
+    wid = s.create_workspace("P1-facts", "holistic", holistic_mode="standard")["id"]
     sid = s.create_session(wid)["id"]
 
     a, b = "我喜欢看日本悬疑电影", "我喜欢看日本悬疑小说"

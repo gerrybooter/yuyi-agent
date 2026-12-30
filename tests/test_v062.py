@@ -188,9 +188,10 @@ def test_dashscope_reasoning_adapter_across_all_tiers_and_stages(tmp_path):
 
     dashscope_base = "https://dashscope.aliyuncs.com/compatible-mode/v1"
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
-        ws = client.post("/api/workspaces", json={"name": "百炼适配测试", "strategy": "holistic"}).raise_for_status().json()
+        # Explicitly use standard mode so foreground extract is also verified across DashScope tiers.
+        ws = client.app.state.store.create_workspace("百炼适配测试", "holistic", holistic_mode="standard")
         wid = ws["id"]
-        sid = client.get(f"/api/workspaces/{wid}/sessions").json()[0]["id"]
+        sid = client.app.state.store.create_session(wid)["id"]
         # 写入一条早期记录并触发一次复盘，使后续对话激活 tools 路径
         s_old = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "早期"}).json()["id"]
         with client.app.state.store.connect() as db:
@@ -369,7 +370,7 @@ def test_invalid_reasoning_effort_400_not_tools_unsupported_and_real_tool_error_
 
 def test_appendix_repro_archived_recent_digest_fades_while_recall_still_works(tmp_path):
     s = Store(tmp_path / "example.sqlite3")
-    w = s.create_workspace("测试", "holistic")["id"]
+    w = s.create_workspace("测试", "holistic", holistic_mode="standard")["id"]
     sid = s.create_session(w)["id"]
     mid, text = uid(), "我收了一张带贝壳的邮票。"
     with s.connect() as db:
@@ -429,7 +430,7 @@ def test_archiving_preserves_long_term_preferences_and_revisions(tmp_path):
 
 def test_recent_digest_mixed_sources_retracted_same_sentence_and_cardless(tmp_path):
     s = Store(tmp_path / "edge_cases.sqlite3")
-    w = s.create_workspace("边界验证", "holistic")["id"]
+    w = s.create_workspace("边界验证", "holistic", holistic_mode="standard")["id"]
     sid = s.create_session(w)["id"]
     h, m = HolisticEngine(s), MemoryEngine(s)
 

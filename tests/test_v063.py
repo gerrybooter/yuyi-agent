@@ -184,7 +184,7 @@ def test_a2_alias_bound_to_stable_claim_id_rejects_reordered_and_cross_space(tmp
 def test_a3_explicit_card_id_requires_matching_quote_evidence(tmp_path: Path):
     s = Store(tmp_path / "a3.db")
     h, m = HolisticEngine(s), MemoryEngine(s)
-    wid = s.create_workspace("A3", "holistic")["id"]
+    wid = s.create_workspace("A3", "holistic", holistic_mode="standard")["id"]
     sid = s.create_session(wid)["id"]
 
     x = _add_msg(s, wid, sid, "今天买了红色水杯。")
@@ -420,7 +420,7 @@ def test_c_long_message_snippet_positions_reversal_and_card_summary_honesty(tmp_
 def test_d_conservative_basis_and_non_destructive_claim_lifecycle(tmp_path: Path):
     s = Store(tmp_path / "d.db")
     h, m = HolisticEngine(s), MemoryEngine(s)
-    wid = s.create_workspace("D", "holistic")["id"]
+    wid = s.create_workspace("D", "holistic", holistic_mode="standard")["id"]
     sid = s.create_session(wid)["id"]
 
     # D1: “我的表弟爱篮球”只引“爱篮球”写“用户喜欢篮球” -> 降级为 inference 并告警，绝不是 user_fact/user_confirmed

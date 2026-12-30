@@ -87,6 +87,9 @@ def test_second_batch_failure_retries_and_reexclusion_invalidates_progress(space
 
 def test_episodes_only_invalid_sibling_and_explicit_clear(space):
     s, w, h, m, add = space
+    # Legacy stored recent_digest claim regression: explicitly use standard mode.
+    with s.connect() as db:
+        db.execute("UPDATE workspaces SET holistic_mode='standard' WHERE id=?", (w,))
     u, v = add("我喜欢美术。", "英文交流用短句。")
     apply(space, claims=[claim("user_model", u, "喜欢美术", "偏爱美术"),
                          claim("relationship_model", v, "英文交流用短句", "英语用短句")])

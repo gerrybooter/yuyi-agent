@@ -715,6 +715,29 @@ class MemoryEngine:
             db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
         return self.get(workspace_id, memory_id)
 
+    @staticmethod
+    def _hours_gap(later_iso: str, earlier_iso: str) -> float:
+        later = datetime.fromisoformat(later_iso)
+        earlier = datetime.fromisoformat(earlier_iso)
+        if (later.tzinfo is None) != (earlier.tzinfo is None):
+            later = later.replace(tzinfo=None)
+            earlier = earlier.replace(tzinfo=None)
+        return (later - earlier).total_seconds() / 3600.0
+
+    @staticmethod
+    def _apply_confirm_formula(old_mem: dict, existing_independent_count: int) -> tuple[float, float, str]:
+        """复用既有强化公式（confirm_evidence 与后台复盘独立事件共用，不另造第二套公式）。"""
+        gain = 0.22 / (1 + existing_independent_count)
+        value = min(1.0, old_mem["strength"] + gain)
+        if old_mem.get("habit_mode") == "tentative":
+            value = max(CONFIRMED_HABIT_MIN_STRENGTH, value)
+            new_half_life = min(180.0, max(CONFIRMED_HABIT_MIN_HALF_LIFE_DAYS, old_mem["half_life_days"] * 2.5))
+            new_mode = "confirmed"
+        else:
+            new_half_life = min(180.0, old_mem["half_life_days"] * 1.2)
+            new_mode = old_mem.get("habit_mode", "")
+        return value, new_half_life, new_mode
+
     def upsert_holistic_episode(
         self,
         workspace_id: str,
@@ -724,22 +747,25 @@ class MemoryEngine:
         verified_quotes: list[dict],
         event_id: str = "",
         kind: str = "episode",
+        evidence_mode: str = "same_event",
         scope: str = "",
         importance: float = 0.55,
         topics: list[str] | None = None,
         at: str | None = None,
         connection=None,
     ) -> dict | None:
-        """由定期复盘将多条围绕同一事件的原话归并写入/更新为一张底层卡片。
+        """由定期复盘将原话归并写入/更新为底层卡片；显式标记 new_independent_event 且通过服务端防线时复用既有公式强化。
 
-        多条原话共享同一 event_id，仅首条标记为该事件锚点，绝不因拆成多句而误计为多次独立强化；
-        也不会覆盖用户已手动修改正文的卡片或突破拒绝黑名单。
+        - same_event（默认）：多条原话共享同一 event_id，不增加独立强化次数；不覆盖手改正文或突破拒绝黑名单。
+        - new_independent_event：仅当匹配已有卡、非复述、无消息重叠、event_id 独立且距上次独立事件 >=12 小时时，
+          复用 confirm_evidence 的保持强度与半衰期公式强化（多条原话同属该新事件只计 1 次独立证据）。
         """
         if not verified_quotes or not key.strip() or not content.strip():
             return None
         stamp = at or self.store.now(workspace_id)
         if kind not in {"episode", "fact", "habit"}:
             kind = "episode"
+        ev_mode = "new_independent_event" if evidence_mode == "new_independent_event" else "same_event"
         transaction = self.store.connect() if connection is None else nullcontext(connection)
         blocked = self.is_rejected_backflow(workspace_id, kind, key, content)
         if blocked:
@@ -762,7 +788,7 @@ class MemoryEngine:
                 return None
             evidence[mid] = quote
         rows = self.store.rows(
-            """SELECT id, content, created_at FROM messages
+            """SELECT id, content, created_at, session_id FROM messages
                WHERE workspace_id=? AND role='user' AND id IN (SELECT value FROM json_each(?))
                ORDER BY created_at, rowid""", (workspace_id, dumps(list(evidence))),
         )
@@ -821,44 +847,152 @@ class MemoryEngine:
 
             if existing:
                 memory_id = existing["id"]
-                if db.execute("""SELECT 1 FROM memory_changes WHERE memory_id=? AND action='user_edited'
-                                 AND json_type(after_json, '$.content')='text'""", (memory_id,)).fetchone():
-                    return None
+                is_user_edited = bool(db.execute(
+                    """SELECT 1 FROM memory_changes WHERE memory_id=? AND action='user_edited'
+                       AND json_type(after_json, '$.content')='text'""",
+                    (memory_id,),
+                ).fetchone())
                 sources = db.execute(
-                    "SELECT message_id, quote, event_id FROM memory_sources WHERE memory_id=?", (memory_id,),
+                    """SELECT s.id, s.message_id, s.quote, s.event_id, s.independent, m.created_at, m.session_id
+                       FROM memory_sources s JOIN messages m ON m.id=s.message_id
+                       WHERE s.memory_id=? AND m.workspace_id=?
+                       ORDER BY m.created_at ASC, m.rowid ASC""",
+                    (memory_id, workspace_id),
                 ).fetchall()
                 overlap = [s for s in sources if s["message_id"] in evidence]
                 if any(s["quote"].strip() != evidence[s["message_id"]] for s in overlap):
                     return None
-                if not overlap and not (event_id and any(s["event_id"] == ev_id for s in sources)):
-                    return None
-                added_count = 0
-                for q in ordered_quotes:
-                    added_count += db.execute(
-                        "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,0)",
-                        (uid(), memory_id, q["message_id"], q["quote"], ev_id),
-                    ).rowcount
-                if content != existing["content"] or key != existing["memory_key"] or added_count:
-                    db.execute(
-                        """UPDATE memories SET memory_key=?,content=?,scope=?,topics=?,updated_at=?,
-                               embedding_json=NULL,interaction_note='',emotion='',event_time=NULL
-                           WHERE id=? AND workspace_id=?""",
-                        (key, content, scope.strip()[:120] or existing["scope"], dumps(clean_topics),
-                         stamp, memory_id, workspace_id),
-                    )
-                    self.store.log(
-                        db, workspace_id, memory_id, "holistic_episode_merged",
-                        "原话核对后更新同一事件，不额外强化",
-                        {"content": existing["content"]},
-                        {"content": content[:240], "event_id": ev_id, "added_sources": added_count},
-                        stamp,
-                    )
-                    db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+
+                if ev_mode == "new_independent_event":
+                    # 重试/重复复盘同一消息或同一 event_id 绝不强化
+                    if overlap or any(s["event_id"] and s["event_id"] == ev_id for s in sources):
+                        row = db.execute("SELECT * FROM memories WHERE id=? AND workspace_id=?", (memory_id, workspace_id)).fetchone()
+                        return self._hydrate(dict(row), stamp)
+                    is_retelling = any(any(cue in row["content"] for cue in RETELLING_CUES) for row in rows)
+                    if is_retelling:
+                        added_count = 0
+                        for q in ordered_quotes:
+                            added_count += db.execute(
+                                "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,0)",
+                                (uid(), memory_id, q["message_id"], q["quote"], ev_id),
+                            ).rowcount
+                        if added_count:
+                            self.store.log(
+                                db, workspace_id, memory_id, "source_linked",
+                                "复述旧事不计为新的独立事件，仅补充来源不强化",
+                                None, {"event_id": ev_id, "added_sources": added_count}, stamp,
+                            )
+                        row = db.execute("SELECT * FROM memories WHERE id=? AND workspace_id=?", (memory_id, workspace_id)).fetchone()
+                        return self._hydrate(dict(row), stamp)
+                    confirmed = [s for s in sources if s["independent"]]
+                    if not confirmed and sources:
+                        first_src = sources[0]
+                        anchor_ev = first_src["event_id"] or f"auto:{first_src['session_id'][:8]}:{first_src['created_at'][:10]}"
+                        db.execute("UPDATE memory_sources SET independent=1, event_id=? WHERE id=?", (anchor_ev, first_src["id"]))
+                        self.store.log(
+                            db, workspace_id, memory_id, "evidence_confirmed",
+                            "为首条来源建立初始事件锚点（不增加强度）",
+                            {"strength": existing["base_strength"]},
+                            {"event_id": anchor_ev},
+                            stamp,
+                        )
+                        confirmed = [first_src]
+                    last_ind_at = max(s["created_at"] for s in confirmed) if confirmed else earliest_at
+                    elapsed_hours = self._hours_gap(earliest_at, last_ind_at)
+                    if not confirmed or elapsed_hours < INDEPENDENT_GAP_HOURS:
+                        added_count = 0
+                        for q in ordered_quotes:
+                            added_count += db.execute(
+                                "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,0)",
+                                (uid(), memory_id, q["message_id"], q["quote"], ev_id),
+                            ).rowcount
+                        if added_count:
+                            self.store.log(
+                                db, workspace_id, memory_id, "source_linked",
+                                "距上次独立事件不足 12 小时，仅补充来源不强化",
+                                None, {"event_id": ev_id, "elapsed_hours": round(elapsed_hours, 2), "added_sources": added_count}, stamp,
+                            )
+                        row = db.execute("SELECT * FROM memories WHERE id=? AND workspace_id=?", (memory_id, workspace_id)).fetchone()
+                        return self._hydrate(dict(row), stamp)
+                    # 通过全部服务端防线：插入新独立事件来源（首条 independent=1，其余同事件 independent=0）并复用 confirm_evidence 公式
+                    added_count = 0
+                    first_inserted = False
+                    for q in ordered_quotes:
+                        ind_flag = 1 if not first_inserted else 0
+                        rc = db.execute(
+                            "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,?)",
+                            (uid(), memory_id, q["message_id"], q["quote"], ev_id, ind_flag),
+                        ).rowcount
+                        if rc:
+                            added_count += rc
+                            first_inserted = True
+                    if added_count:
+                        old_mem = self._hydrate(dict(existing), stamp)
+                        value, new_half_life, new_mode = self._apply_confirm_formula(old_mem, len(confirmed))
+                        if is_user_edited:
+                            db.execute(
+                                """UPDATE memories SET base_strength=?, half_life_days=?, habit_mode=?,
+                                       strength_at=?, updated_at=?, status='active'
+                                   WHERE id=? AND workspace_id=?""",
+                                (value, new_half_life, new_mode, stamp, stamp, memory_id, workspace_id),
+                            )
+                        else:
+                            db.execute(
+                                """UPDATE memories SET content=?, scope=?, topics=?, embedding_json=NULL,
+                                       base_strength=?, half_life_days=?, habit_mode=?,
+                                       strength_at=?, updated_at=?, status='active'
+                                   WHERE id=? AND workspace_id=?""",
+                                (content, scope.strip()[:120] or existing["scope"], dumps(clean_topics),
+                                 value, new_half_life, new_mode, stamp, stamp, memory_id, workspace_id),
+                            )
+                        self.store.log(
+                            db, workspace_id, memory_id, "reinforced",
+                            "后台复盘确认新的独立经历；相同事件标识只计一次",
+                            {"strength": old_mem["strength"], "half_life_days": old_mem["half_life_days"], "habit_mode": old_mem.get("habit_mode", "")},
+                            {"strength": value, "half_life_days": new_half_life, "event_id": ev_id, "elapsed_hours": round(elapsed_hours, 2), "added_sources": added_count},
+                            stamp,
+                        )
+                        db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
+                else:
+                    if is_user_edited:
+                        return None
+                    if not overlap and not (event_id and any(s["event_id"] == ev_id for s in sources)):
+                        return None
+                    added_count = 0
+                    for q in ordered_quotes:
+                        added_count += db.execute(
+                            "INSERT OR IGNORE INTO memory_sources VALUES(?,?,?,?,?,0)",
+                            (uid(), memory_id, q["message_id"], q["quote"], ev_id),
+                        ).rowcount
+                    if content != existing["content"] or key != existing["memory_key"] or added_count:
+                        db.execute(
+                            """UPDATE memories SET memory_key=?,content=?,scope=?,topics=?,updated_at=?,
+                                   embedding_json=NULL,interaction_note='',emotion='',event_time=NULL
+                               WHERE id=? AND workspace_id=?""",
+                            (key, content, scope.strip()[:120] or existing["scope"], dumps(clean_topics),
+                             stamp, memory_id, workspace_id),
+                        )
+                        self.store.log(
+                            db, workspace_id, memory_id, "holistic_episode_merged",
+                            "原话核对后更新同一事件，不额外强化",
+                            {"content": existing["content"]},
+                            {"content": content[:240], "event_id": ev_id, "added_sources": added_count},
+                            stamp,
+                        )
+                        db.execute("UPDATE workspaces SET summary_dirty=1 WHERE id=?", (workspace_id,))
             else:
                 memory_id = uid()
-                initial = 0.35 + 0.65 * imp
-                half_life = 3 + 27 * imp
-                habit_mode = "explicit" if kind == "habit" else ""
+                if kind == "habit":
+                    has_explicit = any(any(word in r["content"] for word in EXPLICIT_HABIT_CUES) for r in rows)
+                    habit_mode = "explicit" if has_explicit else "tentative"
+                else:
+                    habit_mode = ""
+                if kind == "habit" and habit_mode == "tentative":
+                    initial = TENTATIVE_HABIT_STRENGTH
+                    half_life = TENTATIVE_HABIT_HALF_LIFE_DAYS
+                else:
+                    initial = 0.35 + 0.65 * imp
+                    half_life = 3 + 27 * imp
                 initial_str = strength({"base_strength": initial, "half_life_days": half_life, "strength_at": latest_at}, stamp)
                 initial_status = "archived" if initial_str < ARCHIVE_THRESHOLD else "active"
                 db.execute(
@@ -1735,15 +1869,7 @@ class MemoryEngine:
             db.execute("UPDATE memory_sources SET independent=1,event_id=? WHERE id=?", (event_id, source_id))
             # 第一条确认建立事件锚点；第二个不同事件起才强化。
             if count:
-                gain = 0.22 / (1 + count)
-                value = min(1.0, old["strength"] + gain)
-                if old.get("habit_mode") == "tentative":
-                    value = max(CONFIRMED_HABIT_MIN_STRENGTH, value)
-                    new_half_life = min(180.0, max(CONFIRMED_HABIT_MIN_HALF_LIFE_DAYS, old["half_life_days"] * 2.5))
-                    new_mode = "confirmed"
-                else:
-                    new_half_life = min(180.0, old["half_life_days"] * 1.2)
-                    new_mode = old.get("habit_mode", "")
+                value, new_half_life, new_mode = self._apply_confirm_formula(old, count)
                 db.execute("UPDATE memories SET base_strength=?,half_life_days=?,habit_mode=?,strength_at=?,updated_at=?,status='active' WHERE id=?",
                            (value, new_half_life, new_mode, at, at, memory_id))
                 action = "reinforced"

@@ -162,8 +162,7 @@ def test_api_proactive_gate_no_reply_throttle_and_speak_rewrite(tmp_path):
             "proactive_enabled": True,
             "json_mode": True,
         }).raise_for_status()
-        wid = client.get("/api/workspaces").json()[0]["id"]
-        sid = client.get(f"/api/workspaces/{wid}/sessions").json()[0]["id"]
+        wid, sid = create_space(client, strategy="lifecycle")
         send(client, wid, sid, "明天下午要交开题报告，好赶。").raise_for_status()
 
         client.post(f"/api/workspaces/{wid}/maintenance", json={"advance_days": 1}).raise_for_status()

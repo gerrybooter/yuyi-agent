@@ -189,12 +189,13 @@ class ChatService:
                     if workspace_id in self._holistic_status:
                         self._holistic_status[workspace_id]["state"] = "running"
                 with self.locks[workspace_id]:
+                    ws_now = self.store.workspace(workspace_id)
+                    write_mode = self.effective_holistic_mode(ws_now, cfg_copy)
                     prepared = self.holistic.prepare_review_inputs(workspace_id, self.memory)
                 if not prepared:
                     with self._holistic_meta_lock:
                         self._holistic_status[workspace_id]["state"] = "idle"
                     return
-                write_mode = str(cfg_copy.get("holistic_write_mode") or "standard")
                 output = self.provider.review_holistic(
                     workspace_id,
                     req_id,
@@ -276,8 +277,19 @@ class ChatService:
         thread.start()
         return "background"
 
+    @staticmethod
+    def effective_holistic_mode(workspace: dict, config_override: dict | None = None) -> str:
+        """统一读取空间生效的 holistic 写入模式：显式覆盖优先，其次按空间持久化字段（旧库默认 standard，新空间默认 candidate_b）。"""
+        if config_override and config_override.get("holistic_write_mode"):
+            return str(config_override["holistic_write_mode"])
+        if workspace.get("strategy") != "holistic":
+            return "standard"
+        mode = str(workspace.get("holistic_mode") or "").strip()
+        return mode if mode in {"standard", "no_stance", "candidate_a", "candidate_b"} else "standard"
+
     def workspace_config(self, workspace, override=None):
-        config = override or self.settings.snapshot()
+        config = dict(override) if override is not None else self.settings.snapshot()
+        config["holistic_write_mode"] = self.effective_holistic_mode(workspace, config)
         if workspace["demo_only"]:
             return {**config, "provider": "demo", "embedding_model": "", "digital_life_enabled": False,
                     "persona_mode": "v2_banter",
@@ -371,7 +383,7 @@ class ChatService:
         """
         workspace_id = workspace["id"]
         current_only = turn_policy == "current_only"
-        write_mode = str(config.get("holistic_write_mode") or "standard")
+        write_mode = self.effective_holistic_mode(workspace, config)
         warnings: list[str] = []
         changed: list[str] = []
         consolidated_ids: list[str] = []
@@ -903,7 +915,7 @@ class ChatService:
                     db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (payload.content[:24], session_id))
             current_only = turn_policy == "current_only"
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
-            write_mode = str(config.get("holistic_write_mode") or "standard")
+            write_mode = self.effective_holistic_mode(workspace, config)
             disable_stance = bool(
                 config.get("disable_stance_extract")
                 or (workspace["strategy"] == "holistic" and write_mode in {"no_stance", "candidate_a", "candidate_b"})
@@ -1314,6 +1326,7 @@ class ChatService:
                             workspace_id, payload.content, h_state, recent, lookup_info,
                             active_cards=active_cards, exclude_message_id=message_id,
                             history_mode=history_mode, forced_mention_policy=forced_mp,
+                            snapshot=holistic_turn_snap, write_mode=write_mode,
                         )
                         context = assembled["context"]
                         if clarification_notice:
@@ -1536,7 +1549,7 @@ class ChatService:
                 db.execute("UPDATE sessions SET title=? WHERE id=? AND title='新的聊天'", (user_text[:24], session_id))
 
             persona_mode = "v2_banter" if config.get("persona_mode") == "v2_direct" else config.get("persona_mode", "v2_banter")
-            write_mode = str(config.get("holistic_write_mode") or "standard")
+            write_mode = self.effective_holistic_mode(workspace, config)
             disable_stance = bool(
                 config.get("disable_stance_extract")
                 or (workspace["strategy"] == "holistic" and write_mode in {"no_stance", "candidate_a", "candidate_b"})
@@ -1915,7 +1928,7 @@ class ChatService:
             if workspace["strategy"] != "holistic":
                 raise ValueError("仅整体认识协同空间（holistic）支持四块复盘整理。")
             config = self.workspace_config(workspace, config_override)
-            write_mode = str(config.get("holistic_write_mode") or "standard")
+            write_mode = self.effective_holistic_mode(workspace, config)
             mode = self._schedule_holistic_review(
                 workspace_id, f"review:{uid()}", config, "manual" if force else "auto", sync=True,
             )
@@ -1930,7 +1943,10 @@ class ChatService:
             workspace = self.store.workspace(workspace_id)
             if workspace["strategy"] != "holistic":
                 raise ValueError("仅整体认识协同空间（holistic）支持移除整体认识依据。")
-            return self.holistic.exclude_evidence(workspace_id, message_id)
+            write_mode = self.effective_holistic_mode(workspace)
+            return self.holistic.exclude_evidence(
+                workspace_id, message_id, memory_engine=self.memory, write_mode=write_mode,
+            )
 
     def detail(self, workspace_id, memory_id):
         memory = self.memory.get(workspace_id, memory_id)
@@ -1942,13 +1958,15 @@ class ChatService:
         workspace = self.store.workspace(workspace_id)
         parts = ["# " + workspace["name"], "", "此文件是数据库的只读导出；修改文件不会写回应用。", ""]
         if workspace["strategy"] == "holistic":
-            h = self.holistic.get_state(workspace_id)
+            write_mode = self.effective_holistic_mode(workspace)
+            h = self.holistic.get_state(workspace_id, memory_engine=self.memory, write_mode=write_mode)
+            fourth_title = "### ④ 近况与进展" if write_mode == "candidate_b" else "### ④ 近期发生了什么"
             parts += [
                 "## 四块整体认识", "",
                 "### ① 我眼中的你", h["user_model"] or "（尚未复盘）", "",
                 "### ② 我们之间的关系", h["relationship_model"] or "（尚未复盘）", "",
                 "### ③ 我对自己的认识", h["self_model"] or "（尚未复盘）", "",
-                "### ④ 近期发生了什么", h["recent_digest"] or "（尚未复盘）", "",
+                fourth_title, h["recent_digest"] or "（尚未复盘）", "",
             ]
         parts += ["## 当前可用记忆", ""]
         for memory in self.memory.list(workspace_id):

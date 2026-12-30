@@ -36,7 +36,8 @@ class Store:
               id TEXT PRIMARY KEY, name TEXT NOT NULL, strategy TEXT NOT NULL,
               user_id TEXT NOT NULL, companion_id TEXT NOT NULL, created_at TEXT NOT NULL,
               clock_days REAL NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '',
-              summary_dirty INTEGER NOT NULL DEFAULT 1);
+              summary_dirty INTEGER NOT NULL DEFAULT 1,
+              holistic_mode TEXT NOT NULL DEFAULT 'standard');
             CREATE TABLE IF NOT EXISTS sessions (
               id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL REFERENCES workspaces(id),
               title TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -168,10 +169,13 @@ class Store:
               version INTEGER NOT NULL DEFAULT 0,
               updated_at TEXT NOT NULL);
             """)
-            if "profile_enabled" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
+            ws_columns = {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}
+            if "profile_enabled" not in ws_columns:
                 db.execute("ALTER TABLE workspaces ADD COLUMN profile_enabled INTEGER NOT NULL DEFAULT 1")
-            if "demo_only" not in {row["name"] for row in db.execute("PRAGMA table_info(workspaces)")}:
+            if "demo_only" not in ws_columns:
                 db.execute("ALTER TABLE workspaces ADD COLUMN demo_only INTEGER NOT NULL DEFAULT 0")
+            if "holistic_mode" not in ws_columns:
+                db.execute("ALTER TABLE workspaces ADD COLUMN holistic_mode TEXT NOT NULL DEFAULT 'standard'")
             # Keep the request and its effective history boundary even if generation
             # fails before a debug snapshot exists. NULL identifies pre-0.6.1 turns.
             turn_columns = {row["name"] for row in db.execute("PRAGMA table_info(turns)")}
@@ -234,12 +238,17 @@ class Store:
         days = self.workspace(workspace_id)["clock_days"]
         return (datetime.now(timezone.utc) + timedelta(days=days)).isoformat()
 
-    def create_workspace(self, name, strategy, *, demo_only=False):
+    def create_workspace(self, name, strategy, *, demo_only=False, holistic_mode=None):
+        if holistic_mode is None:
+            resolved_mode = "candidate_b" if strategy == "holistic" else "standard"
+        else:
+            mode_str = str(holistic_mode).strip()
+            resolved_mode = mode_str if (strategy == "holistic" and mode_str in {"standard", "no_stance", "candidate_a", "candidate_b"}) else "standard"
         item = dict(id=uid(), name=name, strategy=strategy, user_id=uid(), companion_id=uid(), created_at=utcnow())
         with self.connect() as db:
-            db.execute("""INSERT INTO workspaces(id,name,strategy,user_id,companion_id,created_at,demo_only)
-                          VALUES(:id,:name,:strategy,:user_id,:companion_id,:created_at,:demo_only)""",
-                       {**item, "demo_only": int(demo_only)})
+            db.execute("""INSERT INTO workspaces(id,name,strategy,user_id,companion_id,created_at,demo_only,holistic_mode)
+                          VALUES(:id,:name,:strategy,:user_id,:companion_id,:created_at,:demo_only,:holistic_mode)""",
+                       {**item, "demo_only": int(demo_only), "holistic_mode": resolved_mode})
         return self.workspace(item["id"])
 
     def create_session(self, workspace_id, title="新的聊天"):

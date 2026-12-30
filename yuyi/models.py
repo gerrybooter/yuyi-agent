@@ -96,11 +96,12 @@ class HolisticEvidenceItem(BaseModel):
 
 
 class HolisticEpisodeProposal(BaseModel):
-    """v0.6.0 跨多轮完整交流片段归并出的底层经历卡片提案：多条原话共享同一 event_id，不重复计为多次强化。"""
+    """v0.8.0 定期复盘整理出的底层经历卡片提案：支持同事件归并（same_event）与受控独立新事件强化（new_independent_event）。"""
     model_config = ConfigDict(extra="ignore")
     key: str = Field(min_length=1, max_length=100)
     event_id: str = Field(default="", max_length=100)
     kind: Literal["episode", "fact", "habit"] = "episode"
+    evidence_mode: Literal["same_event", "new_independent_event"] = "same_event"
     content: str = Field(min_length=1, max_length=600)
     scope: str = Field(default="", max_length=120)
     importance: float = Field(default=0.55, ge=0, le=1)

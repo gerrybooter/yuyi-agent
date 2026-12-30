@@ -90,7 +90,11 @@ def run_strategy(
         else SharedCappedProvider(settings, store, temp_dir / f"{strategy}-attempts.log", budget)
     )
     service = ChatService(store, provider, settings)
-    ws = store.create_workspace(f"eval-{strategy}", strategy)
+    ws = store.create_workspace(
+        f"eval-{strategy}",
+        strategy,
+        holistic_mode=("standard" if strategy == "holistic" else None),
+    )
     wid = ws["id"]
     origin = datetime(2026, 1, 1, 12, 0, 0)
     store.now = lambda space_id: (origin + timedelta(days=store.workspace(space_id)["clock_days"])).isoformat()
@@ -240,7 +244,7 @@ def _build_holistic_base(
         else SharedCappedProvider(settings, store, temp_dir / "ablation-build.log", budget)
     )
     service = ChatService(store, provider, settings)
-    ws = store.create_workspace("ablation-holistic", "holistic")
+    ws = store.create_workspace("ablation-holistic", "holistic", holistic_mode="standard")
     wid = ws["id"]
     origin = datetime(2026, 1, 1, 12, 0, 0)
     store.now = lambda space_id: (origin + timedelta(days=store.workspace(space_id)["clock_days"])).isoformat()

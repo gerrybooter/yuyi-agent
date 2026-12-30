@@ -399,7 +399,7 @@ def test_p1_candidate_b_dedup_final_loaded_budget_trim_same_source_and_view_cons
     assert asm2["context"].count("柚子蛋糕") == 1
 
     # === 场景 3（同源不同事实）：同一条原话含两件独立事实，第一栏只含其一 -> 动态第④栏去重前者、保留后者 ===
-    wid3 = store.create_workspace("p1_same_src", "holistic")["id"]
+    wid3 = store.create_workspace("p1_same_src", "holistic", holistic_mode="standard")["id"]
     sid3 = store.create_session(wid3, "窗")["id"]
     m_dual = uid()
     dual_text = "昨天去松林街吃了柚子蛋糕，另外我还买了一把新的木吉他准备学指弹。"

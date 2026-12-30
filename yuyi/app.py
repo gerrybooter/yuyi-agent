@@ -146,7 +146,7 @@ def create_app(data_dir=None, transport=None):
         with service.locks[wid]:
             ws = store.workspace(wid)
             cfg = service.workspace_config(ws)
-            write_mode = str(cfg.get("holistic_write_mode") or "standard")
+            write_mode = service.effective_holistic_mode(ws, cfg)
             status = service.holistic_review_status(wid)
             return {
                 **service.holistic.get_state(wid, memory_engine=service.memory, write_mode=write_mode),

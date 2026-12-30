@@ -1349,6 +1349,14 @@ class Provider:
                     if not isinstance(kind, str) or kind not in {"episode", "fact", "habit"}:
                         malformed_fields.append(f"episodes[{e_idx}].invalid_kind:{str(kind)[:24]}")
                         continue
+                    raw_ev_mode = item.get("evidence_mode")
+                    if raw_ev_mode is None or raw_ev_mode == "":
+                        ev_mode = "same_event"
+                    elif isinstance(raw_ev_mode, str) and raw_ev_mode.strip() in {"same_event", "new_independent_event"}:
+                        ev_mode = raw_ev_mode.strip()
+                    else:
+                        malformed_fields.append(f"episodes[{e_idx}].invalid_evidence_mode:{str(raw_ev_mode)[:24]}")
+                        continue
                     raw_quotes = item.get("quotes")
                     cleaned_quotes = []
                     malformed_q = 0
@@ -1390,6 +1398,7 @@ class Provider:
                         "key": key,
                         "event_id": str(item.get("event_id") or "").strip()[:100],
                         "kind": kind,
+                        "evidence_mode": ev_mode,
                         "content": content,
                         "scope": str(item.get("scope") or "").strip()[:120],
                         "importance": imp,

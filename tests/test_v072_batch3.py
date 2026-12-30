@@ -53,7 +53,7 @@ def _make_factory(handler):
 
 
 def test_v072_b3_version_is_072():
-    assert __version__ == "0.7.2"
+    assert __version__ == "0.8.0"
     assert cmp070.PROTOCOL_VERSION.startswith("v0.7.2")
 
 

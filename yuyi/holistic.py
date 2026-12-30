@@ -331,9 +331,10 @@ HOLISTIC_REVIEW_PROMPT = """你是长期对话伙伴「余忆」的跨轮定期�
   ],
   "episodes": [
     {
-      "key": "事件简短唯一标识（同一事件后续补充沿用同一 key）",
-      "event_id": "同一连续事件的分组ID（多句描述同一件事时共用，避免误计为多次独立印证）",
+      "key": "事件或习惯的简短唯一标识（同一事件补充或同一习惯再次独立出现时沿用同一 key）",
+      "event_id": "同一连续事件的分组ID（多句描述同一件事时共用；新的独立经历必须换用新 event_id）",
       "kind": "episode|fact|habit",
+      "evidence_mode": "same_event|new_independent_event（默认 same_event；仅当用户本人隔开时间再次独立经历或印证同一习惯时填 new_independent_event）",
       "content": "结合完整交流片段概括这件事的背景、转折与结果（不截取半句情绪下定论）",
       "scope": "适用情境（可留空）",
       "importance": 0.55,
@@ -348,7 +349,7 @@ HOLISTIC_REVIEW_PROMPT = """你是长期对话伙伴「余忆」的跨轮定期�
 严格规则（完整片段理解、增量安全不失忆、归属精准、去臆测、可溯源）：
 1. 【增量安全更新 + 严格 op 语义】每条既有认识都有稳定的 `claim_id`（见 `existing_holistic_claims`）。每条 `claims` 应明确写出 `op`（`add` 新增留空 ID、`update` 修改同栏既有 ID、`keep` 原文保留既有 ID、`retract` 撤回既有 ID）。未触及且仍有效的既有条目会自动保留；需要撤回旧条目时放入 `retract_claim_ids` 或用 `op="retract"`（撤回最高优先，同批不可重加复活）；确实需整栏重写才填入 `replace_sections`（必须提供该栏完整合法新条目，清空请用 `clear_sections`）。不要在 `user_model` 和 `recent_digest` 里重复写同一件事。
 2. 【允许维持不变与收尾要求】如果本批新增消息只是普通闲聊、不值得建卡或改认识，可直接输出 {"unchanged": true, "claims": [], "episodes": []}（若仅需补充经历卡也可只填 `episodes`）。绝不要为了填满四栏而强行拼凑。当输入中的 `review_control.must_finalize_all` 为 `true`（如手动整理/历史收尾/重建）时，必须在本批处理完全部消息，`pending_tail_message_ids` 必须为空数组 `[]`。
-3. 【跨多轮完整理解 + 片段成员与事实证据分离】把围绕同一件事的连续多轮问答合起来形成 1 条 `episodes`（共用同一个 `event_id`）：`message_ids` 记录该片段同会话内按时间有序、连续且成对的消息成员（可含助手回复以定位上下文）；`quotes` 只放属于该 `message_ids` 的 `role='user'` 原话作为事实证据（助手原话不能证明用户偏好）。若 `card_lifecycle_snapshot` 中已有同一事件或习惯的 `key`，直接沿用该 `key` 更新，避免重复建卡；仅对跨多轮合并或需补充完整背景的事件输出 `episodes`。
+3. 【完整片段整理 + 保留单句重要事实 + 受控独立强化】围绕同一件事的连续多轮问答合起来形成 1 条 `episodes`（共用同一个 `event_id`）；单句即已明确的重要事实、决定或待跟进事项（例如“今天刚提交了某项申请，在等通知”）同样应输出 1 条 `episodes`，避免因取消逐轮抽取而遗漏；纯寒暄闲聊可不建卡。`message_ids` 记录该片段同会话内按时间有序、连续且成对的消息成员（可含助手回复以定位上下文）；`quotes` 只放属于该 `message_ids` 的 `role='user'` 原话作为事实证据（助手原话不能证明用户偏好）。若 `card_lifecycle_snapshot` 中已有同一事件或习惯的 `key`：补充同一件事时保持 `evidence_mode="same_event"`（不强化）；仅当用户本人隔开时间再次独立经历或印证同一习惯（绝不是复述旧事、替他人询问或同一件事拆成多句）时，才可填 `evidence_mode="new_independent_event"` 并给出新的 `event_id`，由服务端按 12 小时独立间隔核验后再按既有规则强化。
 4. 【禁止猜测人口属性与未明说的动机】如果原话没有明确说明性别、年龄、职业或身份，**一律称“用户”或省略主语，绝不擅自写“他/她”**；绝不从简短发言脑补“自嘲/焦虑型性格”等未明说的心理动机或人格标签。
 5. 【逐条全量引文核验 + 完整主语与否定语境】每一条 claim 与每一条 episode 都必须附带 1～4 条真实存在的 quotes（message_id 与 quote 必须原封不动取自输入消息或 `existing_verified_evidence`）。服务端会全量核验每条引文与片段范围，任意一条不通过将整条丢弃。`user_model`、`relationship_model` 和 `episodes` 的 `quotes` 只能引用 `role='user'` 的消息，绝不把助手的发言当成用户事实。**带原话引文并不等于不会理解错**：引文必须完整包含该分句的主语、否定词与时间词（例如严禁只摘后半截而漏掉“我朋友/表弟/其实不是”），严禁把转述的他人偏好记成用户本人；同句出现两个人时必须明确区分各自归属；当用户明确改口时写清“以前……后来……”。按性质保守标注 `basis`：`user_quote`（几乎原话直述）、`model_summary`（余忆对原话的概括）、`assistant_view`（余忆自身观点或定位）、`inference`（综合多轮归纳或暂时推测）。
 6. 【保留强有力过程细节与两面证据】如果用户在同一领域既经历过挫败，也有具体解决问题的成功过程或反例，必须把有说服力的具体过程与两面证据并列保留在 `user_model` 中，并标注适用情境与不确定性（不要只留表面喜好变化而漏掉关键经历）；对未聊过的领域保持留白。
@@ -1268,6 +1269,15 @@ class HolisticEngine:
     def __init__(self, store):
         self.store = store
 
+    @staticmethod
+    def _resolve_write_mode(ws: dict, write_mode: str | None = None) -> str:
+        if write_mode:
+            return str(write_mode)
+        if ws.get("strategy") != "holistic":
+            return "standard"
+        mode = str(ws.get("holistic_mode") or "").strip()
+        return mode if mode in {"standard", "no_stance", "candidate_a", "candidate_b"} else "standard"
+
     def classify_user_control_intent(self, user_text: str, history_mode: str = "auto") -> dict:
         return classify_user_control_intent(user_text, history_mode)
 
@@ -2061,10 +2071,11 @@ class HolisticEngine:
         *,
         snapshot: dict | None = None,
         memory_engine=None,
-        write_mode: str = "standard",
+        write_mode: str | None = None,
         query: str = "",
     ) -> dict:
         ws = self.store.workspace(workspace_id)
+        write_mode = self._resolve_write_mode(ws, write_mode)
         row = self._ensure_row(workspace_id)
         try:
             evidence = json.loads(row["evidence_json"] or "[]")
@@ -2275,8 +2286,18 @@ class HolisticEngine:
                 (dumps(evidence), dumps(pending_tail), stamp, workspace_id),
             )
 
-    def exclude_evidence(self, workspace_id: str, message_id: str, *, connection=None, at: str | None = None) -> dict | None:
-        self.store.workspace(workspace_id)
+    def exclude_evidence(
+        self,
+        workspace_id: str,
+        message_id: str,
+        *,
+        connection=None,
+        at: str | None = None,
+        memory_engine=None,
+        write_mode: str | None = None,
+    ) -> dict | None:
+        ws = self.store.workspace(workspace_id)
+        resolved_mode = self._resolve_write_mode(ws, write_mode)
         if connection is not None:
             msg = connection.execute(
                 "SELECT id FROM messages WHERE id=? AND workspace_id=?",
@@ -2318,7 +2339,7 @@ class HolisticEngine:
                 (stamp, workspace_id, message_id),
             )
             self.mark_dirty(db, workspace_id, {message_id}, clear_stale=True, at=stamp)
-        return self.get_state(workspace_id)
+        return self.get_state(workspace_id, memory_engine=memory_engine, write_mode=resolved_mode)
 
     def bump_turn(self, workspace_id: str) -> None:
         self._ensure_row(workspace_id)
@@ -2582,19 +2603,20 @@ class HolisticEngine:
         reason: str = "auto",
         check_guard: bool = False,
         memory_engine=None,
-        write_mode: str = "standard",
+        write_mode: str | None = None,
     ) -> tuple[dict, list[str], str]:
         """对复盘输出按实时数据库消息做全量逐字核验（单条含残缺或假引文即整条丢弃），
         仅推进本批实际送给模型的消息游标，支持显式 unchanged 与多原话经历归并 episodes。
         返回 (state, warnings, outcome)，区分应用、过期和核验全失败。
         """
         warnings: list[str] = []
+        ws_row = self.store.one("SELECT * FROM workspaces WHERE id=?", (workspace_id,))
         if check_guard:
-            ws = self.store.one("SELECT id FROM workspaces WHERE id=?", (workspace_id,))
-            if not ws:
+            if not ws_row:
                 return {}, ["空间已删除，丢弃过期后台复盘结果。"], "discarded_stale"
             if self._snapshot_guard_token(workspace_id) != prepared["guard_token"]:
                 return self.get_state(workspace_id), ["后台复盘期间发生删除、重试或排除变更，已放弃过期结果并等待合并重算。"], "discarded_stale"
+        write_mode = self._resolve_write_mode(ws_row or {"strategy": "holistic", "holistic_mode": "standard"}, write_mode)
 
         state = prepared["state"]
         prior = prepared["prior"]
@@ -3371,7 +3393,10 @@ class HolisticEngine:
                 {"rejected_ops": claim_audit["rejected_ops"][:10]},
             )
 
-        has_verified_claims_input = any(fresh_claims_by_sec.values())
+        has_verified_claims_input = any(
+            v for k, v in fresh_claims_by_sec.items()
+            if not (write_mode == "candidate_b" and k == "recent_digest")
+        )
         if not output.unchanged and not (
             any_structured_mutation
             or updates
@@ -3443,7 +3468,9 @@ class HolisticEngine:
                 for ep, quotes, seg_mids in verified_episodes:
                     saved = memory_engine.upsert_holistic_episode(
                         workspace_id, key=ep.key, content=ep.content, verified_quotes=quotes,
-                        event_id=ep.event_id, kind=ep.kind, scope=ep.scope, importance=ep.importance,
+                        event_id=ep.event_id, kind=ep.kind,
+                        evidence_mode=getattr(ep, "evidence_mode", "same_event"),
+                        scope=ep.scope, importance=ep.importance,
                         topics=ep.topics, at=at, connection=db,
                     )
                     if saved:
@@ -3506,13 +3533,14 @@ class HolisticEngine:
         reason: str = "auto",
     ) -> tuple[dict, list[str], str]:
         """同步执行一次整体复盘整理，返回 (state, warnings, outcome)。"""
+        ws = self.store.workspace(workspace_id)
+        explicit_wm = (config or {}).get("holistic_write_mode")
+        write_mode = self._resolve_write_mode(ws, explicit_wm)
         prepared = self.prepare_review_inputs(
             workspace_id, memory_engine, exclude_message_id=exclude_message_id,
         )
         if not prepared:
-            write_mode = str((config or {}).get("holistic_write_mode") or "standard")
             return self.get_state(workspace_id, memory_engine=memory_engine, write_mode=write_mode), [], "applied"
-        write_mode = str((config or {}).get("holistic_write_mode") or "standard")
         output = provider.review_holistic(
             workspace_id,
             request_id,
@@ -4026,9 +4054,11 @@ class HolisticEngine:
         history_mode: str = "auto",
         forced_mention_policy: str | None = None,
         snapshot: dict | None = None,
-        write_mode: str = "standard",
+        write_mode: str | None = None,
     ) -> dict:
         """在 10,000 字符记忆背景预算内拼装上下文；明确拒绝优先，正常对话把语义判断交给模型。"""
+        ws = self.store.workspace(workspace_id)
+        write_mode = self._resolve_write_mode(ws, write_mode)
         q_str = query or ""
         policy, policy_source = resolve_past_policy(q_str, history_mode)
         no_past_context = policy == "current_only"

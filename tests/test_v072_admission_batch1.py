@@ -309,7 +309,7 @@ def test_a1_only_variant_a_fails_keeps_variant_b_eligible_and_stance_auto_review
             return httpx.Response(200, json=_chat_json(json.dumps({"stances": []})))
         return httpx.Response(200, json=_chat_json("嗯，我在听呢。"))
     svc = ChatService(store, Provider(settings, store, transport=httpx.MockTransport(handler_chat_ext_fail)), settings)
-    wid = store.create_workspace("chat", "holistic")["id"]
+    wid = store.create_workspace("chat", "holistic", holistic_mode="standard")["id"]
     sid = store.create_session(wid, "s1")["id"]
     res = svc.chat(wid, sid, ChatInput(content="今天散步看到很多银杏叶。", request_id=uid()), config_override=_mock_cfg())
     assert res["message"]["content"] == "嗯，我在听呢。"

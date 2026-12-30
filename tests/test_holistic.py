@@ -134,10 +134,11 @@ def test_holistic_session_deletion_blocks_backflow(client):
 
 
 def test_holistic_retracted_and_superseded_cards_cannot_leak_via_lookup(client):
-    ws = client.post("/api/workspaces", json={"name": "撤回与替代测试", "strategy": "holistic"}).raise_for_status().json()
+    # Legacy standard-mode regression: tests immediate foreground card creation + retract isolation.
+    ws = client.app.state.store.create_workspace("撤回与替代测试", "holistic", holistic_mode="standard")
     wid = ws["id"]
+    sid1 = client.app.state.store.create_session(wid)["id"]
     root = f"/api/workspaces/{wid}"
-    sid1 = client.get(f"{root}/sessions").json()[0]["id"]
     send(client, root, sid1, "上次去星砂影院看了场午夜电影，印象特别深。")
     client.post(f"{root}/maintenance", json={"advance_days": 20}).raise_for_status()
 
@@ -801,7 +802,7 @@ def test_codex_e_malformed_quote_missing_message_id_rejects_claim_and_keeps_vali
 
     store = Store(tmp_path / "e.sqlite3")
     cfg = dict(provider="api", model="offline-stub", persona_mode="v2_banter")
-    w = store.create_workspace("畸形引文拦截", "holistic")["id"]
+    w = store.create_workspace("畸形引文拦截", "holistic", holistic_mode="standard")["id"]
     sid = store.create_session(w)["id"]
 
     class SeedProvider(Provider):
