@@ -66,6 +66,7 @@ def _make_mock_transport(captured_http: list[dict], *, reply_text: str = "好的
         "我忘了带钥匙。",
         "先不想提面试。",
         "你记错了，我家猫叫米粒。",
+        "这份结论有什么证据支持？能排除其他解释吗？",
     ],
 )
 def test_p03_recall_and_counterexamples_never_exclude_or_retract(tmp_path: Path, mode: str, provider_kind: str, utterance: str):
