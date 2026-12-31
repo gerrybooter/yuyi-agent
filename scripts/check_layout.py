@@ -153,6 +153,12 @@ def check_interactions(page):
     page.wait_for_function("() => document.querySelector('#profileReason').textContent.includes('只读补查')")
     click('#lessonAction[data-step="holistic"]')
     page.wait_for_function("() => document.querySelectorAll('.holistic-card').length === 4")
+    colors = page.locator(".holistic-card").evaluate_all(
+        "els => els.map(el => getComputedStyle(el).backgroundColor)"
+    )
+    assert len(set(colors)) == 1, colors
+    assert page.locator(".claim-scope").first.is_visible()
+    assert page.evaluate("halfLifeLabel(4 / 24, 0)") == "4小时"
     page.wait_for_selector(".claim-evidence-details summary")
     page.locator(".claim-evidence-details summary").first.click()
     page.wait_for_selector(".claim-quote-row")

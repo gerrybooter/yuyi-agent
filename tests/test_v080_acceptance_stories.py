@@ -55,8 +55,12 @@ def _send(client: TestClient, wid: str, sid: str, content: str, *, history_mode:
 def test_story1_fresh_install_cross_session_restart_and_legacy_isolation(tmp_path: Path):
     req_stages: list[str] = []
 
+    sent_dialogue = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if "跨轮定期复盘整理模块" not in body["messages"][0]["content"]:
+            sent_dialogue[:] = [m["content"] for m in body["messages"][1:-1]]
         sys_msg = body["messages"][0]["content"]
         if "跨轮定期复盘整理模块" in sys_msg:
             req_stages.append("holistic_review")
@@ -113,7 +117,7 @@ def test_story1_fresh_install_cross_session_restart_and_legacy_isolation(tmp_pat
         req_stages.append("reply")
         return httpx.Response(200, json=_chat_json("挺清楚的，先按主线把作品集搭起来。"))
 
-    assert __version__ == "0.8.0"
+    assert __version__ == "0.9.0"
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
         _configure_mock_api(client)
         ws = client.get("/api/workspaces").json()[0]
@@ -133,8 +137,9 @@ def test_story1_fresh_install_cross_session_restart_and_legacy_isolation(tmp_pat
         req_stages.clear()
         r2 = _send(client, wid, sid2, "下午接着把排版调一下。")
         assert req_stages == ["reply"]
-        assert "cross_recent_verbatim" in r2["debug"]["holistic"]["used_sections"]
-        assert "个人作品集" in r2["debug"]["memory_context"]
+        assert r2["debug"]["holistic"]["working_memory"]["cross_turns"] == 1
+        assert "个人作品集" in "".join(sent_dialogue)
+        assert "个人作品集" not in r2["debug"]["memory_context"]
 
         # 手动整理后：第④栏动态展示「近况与进展」（含「还在跟进的事」，且同一件事不重复出现在「最近发生」）
         req_stages.clear()
@@ -331,8 +336,12 @@ def test_story2_roommate_boardgame_merge_and_later_personal_reinforcement(tmp_pa
 def test_story3_hotpot_two_applications_90days_updates_and_isolation(tmp_path: Path):
     step = {"phase": "day0"}
 
+    sent_dialogue = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if "跨轮定期复盘整理模块" not in body["messages"][0]["content"]:
+            sent_dialogue[:] = [m["content"] for m in body["messages"][1:-1]]
         sys_msg = body["messages"][0]["content"]
         if "跨轮定期复盘整理模块" in sys_msg:
             payload = json.loads(body["messages"][-1]["content"])
@@ -573,7 +582,7 @@ def test_story3_hotpot_two_applications_90days_updates_and_isolation(tmp_path: P
         sid95b = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "第 95 天复盘前追问"}).raise_for_status().json()["id"]
         r_pre_rev = _send(client, wid, sid95b, "青岚申请现在尘埃落定了吧？")
         ctx_pre = r_pre_rev["debug"]["memory_context"]
-        assert "通过录取" in ctx_pre
+        assert "通过录取" in "".join(sent_dialogue)
         assert "仍在等后续结果" not in ctx_pre  # 旧进展已被未复盘最新原话压过
 
         # 复盘后：青岚退出未完列表并保留通过事实，共 3 张不同 event_id 经历卡；青川仍在跟进
@@ -1043,8 +1052,12 @@ def test_v080_same_turn_resolution_and_question_vs_statement_pair(tmp_path: Path
 
 def test_hot_cross_session_continuity_30min_window_and_boundaries(tmp_path: Path):
     """v0.8.0 热修回归：已过复盘游标但未建卡（或未入④）的近期跨窗对话，在 30 分钟内自动热衔接，超 30 分钟/受控/撤回/已覆盖时不注入。"""
+    sent_dialogue = []
+
     def handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
+        if "跨轮定期复盘整理模块" not in body["messages"][0]["content"]:
+            sent_dialogue[:] = [m["content"] for m in body["messages"][1:-1]]
         sys_msg = body["messages"][0]["content"]
         if "跨轮定期复盘整理模块" in sys_msg:
             payload = json.loads(body["messages"][-1]["content"])
@@ -1083,31 +1096,30 @@ def test_hot_cross_session_continuity_30min_window_and_boundaries(tmp_path: Path
         # 触发整理：克苏鲁进了④，肉山被当闲聊跳过建卡，但游标已推进过肉山
         client.post(f"/api/workspaces/{wid}/holistic/review", json={"force": True}).raise_for_status()
 
-        # 1) 立刻开新窗口追问（30 分钟内）：肉山通过 30 分钟热衔接进入上下文，且克苏鲁不重复进入热衔接
+        # 1) 立刻开新窗口追问（30 分钟内）：肉山通过 工作记忆进入上下文，两段经历均不重复注入
         sid2 = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "新窗口追问"}).raise_for_status().json()["id"]
         r_recall = _send(client, wid, sid2, "余忆，你还记得我们刚才聊了什么吗？")
         ctx_hot = r_recall["debug"]["memory_context"]
-        assert "hot_cross_session" in r_recall["debug"]["holistic"]["used_sections"]
-        assert "刚刚在其他窗口聊过（30分钟内热衔接）" in ctx_hot
-        assert "肉山" in ctx_hot
-        assert "克苏鲁" in ctx_hot
-        # 克苏鲁已被 ④ 覆盖，不得重复塞进热衔接区
-        hot_part = ctx_hot.split("刚刚在其他窗口聊过（30分钟内热衔接）", 1)[1]
-        assert "肉山" in hot_part
-        assert "克苏鲁" not in hot_part
+        assert r_recall["debug"]["holistic"]["working_memory"]["cross_turns"] == 2
+        assert "肉山" in "".join(sent_dialogue)
+        assert "克苏鲁" in "".join(sent_dialogue)
+        assert "肉山" not in ctx_hot and "克苏鲁" not in ctx_hot
 
         # 2) 不提往事 / 仅当前轮 / 寒暄 严格遵守边界，不注入热衔接
         r_no_past = _send(client, wid, sid2, "随便聊聊别的", history_mode="no_past_mention")
         assert "hot_cross_session" not in r_no_past["debug"]["holistic"]["used_sections"]
         assert "肉山" not in r_no_past["debug"]["memory_context"]
+        assert "肉山" not in "".join(sent_dialogue)
 
         r_cur_only = _send(client, wid, sid2, "只看这句", history_mode="current_only")
         assert "肉山" not in r_cur_only["debug"]["memory_context"]
+        assert "肉山" not in "".join(sent_dialogue)
 
         sid_hi = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "寒暄窗"}).raise_for_status().json()["id"]
         r_hi = _send(client, wid, sid_hi, "你好")
         assert "hot_cross_session" not in r_hi["debug"]["holistic"]["used_sections"]
         assert "肉山" not in r_hi["debug"]["memory_context"]
+        assert "肉山" not in "".join(sent_dialogue)
 
         # 3) 超过 30 分钟后（把时间拨回 45 分钟前）：热衔接自动退场
         past_iso = (datetime.fromisoformat(app_store.now(wid)) - timedelta(minutes=45)).isoformat()
@@ -1117,6 +1129,7 @@ def test_hot_cross_session_continuity_30min_window_and_boundaries(tmp_path: Path
         r_late = _send(client, wid, sid3, "今天下午做什么好？")
         assert "hot_cross_session" not in r_late["debug"]["holistic"]["used_sections"]
         assert "肉山" not in r_late["debug"]["memory_context"]
+        assert "肉山" not in "".join(sent_dialogue)
 
         # 4) 拨回 5 分钟内后显式排除该原话：即使在 30 分钟内也绝不再漏出
         recent_iso = (datetime.fromisoformat(app_store.now(wid)) - timedelta(minutes=5)).isoformat()
@@ -1126,4 +1139,5 @@ def test_hot_cross_session_continuity_30min_window_and_boundaries(tmp_path: Path
         sid4 = client.post(f"/api/workspaces/{wid}/sessions", json={"title": "排除后"}).raise_for_status().json()["id"]
         r_excl = _send(client, wid, sid4, "还记得刚才聊的吗？")
         assert "肉山" not in r_excl["debug"]["memory_context"]
+        assert "肉山" not in "".join(sent_dialogue)
         client.app.state.service.wait_holistic_review(wid)

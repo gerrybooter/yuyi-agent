@@ -1503,7 +1503,7 @@ input, select, textarea {
 .profile-columns { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(195px,100%),1fr)); gap: 10px; }
 .profile-columns:not(:empty) { margin-top: 17px; }
 .profile-column { padding: 14px 16px; border-radius: 13px; background: var(--bg-sidebar); }
-.profile-column:first-child { background: var(--accent-soft); }
+.profile-column:first-child:not(.holistic-card) { background: var(--accent-soft); }
 .profile-column h4 { margin: 0 0 8px; font-size: 14px; }
 .profile-column p, .profile-reason { margin: 5px 0; font-size: 13px; line-height: 1.72; color: var(--ink-secondary); overflow-wrap: anywhere; }
 .profile-column small { color: var(--accent); font-size: 11px; display: block; margin-top: 9px; }
@@ -2446,6 +2446,18 @@ dialog .checkbox-label input {
   color: var(--ink-muted);
   margin-left: auto;
 }
+
+.holistic-claim-meta small { margin-top: 0; color: var(--ink-muted); }
+
+.holistic-claim-meta .claim-scope, .holistic-card .recent-hint {
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.holistic-card .recent-hint { margin: 0 0 10px; }
 
 .holistic-claim-text {
   margin: 0;

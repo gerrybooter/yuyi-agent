@@ -115,7 +115,7 @@ def v2_base_prompt(
 def dialogue_messages(system_content: str, recent: list[dict], text: str) -> list[dict]:
     return [
         {"role": "system", "content": system_content},
-        *[{"role": item["role"], "content": item["content"]} for item in recent[-12:]],
+        *[{"role": item["role"], "content": item["content"]} for item in recent],
         {"role": "user", "content": text},
     ]
 

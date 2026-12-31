@@ -750,6 +750,7 @@ class MemoryEngine:
         evidence_mode: str = "same_event",
         scope: str = "",
         importance: float = 0.55,
+        casual_decay: bool = False,
         topics: list[str] | None = None,
         at: str | None = None,
         connection=None,
@@ -993,6 +994,9 @@ class MemoryEngine:
                 else:
                     initial = 0.35 + 0.65 * imp
                     half_life = 3 + 27 * imp
+                # 仅新版、无持续事项的低价值新经历。保留原话，归档后可按需翻查。
+                if casual_decay and kind == "episode" and imp <= 0.25:
+                    half_life = (1 + 20 * imp) / 24
                 initial_str = strength({"base_strength": initial, "half_life_days": half_life, "strength_at": latest_at}, stamp)
                 initial_status = "archived" if initial_str < ARCHIVE_THRESHOLD else "active"
                 db.execute(

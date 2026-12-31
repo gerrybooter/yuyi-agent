@@ -4,7 +4,7 @@
 
 **When should a conversational agent bring up an old memory?** A person working late may just want to vent. If they ask about a lunch they mentioned last month, the original words matter. Yuyi lets you inspect the information the model received in each case.
 
-A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.8.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine. New users and new ordinary `holistic` workspaces default to the finalized **`v0.8.0` mainline** (single foreground reply on ordinary turns, periodic whole-exchange review, ongoing life threads, and a dynamically generated 4th section **Recent & Ongoing**); existing legacy spaces (`standard`, `lifecycle`, `summary`, `none`) remain untouched and switchable without silent migration.
+A single-user research prototype built with Python, FastAPI, SQLite and vanilla JavaScript. Version 0.9.0 supports Chinese, English and Japanese interfaces. The mascot and minimal layouts share the same memory engine. New users and new ordinary `holistic` workspaces default to the **`v0.9.0` mainline** (single foreground reply on ordinary turns, periodic whole-exchange review, ongoing life threads, and a dynamically generated 4th section **Recent & Ongoing**); existing legacy spaces (`standard`, `lifecycle`, `summary`, `none`) remain untouched and switchable without silent migration.
 
 ![Yuyi in English, with synthetic chat titles](assets/chat-preview.png)
 
@@ -30,7 +30,7 @@ Offline demos use fixed local rules (explicitly labeled in replies and incurring
 
 | Workspace | Cross-session behavior |
 | --- | --- |
-| `holistic` | *(v0.6.0 default)* Periodically reviews multi-turn conversations into 4 evolving understanding blocks and multi-quote episode cards (backed by decay/archiving) within a 10,000-character memory-context budget, using model-driven semantic judgment and controlled read-only lookup (native tool calling with automatic JSON fallback). |
+| `holistic` | *(v0.9.0 default)* Periodically reviews multi-turn conversations into 4 evolving understanding blocks and multi-quote episode cards (backed by decay/archiving) within a 10,000-character memory-context budget, using model-driven semantic judgment and controlled read-only lookup (native tool calling with automatic JSON fallback). |
 | `lifecycle` | *(Frozen research control)* Extract source-linked cards, decay strength, consolidate related episodes, optionally derive bounded cross-topic cues, and select context within 6,000 UTF-8 bytes. |
 | `summary` | *(Research control)* Rebuild a bounded rolling summary from current candidates when they change. No time-based archiving. |
 | `none` | *(Research control)* Keep the recent window of this conversation only. |
@@ -39,6 +39,15 @@ Offline demos use fixed local rules (explicitly labeled in replies and incurring
 - Ordinary items start at strength `0.35 + 0.65 × importance`, with half-life `3 + 27 × importance` days. An item below `0.18` is archived at maintenance (for example, an unreinforced `importance = 0.9` item starts at `0.935` with a `27.3`-day half-life and crosses `0.18` around day 65; day 90 is used in demos as a clear checkpoint). Between `0.18` and `0.45`, routine access to single episodes in `lifecycle` passes a seeded probability check. Explicit recall bypasses that check and may retrieve archived records.
 - Repeated retrieval never strengthens an item. Multiple quotes describing the same multi-turn episode share one `event_id` and count as a single experience rather than repeated reinforcement. Automatic reinforcement requires a new independent source spaced at least 12 hours apart.
 - Deleting a card leaves the original conversation and historical debug snapshots while recording a backflow blocklist entry. Archiving retains the record for explicit lookup. Deleting a session removes that conversation locally and invalidates derived notes/impressions; it does not erase copies in other conversations, exports, backups, or third-party provider logs.
+
+### What changed in 0.9.0
+
+In a mainline workspace, switch chats after several turns and ask what you were just discussing. The developer view reports how many turns came from other chats and how many events lacked a strong cue.
+
+- Recent dialogue has a separate budget of 10 complete exchanges, 6,000 characters and 30 minutes. The window contracts over time and on explicit topic changes. Review completion does not clear it.
+- Review may skip routine exchanges and keep concise shared experiences. New episodes with importance p ≤ 0.25 and no linked ongoing thread use a half-life of 1 + 20p hours. Existing cards keep their stored parameters.
+- Section 4 is an overview. Reply selection considers cues, retention, short-term accessibility (five-minute half-life) and duplicate evidence within 1,000 characters. Targeted recall can include up to two follow-up user messages from the same chat within five minutes.
+- New behavioral generalizations are checked against self-reports and evidence across time. The thresholds and language heuristics are provisional. Run `python -m pytest tests/test_v090.py` for synthetic checks.
 
 ### What changed in 0.8.0
 

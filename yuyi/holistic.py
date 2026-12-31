@@ -19,6 +19,7 @@ import json
 import re
 
 from .memory import (
+    RETELLING_CUES,
     STANCE_FILLER_BIGRAMS,
     cosine_similarity,
     is_explicit_recall_query,
@@ -58,6 +59,10 @@ FINALIZE_REVIEW_REASONS = frozenset({"manual", "history_end", "exclude_rebuild",
 UNREVIEWED_CARDLESS_FRESH_DAYS = 14.0
 UNREVIEWED_ACTIVE_MAX_DAYS = 30.0
 ONGOING_THREAD_FRESH_DAYS = 21.0
+WORKING_TURNS = 10
+WORKING_CHARS = 6000
+WORKING_MINUTES = 30
+# 旧版整体认识与对照策略沿用旧窗口规则。
 HOT_CROSS_SESSION_MINUTES = 30.0
 HOT_CROSS_SESSION_MAX_MESSAGES = 4
 HOT_CROSS_SESSION_MAX_CHARS = 900
@@ -436,6 +441,14 @@ CANDIDATE_A_REVIEW_APPENDIX = """
 
 CANDIDATE_B_REVIEW_APPENDIX = """
 
+【v0.9.0 选择经历和认识，优先于通用示例】
+- 近期问答已有独立工作记忆。请问自己“过些天要接着聊，什么值得记住？”一次普通问答、纯寒暄、问刚才聊过什么、纠正漏答通常不建卡、不写画像。没有值得留下的内容时必须返回 unchanged=true，仍按规则处理尾段。
+- 闲聊也可能值得记，特别是共同梗、昵称、一起度过的重要时刻、用户明确在意的事。一次随性的玩笑或游戏讨论确有共同经历价值才用 episode，importance 0.05–0.25；一般有意义的经历 0.35–0.65；重要决定、待跟进事项或明确要求记住的事 0.7–1。按未来价值打分，不按消息长度、轮数或示例分数。不要遗漏单句重要事实。
+- 每件事一句自然简短的概括，通常 20–55 个汉字，留住缘由、关键对象和有意义的结果或感受。不要写逐轮会议纪要。省略“助理回应、余忆追问、我们聊起”等无新增信息的过程，不复述助手的知识解答；共同约定或共同创造的内容可以保留。细节关键词放 topics，保留原话证据；同一件事同窗连续追问合并。
+- 相同兴趣下不同日期发生的不同事件各用新的 episode key 和 event_id。仅在同一事件继续补充、或同一习惯本身得到再次印证时复用 key。综合印象只写跨事件的共同点，日期、单次细节和助手追问留在依据里。
+- related_episode_quotes 是先前经历中已核验的原话，可与本批新的用户原话共同支持①②，不能单独引用，不能拿来建新经历或提醒。核对是否真是独立经历，同一件事的回顾不算。没有充分依据就不写。
+- ①②不记录当次行为流水账。一次点单、同一段连续追问、跨窗复述或记忆测试都不推断稳定偏好、相处模式，即使标为 inference 也不行。只有用户明确自述、提出持续约定，或多次独立经历有跨时段的原话依据，才可归纳习惯。事件、印象都可留空。不要因本批没有新证据删除已核验的旧认识。
+
 【v0.8.0 主线补充规则：第④栏「近况与进展」动态生成】
 - 本模式下第④栏「近况与进展」将在读取时直接由有效事件（`episodes`）和长期事项进展（`threads`）动态拼装为「还在跟进的事」与「最近发生」两个小节，请勿输出 `section="recent_digest"` 的 `claims`，也不要填写旧版 `recent_digest` 自由文本；只需专注维护 ①`user_model`、②`relationship_model`、③`self_model`、`episodes`、`threads` 与按需 `reminders`。"""
 
@@ -603,6 +616,31 @@ def _quote_drops_clause_context(full_text: str, quote: str) -> bool:
         if m.group(0).lower() not in q.lower():
             return True
     return False
+
+
+def _premature_impression(text: str, quotes: list[dict], originals: dict[str, str]) -> bool:
+    """只限制把一次互动概括成稳定模式，不阻止描述有具体依据的当次事件。"""
+    generalization = re.search(
+        r"习惯|经常|总是|常常|喜欢|偏好|倾向|爱好|乐于|热衷|有时会|通常|往往|会(?:主动|在|抽查|考|找|拉|让|请|问|用|把|拿|要求|向|与|和|通过|对)|"
+        r"\b(?:often|usually|likes?|prefers?|tends? to)\b|よく|好む|好き", text, re.I,
+    )
+    if not generalization and not re.search(r"抽查|考验记忆|测试记忆|默契|相处模式", text):
+        return False
+    direct = re.compile(
+        r"我(?:平时|一直|一般|通常|经常|习惯|总是|喜欢|更喜欢|爱好|偏好|不喜欢|讨厌|希望)|"
+        r"以后|今后|请记住|记住我|叫我|我们约好|每次都|别再|不要再|直接指出|别说教|"
+        r"(?:以前|平时|一直|我[^。？?！!]{0,12})(?:喜欢|偏好|习惯|更爱)|"
+        r"\bI (?:like|prefer|usually|often|always)\b|これから|好きです", re.I,
+    )
+    if any(direct.search(originals.get(q["message_id"], q["quote"])) for q in quotes):
+        return False
+    # 同句复引、同一时段连续追问和换窗不能增加证据次数。
+    quotes = [q for q in quotes if not any(cue in originals.get(q["message_id"], "") for cue in RETELLING_CUES)]
+    return not any(
+        a["message_id"] != b["message_id"] and normalized(a["quote"]) != normalized(b["quote"])
+        and abs(_hours_between(a["created_at"], b["created_at"])) >= 12
+        for i, a in enumerate(quotes) for b in quotes[:i]
+    )
 
 
 def _infer_claim_basis(
@@ -1155,6 +1193,13 @@ def demo_review_holistic(
                 continue
             h = hashlib.sha256(first_u["id"].encode("utf-8")).hexdigest()[:12]
             seg_joined = "；".join(m["content"].strip()[:110] for m in seg_user_msgs[:3])
+            if write_mode == "candidate_b" and all(
+                is_minimal_greeting(m["content"]) or re.fullmatch(
+                    r"(?:你)?(?:还)?记得(?:我们)?刚(?:才|刚)(?:都)?聊(?:过|了)?什么(?:吗)?[?？。!！]*",
+                    m["content"].strip(),
+                ) for m in seg_user_msgs
+            ):
+                continue
             third_party = bool(_THIRD_PARTY_ATTR_RE.search(seg_joined))
             resolved_hit = _has_declarative_outcome(seg_joined, _RESOLVED_OUTCOME_RE)
             ongoing_wait = bool(_ONGOING_WAIT_RE.search(seg_joined)) and not resolved_hit
@@ -1252,7 +1297,7 @@ def demo_review_holistic(
                 )
         user_msgs = [m for m in completed_msgs if m["role"] == "user"]
         asst_msgs = [m for m in completed_msgs if m["role"] == "assistant"]
-        if not user_msgs:
+        if not user_msgs or (write_mode == "candidate_b" and not episodes):
             return HolisticReviewOutput(
                 unchanged=not bool(pending_tail_ids),
                 pending_tail_message_ids=pending_tail_ids,
@@ -1292,14 +1337,14 @@ def demo_review_holistic(
         add_claim(
             "user_model",
             "经常追问结论依据、前提假设与反例，注重前后逻辑是否自洽。",
-            [rigorous[-1]],
+            rigorous[-3:],
             scope="思考与讨论",
         )
     if intuitive:
         add_claim(
             "user_model",
             "理解新概念时偏好具体实例与直观画面，不太喜欢空泛术语。",
-            [intuitive[-1]],
+            intuitive[-3:],
             scope="理解方式",
         )
     if tired_or_stuck and engaged_or_driven:
@@ -1365,7 +1410,7 @@ def demo_review_holistic(
         add_claim(
             "relationship_model",
             f"已经跨时段交流了 {len(user_msgs)} 轮，交流中对方愿意追问细节和不同角度，适合直接给出有根据的看法而非客套附和。",
-            [rigorous[0]],
+            rigorous[:3],
         )
     else:
         add_claim(
@@ -1751,6 +1796,65 @@ class HolisticEngine:
                 return False
             return age_days <= UNREVIEWED_ACTIVE_MAX_DAYS
         return age_days <= UNREVIEWED_CARDLESS_FRESH_DAYS
+
+    def _suppressed_sources(self, workspace_id: str) -> set[str]:
+        rows = self.store.rows(
+            "SELECT after_json FROM memory_changes WHERE workspace_id=? AND action='holistic_reviewed'",
+            (workspace_id,),
+        )
+        ids = set()
+        for row in rows:
+            try:
+                audit = (json.loads(row["after_json"] or "{}").get("claim_audit") or {})
+                ids.update(mid for mid in audit.get("suppressed_message_ids") or [] if isinstance(mid, str))
+            except ValueError:
+                continue
+        return ids
+
+    def working_dialogue(self, workspace_id: str, query: str, current_id: str, *,
+                         snapshot: dict, history_mode: str = "auto") -> list[dict]:
+        """同一空间内按共同时间线读取完整问答。与复盘游标、是否建卡、当前窗口无关。"""
+        if past_policy(query, history_mode) != "normal" or is_minimal_greeting(query):
+            return []
+        recall = bool(re.search(r"刚才|刚刚|刚聊|刚说|前面聊|just now|さっき", query, re.I))
+        if _TOPIC_SWITCH_RE.match(query.strip()) and not recall:
+            return []
+        cutoff = self.store.context_cutoff(workspace_id)
+        blocked = self._suppressed_sources(workspace_id)
+        valid = self._valid_messages(workspace_id, exclude_message_id=current_id, snapshot=snapshot)
+        # 依 request_id 配对，避免并行窗口中的助手答复接错提问。
+        replies = {}
+        valid_ids = {m["id"] for m in valid}
+        for m in valid:
+            user = snapshot["paired_user_by_asst"].get(m["id"])
+            if user and user["id"] in valid_ids and _is_same_qa_pair(user, m):
+                replies[user["id"]] = m
+        turns = []
+        used = 0
+        for user in reversed(valid):
+            reply = replies.get(user["id"])
+            if not reply or user["id"] in blocked or reply["id"] in blocked:
+                continue
+            if cutoff and min(user["created_at"], reply["created_at"]) <= cutoff:
+                continue
+            age = _hours_between(snapshot["now_iso"], user["created_at"]) * 60
+            if age < 0 or age > WORKING_MINUTES:
+                continue
+            pair = [user, reply]
+            fresh, _ = self.filter_recent_window_messages(workspace_id, pair, snapshot=snapshot)
+            if len(fresh) != 2:
+                continue
+            size = sum(len(m["content"]) for m in pair)
+            if used + size > WORKING_CHARS:
+                break
+            # 时间和插入的新问答共同挤出旧话题。明问刚才内容时放宽到完整上限。
+            if not recall and len(turns) >= max(2, WORKING_TURNS - int(age / 3)):
+                break
+            turns.append(pair)
+            used += size
+            if len(turns) >= WORKING_TURNS or (not recall and _TOPIC_SWITCH_RE.match(user["content"].strip())):
+                break
+        return [m for pair in reversed(turns) for m in pair]
 
     def filter_recent_window_messages(
         self,
@@ -2573,10 +2677,25 @@ class HolisticEngine:
                 rel = _bigram_overlap(q_str, content)
                 if q_terms and any(t in content.lower() for t in q_terms):
                     rel += 0.35
+            # 近期可访问性以分钟计，保持强度按卡片半衰期计算。相关线索可以重新唤起淡出的内容。
+            retention = float(card.get("strength", 0.5))
+            accessibility = 2 ** (-age_days * 1440 / 5)
+            if for_prompt and q_str:
+                if any(len(t) >= 2 and t.casefold() in q_str.casefold() for t in card.get("topics", []) if isinstance(t, str)):
+                    rel = max(rel, 0.4)
+                if card.get("kind") == "episode":
+                    threshold = 0.08 + 0.22 * (1 - retention)
+                    # 无关经历不能靠预算空余常驻。强记忆也只在刚发生时自然浮现。
+                    spontaneous = accessibility * retention
+                    if rel < threshold and (spontaneous < 0.32 or _TOPIC_SWITCH_RE.match(q_str)):
+                        dedup_skipped.append({"card_id": cid, "reason": "weak_cue",
+                                              "strength": round(retention, 3), "relevance": round(rel, 3),
+                                              "threshold": round(threshold, 3)})
+                        continue
             if for_prompt and q_str and age_days > UNREVIEWED_ACTIVE_MAX_DAYS and rel < 0.16:
                 dedup_skipped.append({"card_id": cid, "reason": "stale_unrelated_event"})
                 continue
-            score = (rel * 0.65 + recency * 0.35) if q_str else recency
+            score = (rel * 0.60 + retention * 0.20 + accessibility * 0.15 + recency * 0.05) if q_str else recency
             card_quotes = []
             for mid, qt in src_pairs[:3]:
                 m_row = msg_by_id.get(mid)
@@ -3105,6 +3224,38 @@ class HolisticEngine:
             self._invalidation_seq(workspace_id),
         )
 
+    def _related_episode_quotes(self, workspace_id, cards, valid_msgs, target_msgs):
+        """让未形成认识的既往经历也能参与下一次对照，只取可核验且早于本批的原话。"""
+        current = [m for m in target_msgs if m["role"] == "user"]
+        if not current or not cards:
+            return []
+        first = target_msgs[0]["rowid"]
+        past = {m["id"]: m for m in valid_msgs if m["role"] == "user" and m["rowid"] < first}
+        if not past:
+            return []
+        suppressed = self._suppressed_sources(workspace_id)
+        sources = self.store.rows("""
+            SELECT s.memory_id, s.message_id, s.quote FROM memory_sources s
+            JOIN memories m ON m.id=s.memory_id
+            WHERE m.workspace_id=? AND m.kind='episode'
+              AND NOT EXISTS (SELECT 1 FROM memory_changes c WHERE c.memory_id=m.id
+                  AND c.action='user_edited' AND json_type(c.after_json,'$.content')='text')
+            ORDER BY s.rowid DESC LIMIT 120
+        """, (workspace_id,))
+        eligible = {c["id"] for c in cards if c["kind"] == "episode"}
+        ranked = {}
+        for src in sources:
+            mid, quote = src["message_id"], src["quote"]
+            old = past.get(mid)
+            if (not old or mid in suppressed or src["memory_id"] not in eligible
+                    or not quote or len(quote) > 240 or quote not in old["content"]):
+                continue
+            score = max((_bigram_overlap(quote, m["content"][:600]) for m in current
+                         if _hours_between(m["created_at"], old["created_at"]) >= 12), default=0)
+            if score >= 0.18 and mid not in ranked:
+                ranked[mid] = (score, {"message_id": mid, "quote": quote, "date": old["created_at"][:10]})
+        return [ev for _, ev in sorted(ranked.values(), key=lambda x: -x[0])[:4]]
+
     def prepare_review_inputs(
         self,
         workspace_id: str,
@@ -3186,6 +3337,10 @@ class HolisticEngine:
             valid_message_ids=valid_ids,
             max_msg_rowid=horizon if has_more_batches else None,
         )
+        if state.get("write_mode") == "candidate_b":
+            prior["related_episode_quotes"] = self._related_episode_quotes(
+                workspace_id, cards, valid_msgs, target_msgs,
+            )
         source_map = self._card_source_map(workspace_id)
         conflict_keys = {
             r["memory_key"]
@@ -3298,9 +3453,16 @@ class HolisticEngine:
         verified_evidence: list[dict] = []
         seen_ev: set[tuple[str, str, str, str]] = set()
 
-        def verify_quote(section: str, message_id: str, quote: str) -> dict | None:
+        # 旧经历原话只为本批的行为认识提供对照，不扩大经历、进展、提醒的引文白名单。
+        related = {q["message_id"]: q["quote"] for q in prior.get("related_episode_quotes", [])}
+        past_sources = {m["id"]: m for m in live_valid_msgs if m["id"] in related}
+
+        def verify_quote(section: str, message_id: str, quote: str, *, paired_evidence=False) -> dict | None:
             src = msg_by_id.get(message_id)
             q = (quote or "").strip()
+            if (src is None and paired_evidence and write_mode == "candidate_b"
+                    and section in {"user_model", "relationship_model"} and q == related.get(message_id)):
+                src = past_sources.get(message_id)
             if not src or not q or q not in src["content"]:
                 warnings.append("整体复盘中有 1 条证据引文未通过实时原文逐字校验，已丢弃。")
                 return None
@@ -3326,6 +3488,7 @@ class HolisticEngine:
             "pruned_cap": [],
             "rejected_ops": [],
             "suppressed_message_ids": [],
+            "deferred_impressions": [],
         }
 
         # v0.6.0/v0.7.2: 区分片段成员（message_ids）与事实证据（quotes）两种关联并严格核验；
@@ -3568,7 +3731,9 @@ class HolisticEngine:
                     claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "missing_or_malformed_quotes"})
                     pre_section_errors[sec].append("missing_or_malformed_quotes")
                     continue
-                quotes = [verify_quote(sec, item.message_id, item.quote) for item in claim.quotes]
+                has_current = any(item.message_id in reviewed_by_id for item in claim.quotes)
+                quotes = [verify_quote(sec, item.message_id, item.quote, paired_evidence=has_current)
+                          for item in claim.quotes]
                 if not all(quotes):
                     warnings.append(f"整体复盘拦截了 1 条含不合格引文的 {sec} 判断。")
                     claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "quote_verification_failed"})
@@ -3600,6 +3765,16 @@ class HolisticEngine:
                 if fragment_warning:
                     warnings.append("整体复盘有 1 条引文截断了同分句主语或否定语境，已自动降级为暂时推测。")
                 source_at = max(q["created_at"] for q in quotes)
+                # 首次的行为推断需要独立依据。明确自述、单次事实和旧认识的纠正不走这个门槛。
+                if (write_mode == "candidate_b" and sec in {"user_model", "relationship_model"}
+                        and req_cid not in all_prior_cids and op in {"", "add"}
+                        and _premature_impression(text, quotes, msg_content_by_id)):
+                    # 部分推断被暂缓时，不让整栏替换连带移除原有有效认识。
+                    replace_secs.discard(sec)
+                    claim_audit["deferred_impressions"].append({
+                        "section": sec, "message_ids": [q["message_id"] for q in quotes],
+                    })
+                    continue
                 structured_item = {
                     "claim_id": req_cid,
                     "op": op,
@@ -4138,6 +4313,7 @@ class HolisticEngine:
             or retract_ids
             or next_tail_msgs
             or has_verified_claims_input
+            or claim_audit["deferred_impressions"]
         ):
             warnings.append("本次复盘声明 unchanged=false 但未包含任何有效变更，已拒绝提交并保留待整理消息。")
             return _reject_review(
@@ -4209,6 +4385,8 @@ class HolisticEngine:
                         event_id=ep.event_id, kind=ep.kind,
                         evidence_mode=getattr(ep, "evidence_mode", "same_event"),
                         scope=ep.scope, importance=ep.importance,
+                        casual_decay=(write_mode == "candidate_b" and not ep.thread_key
+                                      and not any(ep.key in t.episode_keys for t, _, _ in verified_threads)),
                         topics=ep.topics, at=at, connection=db,
                     )
                     if saved:
@@ -4455,6 +4633,37 @@ class HolisticEngine:
         )
         return state, warnings
 
+    def _followup_hits(self, workspace_id, snapshot, anchor, valid_ids, is_blocked_text):
+        """用户可能在下一句才表态。按原始顺序检查，遇到排除、换窗或话题断点即停止。"""
+        rows = snapshot["all_rows"]
+        start = next((m for m in rows if m["id"] == anchor["id"]), None)
+        blocked = self._suppressed_sources(workspace_id)
+        if not start or start["id"] in blocked:
+            return
+        remaining = 2
+        for m in rows:
+            if m["rowid"] <= start["rowid"] or m["role"] != "user":
+                continue
+            body = m["content"].strip()
+            if (m["session_id"] != start["session_id"] or m["id"] not in valid_ids
+                    or m["id"] in blocked or is_blocked_text(body)
+                    or not 0 <= _hours_between(m["created_at"], start["created_at"]) <= 5 / 60
+                    or _TOPIC_SWITCH_RE.search(body) or len(m["content"]) > 240):
+                break
+            if not (_FOLLOWUP_START_RE.match(body) or re.match(
+                r"我(?:还是|倒是|觉得|押|选|更|支持)|其实|它|这个|那个|but I |I still ", body, re.I,
+            )):
+                break
+            yield {
+                "source_type": "raw_message", "id": m["id"], "message_id": m["id"],
+                "role": "user", "date": m["created_at"][:10], "content": m["content"],
+                "is_verbatim": True, "query": anchor["query"], "score": 0.0,
+                "follows_message_id": start["id"],
+            }
+            remaining -= 1
+            if remaining == 0:
+                break
+
     def controlled_search(
         self,
         workspace_id: str,
@@ -4465,6 +4674,7 @@ class HolisticEngine:
         query_embeddings: list[list[float] | None] | None = None,
         char_budget: int = LOOKUP_BUDGET_CHARS,
         include_assistant: bool = False,
+        recall_context: str = "",
         snapshot: dict | None = None,
     ) -> list[dict]:
         """受控历史检索工具：使用独立内容相关性门槛（不含日常习惯保底分），严守排除/配对/撤回/替代边界。"""
@@ -4600,12 +4810,26 @@ class HolisticEngine:
                         ))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
+        # 对明确追问补充紧邻的承接句，排在直接命中之后，仍共享原有结果数和字符上限。
+        if recall_context and (is_explicit_recall_query(recall_context) or re.search(
+            r"刚才|刚刚|上次|那会儿|之前|前面聊|just now|さっき", recall_context, re.I,
+        )):
+            anchor = next((hit for _, hit in scored if hit["source_type"] == "raw_message"), None)
+            if anchor:
+                snap = snapshot or self.build_turn_snapshot(workspace_id)
+                for hit in self._followup_hits(workspace_id, snap, anchor, valid_ids, is_blocked_text):
+                    if "msg:" + hit["id"] not in seen_keys:
+                        scored.append((0.0, hit))
         picked: list[dict] = []
         used = 0
         seen_text: set[str] = set()
         for _, item in scored:
             nt = normalized(item["content"])
             if nt in seen_text:
+                continue
+            if item.get("follows_message_id") and not any(
+                hit["id"] == item["follows_message_id"] for hit in picked
+            ):
                 continue
             line_len = len(item["content"]) + 36
             if picked and used + line_len > char_budget:
@@ -4647,7 +4871,8 @@ class HolisticEngine:
             m for m in all_valid
             if m["id"] not in recent_ids
             and (
-                (has_review and m["rowid"] <= last_rev)
+                state.get("write_mode") == "candidate_b"
+                or (has_review and m["rowid"] <= last_rev)
                 or not self._message_fresh_for_daily_injection(
                     m, now_iso, cards_by_id, card_sources_by_msg, merged_into, paired_map,
                 )
@@ -4813,6 +5038,8 @@ class HolisticEngine:
                     hit_lines.append(f"- （{prefix}摘要·未找到逐字原话 · {h['date']}）{h['content']}")
             else:
                 role_tag = "助手过往回复原话" if h["source_type"] == "assistant_message" else "用户历史原话"
+                if h.get("follows_message_id"):
+                    role_tag = "随后用户原话，核对指代后再使用"
                 id_note = f" · msg:{mid_short}" if mid_short else ""
                 hit_lines.append(f"- （{role_tag} · {h['date']}{id_note}{span_note}）\"{h['content']}\"")
         return _clip_chars("\n".join(hit_lines), char_budget)
@@ -4896,6 +5123,7 @@ class HolisticEngine:
             query_embeddings=q_embs,
             char_budget=LOOKUP_BUDGET_CHARS,
             include_assistant=include_asst,
+            recall_context=q_str if state.get("write_mode") == "candidate_b" else "",
             snapshot=snapshot,
         )
         return {
@@ -5185,7 +5413,10 @@ class HolisticEngine:
             remaining_for_recent = max(0, HOLISTIC_TOTAL_CHARS - total - 2 - reserve_for_dyn_rd)
             if remaining_for_recent < 120:
                 remaining_for_recent = max(0, HOLISTIC_TOTAL_CHARS - total - 2)
-            if cross_msgs and remaining_for_recent >= 120:
+            # 新版原话只经工作记忆送入模型。未复盘数据仍供事项冲突核验，不另行注入。
+            if write_mode == "candidate_b":
+                loaded_verbatim_msgs = {m["id"]: m["content"] for m in recent_messages}
+            elif cross_msgs and remaining_for_recent >= 120:
                 cap = min(remaining_for_recent, DEFAULT_RECENT_VERBATIM_CHARS if budget_used["user_model"] else 5500)
                 chosen_rev: list[tuple[dict, str]] = []
                 used_r = 60
@@ -5266,7 +5497,7 @@ class HolisticEngine:
 
         # 30 分钟跨窗热衔接：刚在别的窗口聊完并已过复盘游标、但未进入本轮①–④/翻库的近期有效原话，短窗内保留最近 2–4 条防切窗瞬间失忆
         hot_cross_msg_ids: list[str] = []
-        if scene_tier != "minimal" and not no_past_mention and has_review and all_valid and total + 80 < HOLISTIC_TOTAL_CHARS:
+        if write_mode != "candidate_b" and scene_tier != "minimal" and not no_past_mention and has_review and all_valid and total + 80 < HOLISTIC_TOTAL_CHARS:
             covered_mids: set[str] = set(recent_ids) | set(loaded_verbatim_msgs.keys()) | set(loaded_lookup_mids)
             for item in active_claims:
                 if isinstance(item, dict):
@@ -5287,17 +5518,7 @@ class HolisticEngine:
                 for mid in th.get("source_message_ids") or []:
                     if mid:
                         covered_mids.add(str(mid))
-            for rev_row in self.store.rows(
-                "SELECT after_json FROM memory_changes WHERE workspace_id=? AND action='holistic_reviewed'",
-                (workspace_id,),
-            ):
-                try:
-                    supp = (json.loads(rev_row["after_json"] or "{}").get("claim_audit") or {}).get("suppressed_message_ids") or []
-                    for mid in supp:
-                        if isinstance(mid, str) and mid:
-                            covered_mids.add(mid)
-                except ValueError:
-                    pass
+            covered_mids.update(self._suppressed_sources(workspace_id))
 
             snap_now = snap["now_iso"]
             snap_cards = snap["cards_by_id"]
@@ -5358,7 +5579,8 @@ class HolisticEngine:
                             hot_cross_msg_ids = [m["id"] for m, _ in chosen_hot]
 
         if (
-            active_cards
+            write_mode != "candidate_b"
+            and active_cards
             and scene_tier != "minimal"
             and not no_past_mention
             and not state.get("user_model")

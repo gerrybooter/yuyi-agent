@@ -4,7 +4,7 @@ import json
 import pytest
 
 from yuyi.holistic import resolve_past_policy
-from yuyi.models import ChatInput, Extraction
+from yuyi.models import ChatInput, Extraction, HolisticLookupPlan
 from yuyi.provider import ProviderError
 from yuyi.service import ChatService
 from yuyi.store import Store, uid, utcnow
@@ -19,6 +19,9 @@ class Recorder:
     def extract(self, *args, **kwargs):
         self.extracts += 1
         return Extraction(memories=[])
+
+    def decide_holistic_lookup(self, *args, **kwargs):
+        return HolisticLookupPlan(need_lookup=False, queries=[], reason="test")
 
     def reply(self, w, req, text, recent, context, selected, cfg, **kwargs):
         self.inputs.append((recent, context, selected, cfg.get("mention_policy"), kwargs))
@@ -77,7 +80,10 @@ def test_no_mention_survives_regeneration(tmp_path, strategy):
     r = svc.chat(w, sid, data, config_override=CFG)
     svc.retry_turn(w, sid, r["turn_id"], config_override=CFG)
     assert [row[3] for row in svc.provider.inputs] == ["no_past_mention"] * 2
-    assert svc.provider.inputs[0][0]  # implicit reference allowed
+    if strategy == "holistic":
+        assert all(not row[0] for row in svc.provider.inputs)  # 不提往事时只留隐式认识
+    else:
+        assert svc.provider.inputs[0][0]
 
 
 def test_stronger_text_limit_wins_even_with_no_mention_button(tmp_path):

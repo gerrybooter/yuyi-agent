@@ -223,7 +223,7 @@ def test_b1_merged_card_archive_preserves_long_term_while_real_correction_and_re
     wid = s.create_workspace("B1", "holistic")["id"]
     sid = s.create_session(wid)["id"]
 
-    x = _add_msg(s, wid, sid, "上周我练水彩。")
+    x = _add_msg(s, wid, sid, "我喜欢练水彩。")
     y = _add_msg(s, wid, sid, "今天终于画好了星空。")
     _put_card(m, wid, x, "w1", "练水彩", imp=0.25)
     _put_card(m, wid, y, "w2", "画好了星空", imp=0.25)
@@ -291,12 +291,14 @@ def test_b2_unreviewed_freshness_and_same_session_long_gap_matrix(tmp_path: Path
     m_shop = _add_msg(svc.store, ws1, s1, "我上周发现门口那家老书店搬走了。")
     _put_card(svc.memory, ws1, m_shop, "shop", "门口那家老书店搬走了", imp=0.25)
 
-    # Day 1 新窗口闲聊：未复盘仍新鲜 -> 进入 cross_recent_verbatim
+    # v0.9.0：未复盘不再让一天前的对话自动进入无关闲聊，原话仍能查回
     svc.memory.maintain(ws1, 1)
     st1 = svc.holistic.get_state(ws1)
     asm1 = svc.holistic.assemble_context(ws1, "今天天气不错", st1, [], {})
-    assert "cross_recent_verbatim" in asm1["used_sections"]
-    assert "老书店" in asm1["context"]
+    assert "cross_recent_verbatim" not in asm1["used_sections"]
+    assert "老书店" not in asm1["context"]
+    assert svc.holistic.has_older_history(ws1, st1, [], svc.memory)[0]
+    assert svc.holistic.controlled_search(ws1, svc.memory, ["老书店"])
 
     # Day 15 & Day 90：casual 卡已归档 -> 新窗口无关闲聊与寒暄均不再塞入旧原话
     for delta in (14, 75):
@@ -452,7 +454,7 @@ def test_d_conservative_basis_and_non_destructive_claim_lifecycle(tmp_path: Path
     # D2: 同一分区原有两条认识，增量复盘仅返回 1 条新认识 -> 原有两条必须保留，不静默消失
     wid2 = s.create_workspace("D2", "holistic")["id"]
     sid2 = s.create_session(wid2)["id"]
-    x = _add_msg(s, wid2, sid2, "我做陶瓷，住在山谷。")
+    x = _add_msg(s, wid2, sid2, "我喜欢做陶瓷，住在山谷。")
     _apply(
         h,
         m,

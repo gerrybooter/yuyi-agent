@@ -1090,6 +1090,11 @@ class ChatService:
                         self.memory.maintain(workspace_id)
                         holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
                     minimal_greet = bool(turn_policy == "normal" and is_minimal_greeting(payload.content))
+                    if write_mode == "candidate_b":
+                        recent = self.holistic.working_dialogue(
+                            workspace_id, payload.content, message_id, snapshot=holistic_turn_snap,
+                            history_mode=history_mode,
+                        )
                     h_state = self.holistic.get_state(
                         workspace_id,
                         snapshot=holistic_turn_snap,
@@ -1168,6 +1173,12 @@ class ChatService:
                         "policy_source": assembled["policy_source"],
                         "used_sections": assembled["used_sections"],
                         "recent_digest_mode": assembled.get("recent_digest_mode", "stored_claims"),
+                        "working_memory": {
+                            "turns": len(recent) // 2,
+                            "chars": sum(len(m["content"]) for m in recent),
+                            "cross_turns": sum(m["role"] == "user" and m["session_id"] != session_id for m in recent),
+                        } if write_mode == "candidate_b" else None,
+                        "recent_digest_dedup_skipped": assembled.get("recent_digest_dedup_skipped", []),
                         "recent_digest_event_ids": list(assembled.get("recent_digest_event_ids") or []),
                         "recent_digest_thread_keys": list(assembled.get("recent_digest_thread_keys") or []),
                         "rendered_note_ids": list(assembled.get("rendered_note_ids") or []),
@@ -1274,6 +1285,7 @@ class ChatService:
                                 query_embeddings=q_embs,
                                 char_budget=max(100, remaining - used_chars - 48),
                                 include_assistant=allow_asst,
+                                recall_context=payload.content if write_mode == "candidate_b" else "",
                             )
                             seen_ids = {(h.get("id"), h.get("content")) for h in combined_hits}
                             for sh in search_hits:
@@ -1336,6 +1348,8 @@ class ChatService:
                             context = "\n\n".join(filter(None, (clarification_notice, context)))
                         if holistic_debug is not None:
                             holistic_debug["lookup"] = assembled["lookup"]
+                            for key in ("recent_digest_event_ids", "recent_digest_thread_keys", "recent_digest_dedup_skipped"):
+                                holistic_debug[key] = assembled.get(key, [])
                             holistic_debug["budget_used"] = assembled["budget_used"]
                             holistic_debug["total_chars"] = assembled["total_chars"]
                             holistic_debug["used_sections"] = assembled["used_sections"]
@@ -1410,7 +1424,7 @@ class ChatService:
                     holistic_debug["review_queued"] = review_mode == "background"
                     holistic_debug["review_mode"] = review_mode
                     holistic_debug["review_reason"] = rev_reason
-                recent_window_msgs = recent[-12:]
+                recent_window_msgs = recent
                 near_tl_text = format_near_timeline(cross_session_tail, now_iso=at) if cross_session_tail else ""
                 mid_tl_text = format_mid_timeline(timeline_footprints, now_iso=at) if timeline_footprints else ""
                 lookup_hits_dbg = (holistic_debug.get("lookup") or {}).get("hits") or [] if holistic_debug else []
@@ -1792,9 +1806,11 @@ class ChatService:
                         WHERE t.workspace_id=? AND t.session_id<>? AND json_valid(t.debug_json)
                           AND (EXISTS (SELECT 1 FROM json_each(t.debug_json,'$.cross_session_tail_ids') j
                                 WHERE j.value IN (SELECT value FROM json_each(?)))
+                            OR EXISTS (SELECT 1 FROM json_each(t.debug_json,'$.recent_message_ids') j
+                                WHERE j.value IN (SELECT value FROM json_each(?)))
                             OR EXISTS (SELECT 1 FROM json_each(t.debug_json,'$.selected_memories') j
                                 WHERE json_extract(j.value,'$.id') IN (SELECT value FROM json_each(?))))
-                    """, (workspace_id, session_id, dumps(msg_ids), dumps(list(first_sources)))).fetchone()[0]
+                    """, (workspace_id, session_id, dumps(msg_ids), dumps(msg_ids), dumps(list(first_sources)))).fetchone()[0]
                     if cutoff:
                         self.store.log(db, workspace_id, None, "context_reset", "停止引用已删除会话的旧回复", at=cutoff)
                     self.memory.invalidate_impressions(db, workspace_id, msg_ids, at)

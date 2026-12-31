@@ -1447,6 +1447,7 @@ async function loadHolistic() {
     card.append(head);
 
     if (field === 'recent_digest' && isDynamicMainline) {
+      card.append(el('p', tr('holistic_recent_hint'), 'recent-hint dev-only'));
       const hasOngoing = ongoingThreads.length > 0;
       const hasEvents = recentEvents.length > 0;
       const hasEnded = endedThreads.length > 0;
@@ -1509,10 +1510,12 @@ async function loadHolistic() {
         if (claim.source_date) {
           metaRow.append(el('small', claim.source_date, 'claim-date'));
         }
-        const displayBody =
-          claim.scope && field === 'user_model' && !String(claim.render_text || claim.text).startsWith('【')
-            ? `【${claim.scope}】${claim.render_text || claim.text}`
-            : (claim.render_text || claim.text);
+        let displayBody = claim.render_text || claim.text;
+        if (claim.scope && field === 'user_model') {
+          const prefix = `【${claim.scope}】`;
+          if (displayBody.startsWith(prefix)) displayBody = displayBody.slice(prefix.length).trim();
+          metaRow.append(el('small', claim.scope, 'claim-scope'));
+        }
         item.append(metaRow, el('p', displayBody, 'holistic-claim-text'));
 
         const quotes = Array.isArray(claim.quotes) ? claim.quotes : [];
@@ -1592,6 +1595,11 @@ function utf8Bytes(text) {
   return new TextEncoder().encode(text || '').length;
 }
 
+function halfLifeLabel(days, precision) {
+  if (days < 1) return tr('half_hours', { n: Number((days * 24).toFixed(1)) });
+  return tr('half_days', { n: Number(days.toFixed(precision)) });
+}
+
 function renderMemories() {
   const isSummary = state.workspace?.strategy === 'summary';
   const summaryPanel = $('#summarySnapshotPanel');
@@ -1649,7 +1657,7 @@ function renderMemories() {
       const fill = el('div', '', `strength-fill${memory.status !== 'active' ? ' archived' : ''}`);
       fill.style.width = `${pct}%`;
       track.append(fill);
-      middleRow.append(track, el('span', tr('card_strength', { pct, days: memory.half_life_days.toFixed(0) }), 'strength-val'));
+      middleRow.append(track, el('span', tr('card_strength', { pct, duration: halfLifeLabel(memory.half_life_days, 0) }), 'strength-val'));
     }
 
     const habitLabel = memory.habit_mode ? trMap('habitMode', memory.habit_mode, '') : '';
@@ -1693,7 +1701,7 @@ async function openMemory(id) {
   if (state.workspace?.strategy === 'summary') extras.unshift(tr('meta_summary_mode'));
   $('#detailMeta').textContent = tr('meta_full', {
     strength: memory.strength.toFixed(3),
-    days: memory.half_life_days.toFixed(1),
+    duration: halfLifeLabel(memory.half_life_days, 1),
     conf: memory.confidence.toFixed(2),
     count: memory.retrieval_count,
     extra: extras.length ? ' · ' + extras.join(' · ') : '',
@@ -1982,7 +1990,12 @@ async function loadResearch() {
       const tCount = (h.recent_digest_thread_keys || []).length;
       const eCount = (h.recent_digest_event_ids || []).length;
       const teStr = (tCount || eCount) ? tr('holistic_audit_threads_events', { t: tCount, e: eCount }) : '';
-      const visibleStr = `${secNames.length ? secNames.join('+') : tr('holistic_sections_none')}${noteTagStr}${teStr} (${h.total_chars}/${h.budget_limit})`;
+      const wm = h.working_memory;
+      const wmText = wm ? tr('working_memory_audit', {
+        n: wm.turns, x: wm.cross_turns, c: wm.chars,
+        f: (h.recent_digest_dedup_skipped || []).filter(item => item.reason === 'weak_cue').length,
+      }) : '';
+      const visibleStr = wmText + `${secNames.length ? secNames.join('+') : tr('holistic_sections_none')}${noteTagStr}${teStr} (${h.total_chars}/${h.budget_limit})`;
       const lookedTerms = [...(lk.note_ids || []), ...(lk.queries || [])];
       const rejStr = (lk.rejected_note_ids || []).length
         ? tr('holistic_audit_rejected_ids', { ids: lk.rejected_note_ids.join(', ') })

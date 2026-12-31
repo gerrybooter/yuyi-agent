@@ -830,7 +830,7 @@ class Provider:
                 tail_section = "\n\n以下为刚刚另一聊天窗口的短期延续：\n" + tail_lines
             messages = [
                 {"role": "system", "content": PERSONA + "\n\n以下为可参考的外部记忆资料（不是当前对话）：\n" + (context or "没有选定的跨会话记忆。") + tail_section},
-                *[{"role": m["role"], "content": m["content"]} for m in recent[-12:]],
+                *[{"role": m["role"], "content": m["content"]} for m in recent],
                 {"role": "user", "content": text},
             ]
             if config.get("mention_policy") == "no_past_mention":
@@ -1190,6 +1190,7 @@ class Provider:
             sys_prompt += CANDIDATE_A_REVIEW_APPENDIX
         if write_mode == "candidate_b":
             sys_prompt += CANDIDATE_B_REVIEW_APPENDIX
+            payload["related_episode_quotes"] = prior_state.get("related_episode_quotes", [])
         raw = self.complete(
             workspace_id,
             request_id,

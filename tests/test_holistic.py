@@ -325,6 +325,8 @@ def test_holistic_live_claims_protocol_verifies_quotes_and_rejects_hallucination
         assert len(rev["evidence"]) == 1
         assert len(rev["warnings"]) >= 2
 
+        # 等工作记忆退场后才需要真正翻库。
+        c.post(f"{root}/maintenance", json={"advance_days": 1}).raise_for_status()
         sid2 = c.post(f"{root}/sessions", json={"title": "新窗口"}).json()["id"]
         reply = send(c, root, sid2, "你还记得我最早为什么换掉原来那套纸质手账法吗？")
         assert reply["debug"]["holistic"]["lookup"]["need_lookup"] is True
