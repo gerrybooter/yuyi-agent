@@ -58,6 +58,9 @@ FINALIZE_REVIEW_REASONS = frozenset({"manual", "history_end", "exclude_rebuild",
 UNREVIEWED_CARDLESS_FRESH_DAYS = 14.0
 UNREVIEWED_ACTIVE_MAX_DAYS = 30.0
 ONGOING_THREAD_FRESH_DAYS = 21.0
+HOT_CROSS_SESSION_MINUTES = 30.0
+HOT_CROSS_SESSION_MAX_MESSAGES = 4
+HOT_CROSS_SESSION_MAX_CHARS = 900
 MAX_CLAIMS_PER_SECTION = 8
 
 # === 用户控制意图分类（区分：请求回忆 / 禁止主动提起 / 明确撤回来源 / 事实更正）===
@@ -3322,6 +3325,7 @@ class HolisticEngine:
             "cleared": [],
             "pruned_cap": [],
             "rejected_ops": [],
+            "suppressed_message_ids": [],
         }
 
         # v0.6.0/v0.7.2: 区分片段成员（message_ids）与事实证据（quotes）两种关联并严格核验；
@@ -3776,12 +3780,18 @@ class HolisticEngine:
                     sec_errors.append("retracted_in_batch")
                     warnings.append(f"整体复盘拒绝了针对同批已撤回条目 {req_cid} 的 {op or '写入'} 操作，撤回优先。")
                     claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
+                    for q in fc.get("quotes") or []:
+                        if q.get("message_id") and q["message_id"] not in claim_audit["suppressed_message_ids"]:
+                            claim_audit["suppressed_message_ids"].append(str(q["message_id"]))
                     continue
                 # 撤回优先级覆盖同批相同正文与相同来源的无 ID 重加，不误伤同句另一独立事实
                 if op in {"add", ""} and any(_is_exact_same_claim(rpc, fc) for rpc in retracted_prior_sec):
                     sec_errors.append("retracted_in_batch")
                     warnings.append(f"整体复盘拒绝了同批重新加回已撤回条目的 {op or '写入'} 操作（相同正文与来源），撤回优先。")
                     claim_audit["rejected_ops"].append({"op": op or "legacy", "claim_id": req_cid, "reason": "retracted_in_batch"})
+                    for q in fc.get("quotes") or []:
+                        if q.get("message_id") and q["message_id"] not in claim_audit["suppressed_message_ids"]:
+                            claim_audit["suppressed_message_ids"].append(str(q["message_id"]))
                     continue
 
                 if op == "add":
@@ -3950,6 +3960,9 @@ class HolisticEngine:
                 for pc in sec_prior_raw:
                     if pc.get("claim_id"):
                         claim_audit["cleared"].append(pc["claim_id"])
+                    for q in pc.get("quotes") or []:
+                        if q.get("message_id") and q["message_id"] not in claim_audit["suppressed_message_ids"]:
+                            claim_audit["suppressed_message_ids"].append(str(q["message_id"]))
                 continue
 
             valid_prior_sec: list[dict] = []
@@ -3959,6 +3972,9 @@ class HolisticEngine:
                 if pcid and pcid in retract_ids:
                     claim_audit["retracted"].append(pcid)
                     retracted_prior_sec.append(pc)
+                    for q in pc.get("quotes") or []:
+                        if q.get("message_id") and q["message_id"] not in claim_audit["suppressed_message_ids"]:
+                            claim_audit["suppressed_message_ids"].append(str(q["message_id"]))
                     continue
                 verified_pc = _verify_prior_claim(sec, pc)
                 if verified_pc is None:
@@ -4971,7 +4987,8 @@ class HolisticEngine:
                 "budget_limit": HOLISTIC_TOTAL_CHARS,
                 "budget_used": {
                     "header": 0, "user_model": 0, "relationship_model": 0,
-                    "self_model": 0, "recent_digest": 0, "lookup_quotes": 0, "cross_recent_verbatim": 0,
+                    "self_model": 0, "recent_digest": 0, "lookup_quotes": 0,
+                    "cross_recent_verbatim": 0, "hot_cross_session": 0,
                 },
                 "scene_tier": "current_only",
                 "scene_reason": "用户要求本轮仅看当前内容，已关闭历史背景注入",
@@ -5022,6 +5039,10 @@ class HolisticEngine:
         # 提前计算本轮跨窗未复盘原话，使候选 B 的动态第④栏能够精准去重未复盘原话
         stale_unreviewed_skipped = 0
         cross_msgs: list[dict] = []
+        all_valid: list[dict] = []
+        recent_ids: set[str] = set()
+        last_rev = 0
+        has_review = False
         if scene_tier != "minimal" and not no_past_mention:
             recent_ids = {m["id"] for m in recent_messages}
             if exclude_message_id:
@@ -5104,6 +5125,7 @@ class HolisticEngine:
             "recent_digest": 0,
             "lookup_quotes": 0,
             "cross_recent_verbatim": 0,
+            "hot_cross_session": 0,
         }
         used_sections: list[str] = []
         rendered_note_ids: list[str] = []
@@ -5242,6 +5264,99 @@ class HolisticEngine:
             budget_used["cross_recent_verbatim"] = len(verbatim_block)
             used_sections.append("cross_recent_verbatim")
 
+        # 30 分钟跨窗热衔接：刚在别的窗口聊完并已过复盘游标、但未进入本轮①–④/翻库的近期有效原话，短窗内保留最近 2–4 条防切窗瞬间失忆
+        hot_cross_msg_ids: list[str] = []
+        if scene_tier != "minimal" and not no_past_mention and has_review and all_valid and total + 80 < HOLISTIC_TOTAL_CHARS:
+            covered_mids: set[str] = set(recent_ids) | set(loaded_verbatim_msgs.keys()) | set(loaded_lookup_mids)
+            for item in active_claims:
+                if isinstance(item, dict):
+                    for q in item.get("quotes") or []:
+                        if q.get("message_id"):
+                            covered_mids.add(str(q["message_id"]))
+            if state.get("legacy_unstructured"):
+                for ev in state.get("evidence") or []:
+                    if ev.get("message_id"):
+                        covered_mids.add(str(ev["message_id"]))
+            if recent_digest_event_ids:
+                _, _, cs_by_card, _ = self._workspace_cards_and_sources(workspace_id, snapshot=snap)
+                for cid in recent_digest_event_ids:
+                    for mid, _ in cs_by_card.get(cid, []):
+                        if mid:
+                            covered_mids.add(str(mid))
+            for th in list(state_ongoing_threads) + list(state_ended_threads):
+                for mid in th.get("source_message_ids") or []:
+                    if mid:
+                        covered_mids.add(str(mid))
+            for rev_row in self.store.rows(
+                "SELECT after_json FROM memory_changes WHERE workspace_id=? AND action='holistic_reviewed'",
+                (workspace_id,),
+            ):
+                try:
+                    supp = (json.loads(rev_row["after_json"] or "{}").get("claim_audit") or {}).get("suppressed_message_ids") or []
+                    for mid in supp:
+                        if isinstance(mid, str) and mid:
+                            covered_mids.add(mid)
+                except ValueError:
+                    pass
+
+            snap_now = snap["now_iso"]
+            snap_cards = snap["cards_by_id"]
+            snap_cs_by_msg = snap["card_sources_by_msg"]
+            snap_merged = snap["merged_into_map"]
+            snap_paired = snap["paired_user_by_asst"]
+            hot_candidates: list[dict] = []
+            for m in all_valid:
+                if m["rowid"] > last_rev:
+                    continue
+                mid = m["id"]
+                if mid in covered_mids:
+                    continue
+                paired_user = snap_paired.get(mid) if m.get("role") == "assistant" else None
+                anchor_mid = paired_user["id"] if isinstance(paired_user, dict) and paired_user.get("id") else mid
+                if anchor_mid in covered_mids:
+                    continue
+                try:
+                    delta_min = _hours_between(snap_now, m["created_at"]) * 60.0
+                except ValueError:
+                    continue
+                if delta_min < 0.0 or delta_min > HOT_CROSS_SESSION_MINUTES:
+                    continue
+                linked_cards = snap_cs_by_msg.get(anchor_mid, [])
+                if linked_cards:
+                    eff_statuses = [
+                        _resolve_card_effective_status(cid, snap_cards, snap_merged)[1]
+                        for cid, _ in linked_cards
+                    ]
+                    if any(st in {"superseded", "retracted"} for st in eff_statuses):
+                        continue
+                    if not any(st == "active" for st in eff_statuses):
+                        continue
+                hot_candidates.append(m)
+
+            if hot_candidates:
+                hot_hdr = "【刚刚在其他窗口聊过（30分钟内热衔接）】\n"
+                hot_cap = min(HOT_CROSS_SESSION_MAX_CHARS, HOLISTIC_TOTAL_CHARS - total - 2)
+                if hot_cap > len(hot_hdr) + 24:
+                    chosen_hot_rev: list[tuple[dict, str]] = []
+                    used_h = len(hot_hdr)
+                    for m in reversed(hot_candidates[-HOT_CROSS_SESSION_MAX_MESSAGES:]):
+                        role_label = "用户" if m["role"] == "user" else "余忆"
+                        ts_label = str(m.get("created_at") or "")[:16].replace("T", " ")
+                        line = f"- [{ts_label}] {role_label}：{_clip_chars(m['content'], 220)}"
+                        if used_h + len(line) + 1 > hot_cap:
+                            break
+                        chosen_hot_rev.append((m, line))
+                        used_h += len(line) + 1
+                    if chosen_hot_rev:
+                        chosen_hot = list(reversed(chosen_hot_rev))
+                        hot_block = hot_hdr + "\n".join(line for _, line in chosen_hot)
+                        if total + len(hot_block) + 2 <= HOLISTIC_TOTAL_CHARS:
+                            parts.append(hot_block)
+                            total += len(hot_block) + 2
+                            budget_used["hot_cross_session"] = len(hot_block)
+                            used_sections.append("hot_cross_session")
+                            hot_cross_msg_ids = [m["id"] for m, _ in chosen_hot]
+
         if (
             active_cards
             and scene_tier != "minimal"
@@ -5302,6 +5417,7 @@ class HolisticEngine:
             "recent_digest_thread_keys": recent_digest_thread_keys,
             "recent_digest_dedup_skipped": recent_digest_dedup_skipped,
             "loaded_verbatim_message_ids": list(loaded_verbatim_msgs.keys()),
+            "hot_cross_session_message_ids": hot_cross_msg_ids,
             "filtered_excluded_count": excluded_count,
             "lookup": lookup,
             "version": state["version"],

@@ -627,11 +627,16 @@ function renderLegacySpaceBanner() {
   }
 }
 
+function isDemoSpace(ws) {
+  if (!ws) return false;
+  return Boolean(ws.demo_only || String(ws.name || '').startsWith('体验示例'));
+}
+
 function renderUserWorkspaceSelect() {
   const userSelect = $('#userWorkspaceSelect');
   if (!userSelect || !state.workspace) return;
   userSelect.replaceChildren();
-  const visibleSpaces = state.workspaces.filter((w) => !w.demo_only || w.id === state.workspace.id);
+  const visibleSpaces = state.workspaces.filter((w) => !isDemoSpace(w) || w.id === state.workspace.id);
   for (const w of visibleSpaces) {
     const opt = el('option', `${w.name} · ${workspaceModeLabel(w)}`);
     opt.value = w.id;

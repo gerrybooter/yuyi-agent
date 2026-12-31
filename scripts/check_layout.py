@@ -237,14 +237,21 @@ def check_workspace_selection(browser):
             page.wait_for_selector("#messageInput:not([disabled])")
             assert "整体认识空间" in page.locator("#appearanceSpaceValue").text_content()
 
-            # 4) 用户模式打开设置能看见并切换空间（简短标签：整体认识 / 旧版卡片）
+            # 4) 用户模式打开设置能看见并切换空间（简短标签：整体认识 / 旧版卡片），同时过滤演示空间（含无 demo_only 标记的旧版“体验示例”空间）
+            ws_legacy_demo = client.post("/api/workspaces", json={"name": "体验示例 · 规则演示", "strategy": "lifecycle"}).json()
+            ws_demo = client.post("/api/demo").json()["workspace"]
+            page.reload(wait_until="networkidle")
+            page.wait_for_selector("#messageInput:not([disabled])")
             page.click("#openSettings")
             page.wait_for_selector("#settingsDialog[open]")
             opts_text = page.locator("#userWorkspaceSelect").inner_text()
             assert "整体认识" in opts_text and "旧版卡片" in opts_text
+            assert "体验示例" not in opts_text, f"Demo space leaked into userWorkspaceSelect: {opts_text}"
             page.select_option("#userWorkspaceSelect", ws_lc["id"])
             page.wait_for_function("() => document.querySelector('#appearanceSpaceValue').textContent.includes('旧版私人空间')")
             page.click('[data-close="settingsDialog"]')
+            client.delete(f"/api/workspaces/{ws_legacy_demo['id']}").raise_for_status()
+            client.delete(f"/api/workspaces/{ws_demo['id']}").raise_for_status()
 
             # 5) 刷新后保持用户新选的 lifecycle 空间；删掉当前空间后重开首页自动回退到剩余 holistic 空间
             page.reload(wait_until="networkidle")
@@ -335,7 +342,7 @@ def check_v080_new_space_page_flow(browser):
             page.click("#openProfile")
             page.wait_for_selector("#holisticPanel:not([hidden])")
             page.click("#holisticReviewBtn")
-            page.wait_for_function("() => document.querySelector('#holisticGrid').textContent.includes('近况与进展')")
+            page.wait_for_function("() => document.querySelector('#holisticGrid').textContent.includes('还在跟进的事')")
             grid_text = page.locator("#holisticGrid").inner_text()
             assert "④ 近况与进展" in grid_text
             assert "还在跟进的事" in grid_text
