@@ -85,10 +85,10 @@ def test_v080_b1_fresh_install_new_space_and_all_entrypoints_default_to_candidat
         captured_stages.append("reply")
         return httpx.Response(200, json=_chat_resp("收到，先慢慢来，我记着这一段。"))
 
-    assert __version__ == "0.9.0"
+    assert __version__ == "0.9.1"
 
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
-        assert client.get("/api/health").json()["version"] == "0.9.0"
+        assert client.get("/api/health").json()["version"] == "0.9.1"
         workspaces = client.get("/api/workspaces").json()
         assert len(workspaces) == 1
         default_ws = workspaces[0]

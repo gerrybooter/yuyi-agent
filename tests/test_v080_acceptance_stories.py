@@ -117,7 +117,7 @@ def test_story1_fresh_install_cross_session_restart_and_legacy_isolation(tmp_pat
         req_stages.append("reply")
         return httpx.Response(200, json=_chat_json("挺清楚的，先按主线把作品集搭起来。"))
 
-    assert __version__ == "0.9.0"
+    assert __version__ == "0.9.1"
     with TestClient(create_app(tmp_path, httpx.MockTransport(handler))) as client:
         _configure_mock_api(client)
         ws = client.get("/api/workspaces").json()[0]

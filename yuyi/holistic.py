@@ -62,6 +62,11 @@ ONGOING_THREAD_FRESH_DAYS = 21.0
 WORKING_TURNS = 10
 WORKING_CHARS = 6000
 WORKING_MINUTES = 30
+RESUME_MINUTES = 120
+RESUME_TURNS = 3
+LOCAL_TASK_MINUTES = 5
+LOCAL_TASK_TURNS = 2
+PENDING_WAIT_HOURS = 12
 # 旧版整体认识与对照策略沿用旧窗口规则。
 HOT_CROSS_SESSION_MINUTES = 30.0
 HOT_CROSS_SESSION_MAX_MESSAGES = 4
@@ -245,6 +250,16 @@ _THIRD_PARTY_ATTR_RE = re.compile(
     r"(?:替|帮)(?:我?室友|我?朋友|我?同事|我?表弟|我?家人|他|她)|"
     r"(?:我?室友|我?朋友|我?同事|我?表弟|我?家人)(?:让我|托我|叫我|想问|在问|问下|问一下|打.{0,6}让我|喜欢|爱玩|不吃|不喝)|"
     r"拉着我帮忙|转告他|转告她"
+)
+_RESUME_RE = re.compile(
+    r"(?:按照?|照|根据|用)(?:你|咱们|我们)(?:刚才|刚刚|之前|前面)?(?:说|提|给|建议|写)|"
+    r"(?:继续|接着|接上)(?:刚才|刚刚|上面|前面)|(?:刚才|刚刚)(?:我们|咱们|你|我)?(?:都)?(?:聊|说|讲|讨论|改|写)|"
+    r"as you suggested|pick up where we left off|さっきの続き", re.I,
+)
+_WAIT_CUE_RE = re.compile(r"等(?:待)?(?:消息|通知|回复|结果|回信|邮件|审核)|(?:还|一直|怎么还)没(?:有)?(?:消息|回音|结果)|还在等")
+_SUBMITTED_RE = re.compile(
+    r"(?:交了|交完|提交|递交|交上去|投了|发出|投递).{0,18}(?:申请|材料|报名|简历|稿件)|"
+    r"(?:申请|材料|报名|简历|稿件).{0,12}(?:提交了|交了|交完|递交了|投了|发出去了|交上去了)"
 )
 _ONGOING_WAIT_RE = re.compile(r"等一两个月|等结果|等通知|在等|还没出结果|等待结果|还没消息|还在等|等待回复|等审核|等邮件")
 _RESOLVED_OUTCOME_RE = re.compile(r"(?:已经|终于|刚刚|刚才)?(?:通过|录取|尘埃落定|结束|取消|放弃|拒了|没过|黄了|不去了|拿到(?:通知|offer|录取)|收到(?:录取|结果|拒绝))")
@@ -447,6 +462,7 @@ CANDIDATE_B_REVIEW_APPENDIX = """
 - 每件事一句自然简短的概括，通常 20–55 个汉字，留住缘由、关键对象和有意义的结果或感受。不要写逐轮会议纪要。省略“助理回应、余忆追问、我们聊起”等无新增信息的过程，不复述助手的知识解答；共同约定或共同创造的内容可以保留。细节关键词放 topics，保留原话证据；同一件事同窗连续追问合并。
 - 相同兴趣下不同日期发生的不同事件各用新的 episode key 和 event_id。仅在同一事件继续补充、或同一习惯本身得到再次印证时复用 key。综合印象只写跨事件的共同点，日期、单次细节和助手追问留在依据里。
 - related_episode_quotes 是先前经历中已核验的原话，可与本批新的用户原话共同支持①②，不能单独引用，不能拿来建新经历或提醒。核对是否真是独立经历，同一件事的回顾不算。没有充分依据就不写。
+- 记录明确的频率自述（如每周做某事）和本人未来计划时保留频率、主体和时间，不把未来打算写成偏好或已完成的事实，引用包含主语的完整分句。转述别人的习惯不能作为用户本人习惯的依据。
 - ①②不记录当次行为流水账。一次点单、同一段连续追问、跨窗复述或记忆测试都不推断稳定偏好、相处模式，即使标为 inference 也不行。只有用户明确自述、提出持续约定，或多次独立经历有跨时段的原话依据，才可归纳习惯。事件、印象都可留空。不要因本批没有新证据删除已核验的旧认识。
 
 【v0.8.0 主线补充规则：第④栏「近况与进展」动态生成】
@@ -618,6 +634,47 @@ def _quote_drops_clause_context(full_text: str, quote: str) -> bool:
     return False
 
 
+_FREQUENCY_REPORT = re.compile(
+    r"(?:我(?:自己)?|^)(?:每(?:天|日|晚|早|周|星期|个月|月|年|逢|隔)|周周|每次都|常常|经常|通常|平时|总是|一直|一般)|"
+    r"\bI (?:usually|often|always)\b|毎(?:日|週|月)", re.I,
+)
+_PLAN_REPORT = re.compile(r"我(?:已经|正|在|有点)?(?:准备|打算|计划|决定|想要|考虑|想去)|\bI plan to\b|つもり", re.I)
+_DIRECT_REPORT = re.compile(
+    r"我(?:喜欢|更喜欢|爱好|偏好|不喜欢|讨厌|希望|习惯)|以后|今后|请记住|记住我|叫我|我们约好|别再|不要再|"
+    r"直接指出|别说教|(?:以前|平时|一直|我.{0,12})(?:喜欢|偏好|习惯|更爱)|"
+    r"\bI (?:like|prefer)\b|これから|好きです", re.I,
+)
+_PREFERENCE_WORDS = re.compile(r"喜欢|偏好|爱好|热衷|讨厌|更爱|\b(?:like|prefer)s?\b|好き", re.I)
+
+
+def _directly_supports_claim(text: str, original: str, quote: str) -> bool:
+    """在引文所在分句核对主体、陈述类型和对象。计划不证明喜好，别人的爱好不属于用户。"""
+    for clause in _split_clauses_keep_punct(original):
+        span = clause.strip("。！？，、；,.!?; ")
+        if not span or (quote not in clause and span not in quote):
+            continue
+        if re.search(r"[?？]|吗|假如|如果|要不要", clause):
+            continue
+        subject = _THIRD_PARTY_SUBJECT_RE.search(clause)
+        if subject and subject[0] not in text:
+            continue
+        # “喜欢”“偏好”这类态度词本身不能证明对象相同。
+        if _bigram_overlap(_PREFERENCE_WORDS.sub("", text), _PREFERENCE_WORDS.sub("", span)) == 0:
+            continue
+        # 明确的长期沟通请求也能支持对应的相处偏好，不要求用户逐字说出“偏好”。
+        standing_request = re.search(r"(?:以后|今后|每次).{0,18}(?:请|希望|直接|先|不要|别|叫我)", span)
+        if _PREFERENCE_WORDS.search(text) and not _PREFERENCE_WORDS.search(span):
+            if not (standing_request and "偏好" in text):
+                continue
+        if re.search(r"不喜欢|不爱|讨厌", span) and not re.search(r"不喜欢|不爱|讨厌|避免", text):
+            continue
+        if _DIRECT_REPORT.search(span) or _FREQUENCY_REPORT.search(span):
+            return True
+        if _PLAN_REPORT.search(span) and re.search(r"倾向|计划|打算|考虑|意向|准备|想去|拟", text):
+            return True
+    return False
+
+
 def _premature_impression(text: str, quotes: list[dict], originals: dict[str, str]) -> bool:
     """只限制把一次互动概括成稳定模式，不阻止描述有具体依据的当次事件。"""
     generalization = re.search(
@@ -626,13 +683,8 @@ def _premature_impression(text: str, quotes: list[dict], originals: dict[str, st
     )
     if not generalization and not re.search(r"抽查|考验记忆|测试记忆|默契|相处模式", text):
         return False
-    direct = re.compile(
-        r"我(?:平时|一直|一般|通常|经常|习惯|总是|喜欢|更喜欢|爱好|偏好|不喜欢|讨厌|希望)|"
-        r"以后|今后|请记住|记住我|叫我|我们约好|每次都|别再|不要再|直接指出|别说教|"
-        r"(?:以前|平时|一直|我[^。？?！!]{0,12})(?:喜欢|偏好|习惯|更爱)|"
-        r"\bI (?:like|prefer|usually|often|always)\b|これから|好きです", re.I,
-    )
-    if any(direct.search(originals.get(q["message_id"], q["quote"])) for q in quotes):
+    if any(_directly_supports_claim(text, originals.get(q["message_id"], q["quote"]), q["quote"])
+           for q in quotes):
         return False
     # 同句复引、同一时段连续追问和换窗不能增加证据次数。
     quotes = [q for q in quotes if not any(cue in originals.get(q["message_id"], "") for cue in RETELLING_CUES)]
@@ -1811,17 +1863,53 @@ class HolisticEngine:
                 continue
         return ids
 
+    @staticmethod
+    def _pending_wait_anchor(state: dict, rows: list[dict], snapshot: dict) -> str | None:
+        """只承接最近一轮尚未复盘的明确等待。并行事项、结果、转述和意向均不猜。"""
+        if state.get("ongoing_threads") or state.get("dirty") or state.get("rebuild_active"):
+            return None
+        cursor = int(state.get("last_reviewed_msg_rowid") or 0)
+        tail = set(state.get("pending_tail_message_ids") or [])
+        pending = [
+            m for m in rows if m["role"] == "user"
+            and (m["rowid"] > cursor or m["id"] in tail)
+            and 0 <= _hours_between(snapshot["now_iso"], m["created_at"]) <= PENDING_WAIT_HOURS
+        ]
+        if not pending:
+            return None
+        last = pending[-1]
+        text = last["content"]
+        if (_THIRD_PARTY_SUBJECT_RE.search(text) or _TOPIC_SWITCH_RE.search(text)
+                or re.search(r"没(?:有)?(?:交|提交|递交)|准备|打算|计划|如果|假如|要不要|明天|[?？吗]|和|以及|两份|两个|、", text)
+                or _has_declarative_outcome(text)):
+            return None
+        candidates = [m for m in pending if _SUBMITTED_RE.search(m["content"])
+                      or _ONGOING_WAIT_RE.search(m["content"]) or _WAIT_CUE_RE.search(m["content"])]
+        return last["id"] if len(candidates) == 1 and candidates[0]["id"] == last["id"] else None
+
     def working_dialogue(self, workspace_id: str, query: str, current_id: str, *,
-                         snapshot: dict, history_mode: str = "auto") -> list[dict]:
-        """同一空间内按共同时间线读取完整问答。与复盘游标、是否建卡、当前窗口无关。"""
-        if past_policy(query, history_mode) != "normal" or is_minimal_greeting(query):
+                         snapshot: dict, history_mode: str = "auto", state: dict | None = None,
+                         audit: dict | None = None) -> list[dict]:
+        """普通对话共享时间线。超时续聊需要线索，隐式模式只保留本窗眼前任务。"""
+        policy = past_policy(query, history_mode)
+        local = policy == "implicit_only"
+        if policy == "current_only" or is_minimal_greeting(query) or _TOPIC_SWITCH_RE.match(query.strip()):
             return []
-        recall = bool(re.search(r"刚才|刚刚|刚聊|刚说|前面聊|just now|さっき", query, re.I))
-        if _TOPIC_SWITCH_RE.match(query.strip()) and not recall:
+        current_sid = next((m["session_id"] for m in snapshot["all_rows"] if m["id"] == current_id), None)
+        if local and not current_sid:
             return []
+        recall = not local and bool(re.search(r"刚才|刚刚|刚聊|刚说|前面聊|just now|さっき", query, re.I))
+        resume = not local and bool(_RESUME_RE.search(query))
+        limit = LOCAL_TASK_TURNS if local else WORKING_TURNS
+        route = "local_task" if local else "recent"
         cutoff = self.store.context_cutoff(workspace_id)
         blocked = self._suppressed_sources(workspace_id)
         valid = self._valid_messages(workspace_id, exclude_message_id=current_id, snapshot=snapshot)
+        wait_id = None
+        if (not local and state and _WAIT_CUE_RE.search(query)
+                and not _TOPIC_SWITCH_RE.search(query) and not _THIRD_PARTY_SUBJECT_RE.search(query)
+                and not _has_declarative_outcome(query)):
+            wait_id = self._pending_wait_anchor(state, valid, snapshot)
         # 依 request_id 配对，避免并行窗口中的助手答复接错提问。
         replies = {}
         valid_ids = {m["id"] for m in valid}
@@ -1838,8 +1926,25 @@ class HolisticEngine:
             if cutoff and min(user["created_at"], reply["created_at"]) <= cutoff:
                 continue
             age = _hours_between(snapshot["now_iso"], user["created_at"]) * 60
-            if age < 0 or age > WORKING_MINUTES:
+            if age < 0:
                 continue
+            if local:
+                if age > LOCAL_TASK_MINUTES:
+                    break
+                if user["session_id"] != current_sid:
+                    continue
+            elif age > WORKING_MINUTES:
+                if wait_id == user["id"] and not turns:
+                    route, limit = "pending_wait", 1
+                elif resume and age <= RESUME_MINUTES:
+                    if turns and (user["session_id"] != turns[-1][0]["session_id"]
+                                  or _hours_between(turns[-1][0]["created_at"], user["created_at"]) > 0.25):
+                        break
+                    if len(turns) >= RESUME_TURNS:
+                        break
+                    route, limit = "resume", RESUME_TURNS
+                else:
+                    break
             pair = [user, reply]
             fresh, _ = self.filter_recent_window_messages(workspace_id, pair, snapshot=snapshot)
             if len(fresh) != 2:
@@ -1848,12 +1953,14 @@ class HolisticEngine:
             if used + size > WORKING_CHARS:
                 break
             # 时间和插入的新问答共同挤出旧话题。明问刚才内容时放宽到完整上限。
-            if not recall and len(turns) >= max(2, WORKING_TURNS - int(age / 3)):
+            if route == "recent" and not recall and len(turns) >= max(2, WORKING_TURNS - int(age / 3)):
                 break
             turns.append(pair)
             used += size
-            if len(turns) >= WORKING_TURNS or (not recall and _TOPIC_SWITCH_RE.match(user["content"].strip())):
+            if len(turns) >= limit or ((not recall or route == "resume") and _TOPIC_SWITCH_RE.match(user["content"].strip())):
                 break
+        if audit is not None and turns:
+            audit["route"] = route
         return [m for pair in reversed(turns) for m in pair]
 
     def filter_recent_window_messages(
@@ -5318,13 +5425,22 @@ class HolisticEngine:
         elif no_past_mention:
             header = (
                 "[整体认识与协同背景｜本轮仅作内部语气参考，严禁点名、引用或暗示任何旧事]\n"
-                "原则：用户眼前这句话的要求永远最高优先。"
+                "原则：用户眼前这句话的要求永远最高优先。紧邻问答仅用于理解眼前任务，不追溯旧事。"
             )
         else:
             header = (
                 "[整体认识与协同背景｜仅供内部理解，严禁像背档案一样逐条复述或点破画像]\n"
                 "原则：用户眼前这句话的语气与当下要求永远最高优先；不确定的领域保持留白，不猜测未说明的性别或动机。"
             )
+            if write_mode == "candidate_b" and recent_messages:
+                first_at = recent_messages[0].get("created_at")
+                minutes = int(_hours_between(snap["now_iso"], first_at) * 60) if first_at else 0
+                if minutes >= WORKING_MINUTES:
+                    header += (
+                        f"\n以下对话最早一轮距今约 {minutes} 分钟。旧原话中的‘刚’仅指当时。"
+                        "请用‘之前提到的’或省略时间，避免说‘刚说’‘刚交’等。"
+                        "如果用户没有点名事项，只把较早的对话当作可能线索，有歧义时先问，不能假设已经有结果。"
+                    )
             if allow_note_tags and candidate_note_ids:
                 header += "\n索引提示：条目后的 [N1]/[N2] 仅为本轮临时原话别名；需要精确复述、核对前后矛盾或确认原话归属时，可在 search_past_memory 中传 note_ids 核对，严禁编造编号。"
 

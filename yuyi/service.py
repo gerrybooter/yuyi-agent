@@ -1090,11 +1090,6 @@ class ChatService:
                         self.memory.maintain(workspace_id)
                         holistic_turn_snap = self.holistic.build_turn_snapshot(workspace_id)
                     minimal_greet = bool(turn_policy == "normal" and is_minimal_greeting(payload.content))
-                    if write_mode == "candidate_b":
-                        recent = self.holistic.working_dialogue(
-                            workspace_id, payload.content, message_id, snapshot=holistic_turn_snap,
-                            history_mode=history_mode,
-                        )
                     h_state = self.holistic.get_state(
                         workspace_id,
                         snapshot=holistic_turn_snap,
@@ -1102,6 +1097,12 @@ class ChatService:
                         write_mode=write_mode,
                         query=payload.content,
                     )
+                    working_audit = {"route": "none"}
+                    if write_mode == "candidate_b":
+                        recent = self.holistic.working_dialogue(
+                            workspace_id, payload.content, message_id, snapshot=holistic_turn_snap,
+                            history_mode=history_mode, state=h_state, audit=working_audit,
+                        )
                     if minimal_greet or current_only:
                         active_cards = []
                         has_older = False
@@ -1174,6 +1175,7 @@ class ChatService:
                         "used_sections": assembled["used_sections"],
                         "recent_digest_mode": assembled.get("recent_digest_mode", "stored_claims"),
                         "working_memory": {
+                            **working_audit,
                             "turns": len(recent) // 2,
                             "chars": sum(len(m["content"]) for m in recent),
                             "cross_turns": sum(m["role"] == "user" and m["session_id"] != session_id for m in recent),

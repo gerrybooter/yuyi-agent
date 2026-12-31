@@ -61,8 +61,8 @@ def _fake_live_config(**overrides) -> dict:
 
 
 def test_p3_version_and_temperature_stage_parity_m_and_y(tmp_path: Path):
-    """版本常量应为 0.9.0；M 与 Y 在首答与工具后继答中温度参数完全一致。"""
-    assert __version__ == "0.9.0"
+    """版本常量应为 0.9.1；M 与 Y 在首答与工具后继答中温度参数完全一致。"""
+    assert __version__ == "0.9.1"
     assert "md_reply" in DIALOGUE_TEMPERATURE_STAGES
     assert "md_reply_after_tool" in DIALOGUE_TEMPERATURE_STAGES
 

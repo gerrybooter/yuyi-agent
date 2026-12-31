@@ -1991,7 +1991,9 @@ async function loadResearch() {
       const eCount = (h.recent_digest_event_ids || []).length;
       const teStr = (tCount || eCount) ? tr('holistic_audit_threads_events', { t: tCount, e: eCount }) : '';
       const wm = h.working_memory;
-      const wmText = wm ? tr('working_memory_audit', {
+      const route = ['resume', 'pending_wait', 'local_task'].includes(wm?.route)
+        ? tr('working_route_' + wm.route) : '';
+      const wmText = wm ? route + tr('working_memory_audit', {
         n: wm.turns, x: wm.cross_turns, c: wm.chars,
         f: (h.recent_digest_dedup_skipped || []).filter(item => item.reason === 'weak_cue').length,
       }) : '';
